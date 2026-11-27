@@ -1,0 +1,29 @@
+[project]
+name = "bjam-backend"
+version = "1.0.0"
+description = "BJAM 3D 排版与切片预览系统 V1.0 后端"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi==0.165.0",
+  "uvicorn==0.54.0",
+  "python-multipart==0.0.34",
+  "trimesh==5.2.2",
+  "numpy==2.5.5",
+  "Pillow==13.0.0",
+  "shapely==2.2.0",
+  "scipy==1.18.1",
+  "networkx==3.7",
+  "rtree==1.4.1",
+  "cascadio==0.1.1",
+  "manifold3d==3.5.5",
+  "pytest==9.2.0",
+  "httpx==0.29.0",
+  "httpx2==2.16.2",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+  "real_cad: uses the real A1 STEP file and may take tens of seconds",
+]
