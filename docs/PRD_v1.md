@@ -158,19 +158,7 @@
 
 ---
 
-## 4. 前后端核心接口契约（草案）
-
-| 接口 | 方法 | 请求说明 | 响应核心字段 |
-| --- | --- | --- | --- |
-| `/api/models/upload` | `POST` | `multipart/form-data` 上传 `.stl` 或 `.step` | `model_id`, `preview_mesh_url` (GLB/STL), `raw_bounds_mm`, `triangle_count` |
-| `/api/slice/jobs` | `POST` | JSON：包含 `model_id`、打印缸尺寸、模型变换矩阵、层厚、DPI、三轴收缩系数、极性、镜像选项 | `job_id`, `status: "queued"` |
-| `/api/slice/jobs/{job_id}` | `GET` | 查询切片任务进度与结果摘要 | `status`, `progress`, `total_layers`, `image_width_px`, `image_height_px`, `layers_meta: [{index, z_mm, coverage_pct}]` |
-| `/api/slice/jobs/{job_id}/layers/{index}` | `GET` | 按层获取单张 1-bit 黑白切片图 | `image/png` 二进制流 |
-| `/api/slice/jobs/{job_id}` | `DELETE` | 取消任务或清理服务端缓存目录 | `deleted: true` |
-
----
-
-## 5. 非功能性需求与工程红线
+## 4. 非功能性需求与工程红线
 
 1. **坐标与尺度严格一致**：模型在 Three.js 中的平移、旋转、缩放与收缩补偿必须以统一的变换顺序（建议 `先缩放/收缩补偿 → 再旋转 → 最后平移`）传给后端，确保切出的 2D 图像在物理尺寸和孔洞朝向上与 3D 视口零偏差。
 2. **大尺寸/细层厚稳定性**：当切片总层数达到 2000 层（如 100 mm 高 / 50 μm 层厚）时，后端采用流式逐层落盘，单任务服务端内存峰值不超过 2 GB，前端长时间拖动切层无内存泄漏。
@@ -178,7 +166,7 @@
 
 ---
 
-## 6. V1 验收标准（Definition of Done）
+## 5. V1 验收标准（Definition of Done）
 
 * [ ] 分别导入一个带内孔/悬垂结构的 `.stl` 和 `.step` 测试模型，3D 视口均能无破面正常显示。
 * [ ] 修改打印盘 $X/Y/Z$ 尺寸后，3D 边界框实时更新；将模型拖出边界或调大烧结收缩系数导致越界时，模型标红且禁止切片，点击“一键居中贴底”后恢复可切状态。

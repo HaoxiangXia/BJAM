@@ -1,0 +1,157 @@
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import * as api from '../../api/client'
+import { useSlicerStore } from '../../stores/slicerStore'
+import type { SliceJobCreateResponse, SliceJobStatusResponse, UploadedModel } from '../../types/slicer'
+
+const model: UploadedModel = {
+  model_id: 'mdl_a', filename: 'part.step', format: 'step', preview_mesh_url: '/mesh.glb',
+  raw_extents_mm: [2, 2, 2], triangle_count: 12, is_watertight: true,
+  cached: false, candidate_faces: [], warnings: [],
+}
+const accepted: SliceJobCreateResponse = {
+  job_id: 'job_a', status: 'queued', estimated_layers: 2, image_width_px: 20, image_height_px: 20,
+}
+const completed: SliceJobStatusResponse = {
+  ...accepted, model_id: model.model_id, status: 'completed', completed_layers: 2, total_layers: 2,
+  progress: 1, mm_per_px: 0.05, error: null,
+  transformed_bounds_mm: { min: [0, 0, 0], max: [2, 2, 0.2], size: [2, 2, 0.2] },
+  layers_meta: [{ index: 0, z_mm: 0.05, coverage_pct: 5 }, { index: 1, z_mm: 0.15, coverage_pct: 0 }],
+}
+const vertices = new Float32Array([-1, -1, -1, 1, 1, 1])
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((success, failure) => {
+    resolve = success
+    reject = failure
+  })
+  return { promise, resolve, reject }
+}
+
+function mockBitmap() {
+  return { width: 20, height: 20, close: vi.fn() } as ImageBitmap
+}
+
+function readyStore() {
+  const store = useSlicerStore()
+  store.uploadedModel = model
+  store.onPreviewMeshLoaded(vertices, store.loadRevision)
+  store.dropToBed()
+  return store
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.stubGlobal('window', { setTimeout, clearTimeout })
+  setActivePinia(createPinia())
+  vi.spyOn(api, 'deleteSliceJob').mockImplementation(async (job_id) => ({ deleted: true, job_id }))
+})
+
+afterEach(() => {
+  useSlicerStore().disposeResources()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
+it('cancels an unacknowledged POST and deletes its late job without touching the replacement', async () => {
+  const store = readyStore()
+  const pending = deferred<SliceJobCreateResponse>()
+  vi.spyOn(api, 'createSliceJob').mockReturnValueOnce(pending.promise)
+    .mockResolvedValueOnce({ ...accepted, job_id: 'job_b' })
+  const poll = vi.spyOn(api, 'fetchSliceJobStatus').mockResolvedValue({
+    ...completed, job_id: 'job_b', status: 'running',
+  })
+  const stale = store.startSlice()
+  store.cancelSlice()
+  expect(store.sliceSubmitting).toBe(false)
+  await store.startSlice()
+  pending.resolve(accepted)
+  await stale
+  expect(api.deleteSliceJob).toHaveBeenCalledOnce()
+  expect(api.deleteSliceJob).toHaveBeenCalledWith('job_a')
+  expect(poll).toHaveBeenCalledTimes(1)
+  expect(store.sliceJob?.job_id).toBe('job_b')
+})
+
+it('keeps the submitted preview snapshot and dirty state through a temporary poll failure', async () => {
+  const store = readyStore()
+  const pending = deferred<SliceJobCreateResponse>()
+  const start = vi.spyOn(api, 'createSliceJob').mockReturnValue(pending.promise)
+  const poll = vi.spyOn(api, 'fetchSliceJobStatus')
+    .mockRejectedValueOnce(new TypeError('offline')).mockResolvedValueOnce(completed)
+  vi.spyOn(api, 'fetchSliceLayerBlob').mockResolvedValue(new Blob())
+  vi.stubGlobal('createImageBitmap', vi.fn(async () => mockBitmap()))
+
+  const submission = store.startSlice()
+  store.setPositionAxis('x', 70)
+  store.setBuildVolume({ x: 250 })
+  store.updateSliceParam('dpi', 300)
+  expect(store.sliceDirty).toBe(true)
+  expect(start.mock.calls[0][0]).toMatchObject({
+    model_id: model.model_id, bed_size_mm: { x: 200 },
+    transform: { position_mm: { x: 100 } }, slice_params: { dpi: 600 },
+  })
+  pending.resolve(accepted)
+  await submission
+  await vi.advanceTimersByTimeAsync(350)
+  expect(poll).toHaveBeenCalledTimes(2)
+  expect(store.workbenchMode).toBe('preview')
+  expect(store.sliceDirty).toBe(true)
+  expect(store.viewBedSize.x).toBe(200)
+  expect(store.viewTransform.position_mm.x).toBe(100)
+  expect(store.currentLayerZMm).toBe(0.05)
+  store.setWorkbenchMode('prepare')
+  expect(store.viewBedSize.x).toBe(250)
+  expect(store.viewTransform.position_mm.x).toBe(70)
+})
+
+it('hides stale resources during a failed layer load and releases GPU textures in 2D', async () => {
+  const store = readyStore()
+  const delayed = deferred<Blob>()
+  const bitmap = mockBitmap()
+  const fetchLayer = vi.spyOn(api, 'fetchSliceLayerBlob')
+    .mockResolvedValueOnce(new Blob()).mockReturnValueOnce(delayed.promise)
+  vi.stubGlobal('createImageBitmap', vi.fn(async () => bitmap))
+  store.sliceJob = completed
+  await store.requestLayer(0)
+  expect(store.activeLayerBitmap).toBe(bitmap)
+  store.setWorkbenchMode('preview')
+  const texture = store.activeLayerTexture!
+  const dispose = vi.spyOn(texture, 'dispose')
+  store.setPreviewSubMode('2d')
+  expect(dispose).toHaveBeenCalledOnce()
+  expect(bitmap.close).not.toHaveBeenCalled()
+  expect(store.activeLayerTexture).toBeNull()
+  expect(fetchLayer).toHaveBeenCalledTimes(1)
+
+  store.setLayerIndex(1)
+  expect(store.loadingLayer).toBe(true)
+  expect(store.currentLayerZMm).toBeNull()
+  expect(store.currentLayerMeta).toBeNull()
+  expect(store.activeLayerBitmap).toBeNull()
+  delayed.reject(new Error('offline'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(store.layerLoadError).toBe('offline')
+  expect(store.activeLayerTexture).toBeNull()
+  store.setLayerIndex(0)
+  expect(store.currentLayerZMm).toBe(0.05)
+  expect(store.activeLayerBitmap).toBe(bitmap)
+  expect(fetchLayer).toHaveBeenCalledTimes(2)
+})
+
+it('guards the mesh load by model revision and preserves a position committed during loading', async () => {
+  const store = readyStore()
+  const oldRevision = store.loadRevision
+  vi.spyOn(api, 'openModelByPath').mockResolvedValue({ ...model, model_id: 'mdl_b' })
+  await store.handleOpenLocalPath('/part.step')
+  store.setPositionAxis('z', 30)
+  store.onPreviewMeshLoaded(vertices, oldRevision)
+  expect(store.meshVertices).toBeNull()
+  expect(store.canStartSlice).toBe(false)
+  store.onPreviewMeshLoaded(vertices, store.loadRevision)
+  expect(store.canStartSlice).toBe(true)
+  expect(store.transform.position_mm.z).toBe(30)
+})

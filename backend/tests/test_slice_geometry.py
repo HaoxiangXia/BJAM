@@ -7,17 +7,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.core.transform import layer_z, total_layers
 from app.main import create_app
 
-from .conftest import (
-    layer_array,
-    make_slice_request,
-    upload_file,
-    wait_for_job,
-)
+from .conftest import layer_array, make_slice_request, upload_file, wait_for_job
 
 
 def _expected_matrix(position, rotation, scale, shrinkage):
+    """V2 order: world shrink after rotation, uniform scale before it."""
     rx, ry, rz = np.deg2rad(rotation)
     cx, sx = math.cos(rx), math.sin(rx)
     cy, sy = math.cos(ry), math.sin(ry)
@@ -26,14 +23,12 @@ def _expected_matrix(position, rotation, scale, shrinkage):
     rot_y = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
     rot_z = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
     matrix = np.eye(4)
-    matrix[:3, :3] = rot_x @ rot_y @ rot_z @ np.diag(
-        [scale * shrinkage[0], scale * shrinkage[1], scale * shrinkage[2]]
-    )
+    matrix[:3, :3] = np.diag(shrinkage) @ (rot_x @ rot_y @ rot_z) * scale
     matrix[:3, 3] = position
     return matrix
 
 
-def test_rotation_shrinkage_and_layer_count(client, fixture_dir, fixture_meshes):
+def test_rotation_shrinkage_bounds_and_layer_plan(client, fixture_dir, fixture_meshes):
     response = upload_file(client, fixture_dir / "box.stl")
     assert response.status_code == 200
     model_id = response.json()["model_id"]
@@ -42,6 +37,7 @@ def test_rotation_shrinkage_and_layer_count(client, fixture_dir, fixture_meshes)
     rotation = (10.0, 20.0, 30.0)
     scale = 1.1
     shrinkage = (1.15, 1.15, 1.2)
+    layer_height_um = 500.0
     payload = make_slice_request(
         model_id,
         bed=(300.0, 300.0, 300.0),
@@ -49,27 +45,47 @@ def test_rotation_shrinkage_and_layer_count(client, fixture_dir, fixture_meshes)
         rotation=rotation,
         scale=scale,
         shrinkage=shrinkage,
-        layer_height_um=1000.0,
+        layer_height_um=layer_height_um,
         dpi=50,
     )
     post = client.post("/api/slice/jobs", json=payload)
     assert post.status_code == 202, post.text
     summary = post.json()
+    assert set(summary) == {
+        "job_id",
+        "status",
+        "estimated_layers",
+        "image_width_px",
+        "image_height_px",
+    }
     assert summary["status"] == "queued"
-    assert summary["estimated_layers"] >= 1
-    assert summary["image_width_px"] == round(300.0 / (25.4 / 50.0))
-    assert summary["image_height_px"] == round(300.0 / (25.4 / 50.0))
+    assert summary["image_width_px"] == 591
+    assert summary["image_height_px"] == 591
 
     mesh = fixture_meshes["box"].copy()
     mesh.apply_translation(-mesh.bounds.mean(axis=0))
     matrix = _expected_matrix(position, rotation, scale, shrinkage)
     world = np.asarray(mesh.vertices) @ matrix[:3, :3].T + matrix[:3, 3]
     expected_bounds = np.vstack([world.min(axis=0), world.max(axis=0)])
-    z_size = float(expected_bounds[1, 2] - expected_bounds[0, 2])
-    expected_layers = max(1, math.ceil(z_size / 1.0 - 1e-9))
+    z_max = float(expected_bounds[1, 2])
+    expected_layers = total_layers(z_max, layer_height_um / 1000.0)
 
     job = wait_for_job(client, summary["job_id"])
     assert job["status"] == "completed", job
+    assert set(job) == {
+        "job_id",
+        "model_id",
+        "status",
+        "progress",
+        "completed_layers",
+        "total_layers",
+        "image_width_px",
+        "image_height_px",
+        "mm_per_px",
+        "transformed_bounds_mm",
+        "error",
+        "layers_meta",
+    }
     assert job["progress"] == 1.0
     assert job["completed_layers"] == job["total_layers"] == expected_layers
     assert job["total_layers"] == summary["estimated_layers"]
@@ -77,21 +93,91 @@ def test_rotation_shrinkage_and_layer_count(client, fixture_dir, fixture_meshes)
     actual = job["transformed_bounds_mm"]
     assert np.allclose(actual["min"], expected_bounds[0], atol=2e-3)
     assert np.allclose(actual["max"], expected_bounds[1], atol=2e-3)
-    assert job["model_z_min_mm"] == pytest.approx(expected_bounds[0, 2], abs=2e-3)
-    assert job["model_z_max_mm"] == pytest.approx(expected_bounds[1, 2], abs=2e-3)
+    assert np.allclose(actual["size"], expected_bounds[1] - expected_bounds[0], atol=2e-3)
 
-    expected_z = [
-        float(expected_bounds[0, 2] + (i + 0.5) * 1.0) for i in range(expected_layers)
+    heights = [
+        layer_z(i, layer_height_um / 1000.0, z_max) for i in range(expected_layers)
     ]
-    assert [item["z_mm"] for item in job["layers_meta"]] == pytest.approx(expected_z)
     assert [item["index"] for item in job["layers_meta"]] == list(range(expected_layers))
+    assert [item["z_mm"] for item in job["layers_meta"]] == pytest.approx(heights, abs=1e-6)
+    if expected_layers > 1:
+        h = layer_height_um / 1000
+        nominal = (expected_layers - 0.5) * h
+        expected_last = nominal if nominal <= z_max else ((expected_layers - 1) * h + z_max) / 2
+        assert heights[-1] == pytest.approx(expected_last)
 
-    image, arr = layer_array(client, summary["job_id"], len(expected_z) // 2)
+    image, arr = layer_array(
+        client,
+        summary["job_id"],
+        max(
+            0,
+            min(
+                expected_layers - 1,
+                int(
+                    ((expected_bounds[0, 2] + expected_bounds[1, 2]) / 2.0)
+                    / (layer_height_um / 1000.0)
+                    - 0.5
+                ),
+            ),
+        ),
+    )
     assert arr.shape == (job["image_height_px"], job["image_width_px"])
     assert bool(arr.any())
 
+    assert client.delete(f"/api/slice/jobs/{summary['job_id']}").status_code == 200
 
-def test_out_of_bounds_rejected_422(client, fixture_dir):
+
+def test_world_shrink_after_rotation_rejects_v1_bounds(client, fixture_dir, fixture_meshes):
+    """A rotated non-uniform shrink must not use the pre-rotation axis order."""
+    response = upload_file(client, fixture_dir / "box.stl")
+    model_id = response.json()["model_id"]
+    rotation = (30.0, 20.0, 45.0)
+    shrinkage = (1.15, 1.15, 1.20)
+    position = (150.0, 150.0, 100.0)
+    payload = make_slice_request(
+        model_id,
+        bed=(300.0, 300.0, 300.0),
+        position=position,
+        rotation=rotation,
+        shrinkage=shrinkage,
+        layer_height_um=500.0,
+        dpi=50,
+    )
+    summary = client.post("/api/slice/jobs", json=payload).json()
+    job = wait_for_job(client, summary["job_id"])
+    assert job["status"] == "completed", job
+
+    mesh = fixture_meshes["box"].copy()
+    mesh.apply_translation(-mesh.bounds.mean(axis=0))
+    vertices = np.asarray(mesh.vertices)
+    v2 = _expected_matrix(position, rotation, 1.0, shrinkage)
+    v2_world = vertices @ v2[:3, :3].T + v2[:3, 3]
+    v2_bounds = np.vstack([v2_world.min(axis=0), v2_world.max(axis=0)])
+
+    # Deliberately compute the deleted V1 order and require a visible delta.
+    rx, ry, rz = np.deg2rad(rotation)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    rot = (
+        np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+        @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+        @ np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
+    )
+    v1 = np.eye(4)
+    v1[:3, :3] = rot @ np.diag(shrinkage)
+    v1[:3, 3] = position
+    v1_world = vertices @ v1[:3, :3].T + v1[:3, 3]
+    v1_bounds = np.vstack([v1_world.min(axis=0), v1_world.max(axis=0)])
+    assert not np.allclose(v1_bounds, v2_bounds, atol=1e-3)
+
+    actual = job["transformed_bounds_mm"]
+    assert np.allclose(actual["min"], v2_bounds[0], atol=2e-3)
+    assert np.allclose(actual["max"], v2_bounds[1], atol=2e-3)
+    assert client.delete(f"/api/slice/jobs/{summary['job_id']}").status_code == 200
+
+
+def test_out_of_bounds_is_400_with_frozen_detail(client, fixture_dir):
     response = upload_file(client, fixture_dir / "box.stl")
     model_id = response.json()["model_id"]
     payload = make_slice_request(
@@ -101,15 +187,13 @@ def test_out_of_bounds_rejected_422(client, fixture_dir):
         dpi=100,
     )
     response = client.post("/api/slice/jobs", json=payload)
-    assert response.status_code == 422
+    assert response.status_code == 400
     detail = response.json()["detail"]
-    assert "超出" in detail["message"]
-    axes = {item["axis"]: item for item in detail["overflow"]}
-    assert set(axes) == {"X", "Y"}
-    assert axes["X"]["side"] == "max"
-    assert axes["X"]["overflow_mm"] == pytest.approx(5.0, abs=1e-6)
-    assert axes["Y"]["side"] == "min"
-    assert axes["Y"]["overflow_mm"] == pytest.approx(11.0, abs=1e-6)
+    assert set(detail) == {"code", "overflow_mm"}
+    assert detail["code"] == "out_of_bounds"
+    assert detail["overflow_mm"]["x"] == pytest.approx(5.0)
+    assert detail["overflow_mm"]["y"] == pytest.approx(11.0)
+    assert detail["overflow_mm"]["z"] == 0.0
     assert "job_id" not in response.json()
 
 
@@ -130,20 +214,33 @@ def test_float_tolerance_allows_submicron_edge(client, fixture_dir):
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda p: p["slice_params"].update({"layer_height_um": 5}),
-        lambda p: p["slice_params"].update({"dpi": 3000}),
+        lambda p: p["slice_params"].update({"layer_height_um": 19.9}),
+        lambda p: p["slice_params"].update({"layer_height_um": 501}),
+        lambda p: p["slice_params"].update({"dpi": 49}),
+        lambda p: p["slice_params"].update({"dpi": 2401}),
         lambda p: p["transform"].update({"uniform_scale": 0}),
-        lambda p: p["transform"]["shrinkage"].update({"z": 0}),
-        lambda p: p["build_volume"].update({"x": 0}),
+        lambda p: p["transform"]["shrinkage"].update({"x": 0.49}),
+        lambda p: p["transform"]["shrinkage"].update({"z": 2.01}),
+        lambda p: p["bed_size_mm"].update({"x": 0}),
     ],
 )
 def test_request_range_validation(client, fixture_dir, mutate):
     response = upload_file(client, fixture_dir / "box.stl")
     model_id = response.json()["model_id"]
-    payload = make_slice_request(model_id, dpi=100)
+    payload = make_slice_request(model_id)
     mutate(payload)
     response = client.post("/api/slice/jobs", json=payload)
-    assert response.status_code == 422
+    assert response.status_code == 422, response.text
+
+
+def test_removed_polarity_and_mirror_fields_are_rejected(client, fixture_dir):
+    response = upload_file(client, fixture_dir / "box.stl")
+    model_id = response.json()["model_id"]
+    for extra in ({"polarity": "black_jet"}, {"mirror_x": True}, {"mirror_y": True}):
+        payload = make_slice_request(model_id)
+        payload["slice_params"].update(extra)
+        response = client.post("/api/slice/jobs", json=payload)
+        assert response.status_code == 422, extra
 
 
 def test_image_guard_rail(client, fixture_dir):
@@ -157,8 +254,10 @@ def test_image_guard_rail(client, fixture_dir):
         response = upload_file(guard_client, fixture_dir / "box.stl")
         model_id = response.json()["model_id"]
         payload = make_slice_request(
-            model_id, bed=(200.0, 200.0, 150.0), position=(100.0, 100.0, 2.5),
-            dpi=600
+            model_id,
+            bed=(200.0, 200.0, 150.0),
+            position=(100.0, 100.0, 2.5),
+            dpi=600,
         )
         response = guard_client.post("/api/slice/jobs", json=payload)
         assert response.status_code == 422

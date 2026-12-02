@@ -1,6 +1,6 @@
 import type { BoundsMM, BuildVolumePreset, SliceParams, Vec3 } from '../types/slicer'
 
-export const BUILD_VOLUME_STORAGE_KEY = 'bjam.slicer.build_volume.v1'
+export const BUILD_VOLUME_STORAGE_KEY = 'bjam.slicer.bed_size_mm.v2'
 
 export const BUILD_VOLUME_PRESETS: BuildVolumePreset[] = [
   {
@@ -33,29 +33,46 @@ export interface SliceEstimates {
   imageWidthPx: number
   imageHeightPx: number
   layerHeightMm: number
-  modelHeightMm: number
+  zMaxWorldMm: number
   estimatedLayers: number
 }
 
+function ceilClean(ratio: number): number {
+  const nearest = Math.round(ratio)
+  return Math.abs(ratio - nearest) < 1e-9 ? nearest : Math.ceil(ratio)
+}
+
+/**
+ * Matches brief-v2.md §4 (Pixel and layer geometry):
+ *   mm_per_px = 25.4 / dpi
+ *   W = max(1, ceil(bedX / mm_per_px))
+ *   H = max(1, ceil(bedY / mm_per_px))
+ *   h = layer_height_um / 1000
+ *   z_max_world = transformed_bounds_mm.max[2]
+ *   total_layers = max(1, ceil(z_max_world / h))
+ */
 export function computeSliceEstimates(
-  buildVolume: Vec3,
+  bedSizeMm: Vec3,
   sliceParams: Pick<SliceParams, 'layer_height_um' | 'dpi'>,
   worldBounds: BoundsMM | null,
 ): SliceEstimates {
-  const safeDpi = Math.max(50, Math.min(2400, Number.isFinite(sliceParams.dpi) ? sliceParams.dpi : 600))
+  const safeDpi = Math.max(
+    50,
+    Math.min(2400, Number.isFinite(sliceParams.dpi) ? sliceParams.dpi : 600),
+  )
   const safeLayerUm = Math.max(
-    10,
-    Math.min(2000, Number.isFinite(sliceParams.layer_height_um) ? sliceParams.layer_height_um : 100),
+    20,
+    Math.min(500, Number.isFinite(sliceParams.layer_height_um) ? sliceParams.layer_height_um : 100),
   )
 
   const mmPerPx = 25.4 / safeDpi
   const umPerPx = mmPerPx * 1000
-  const imageWidthPx = Math.max(1, Math.round(Math.max(1, buildVolume.x) / mmPerPx))
-  const imageHeightPx = Math.max(1, Math.round(Math.max(1, buildVolume.y) / mmPerPx))
+  const imageWidthPx = Math.max(1, ceilClean(bedSizeMm.x / mmPerPx))
+  const imageHeightPx = Math.max(1, ceilClean(bedSizeMm.y / mmPerPx))
   const layerHeightMm = safeLayerUm / 1000
-  const modelHeightMm = worldBounds ? Math.max(0, worldBounds.max[2] - worldBounds.min[2]) : 0
+  const zMaxWorldMm = worldBounds ? Math.max(0, worldBounds.max[2]) : 0
   const estimatedLayers = worldBounds
-    ? Math.max(1, Math.ceil(modelHeightMm / layerHeightMm))
+    ? Math.max(1, ceilClean(zMaxWorldMm / layerHeightMm))
     : 0
 
   return {
@@ -64,9 +81,25 @@ export function computeSliceEstimates(
     imageWidthPx,
     imageHeightPx,
     layerHeightMm,
-    modelHeightMm,
+    zMaxWorldMm,
     estimatedLayers,
   }
+}
+
+/**
+ * Use the nominal midpoint when it fits, otherwise bisect the truncated layer.
+ */
+export function computeLayerZMm(
+  layerIndex: number,
+  layerHeightUm: number,
+  zMaxWorldMm: number,
+): number {
+  const h = Math.max(0.001, layerHeightUm / 1000)
+  const top = Math.max(0, zMaxWorldMm)
+  const midpoint = (layerIndex + 0.5) * h
+  if (midpoint <= top) return midpoint
+  const bottom = Math.min(layerIndex * h, top)
+  return bottom + (top - bottom) / 2
 }
 
 export function matchBuildVolumePresetId(volume: Vec3): string {
@@ -90,7 +123,14 @@ export function loadPersistedBuildVolume(): Vec3 {
     const x = Number(parsed.x)
     const y = Number(parsed.y)
     const z = Number(parsed.z)
-    if (x > 0 && y > 0 && z > 0 && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+    if (
+      x > 0 &&
+      y > 0 &&
+      z > 0 &&
+      Number.isFinite(x) &&
+      Number.isFinite(y) &&
+      Number.isFinite(z)
+    ) {
       return { x, y, z }
     }
   } catch {

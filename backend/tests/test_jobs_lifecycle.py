@@ -1,6 +1,16 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
+from threading import Event
+
+import pytest
+
+from app.config import Settings
+from app.core.job_manager import JobManager, SliceValidationError
+from app.core.loader import ModelStore
+from app.core.transform import TransformSpec
+from app.schemas import SliceJobRequest
 
 from .conftest import (
     layer_array,
@@ -10,11 +20,24 @@ from .conftest import (
 )
 
 
-def _new_model_and_payload(client, fixture_dir, **kwargs):
-    response = upload_file(client, fixture_dir / "holed_overhang.stl")
+def _long_payload(client, fixture_dir):
+    response = upload_file(client, fixture_dir / "tall.stl")
+    assert response.status_code == 200, response.text
     model_id = response.json()["model_id"]
-    payload = make_slice_request(model_id, **kwargs)
-    return model_id, payload
+    return make_slice_request(
+        model_id,
+        bed=(50.0, 40.0, 100.0),
+        position=(25.0, 20.0, 50.0),
+        layer_height_um=20.0,
+        dpi=1200,
+    )
+
+
+def _wait_for_removal(directory):
+    deadline = time.monotonic() + 5
+    while directory.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not directory.exists()
 
 
 def test_job_404_and_layer_bounds(client, fixture_dir):
@@ -34,37 +57,98 @@ def test_job_404_and_layer_bounds(client, fixture_dir):
     assert client.get("/api/slice/jobs/job_deadbeef/layers/0").status_code == 404
 
 
-def test_cancel_running_job_and_delete_cache(client, fixture_dir):
-    _, payload = _new_model_and_payload(
-        client,
-        fixture_dir,
-        bed=(50.0, 40.0, 20.0),
-        position=(25.0, 20.0, 7.0),
-        layer_height_um=10.0,  # 1400 layers: enough to cancel mid-flight
-        dpi=600,
-    )
+def test_cancel_running_job_and_remove_directory(client, fixture_dir):
+    payload = _long_payload(client, fixture_dir)
     response = client.post("/api/slice/jobs", json=payload)
     assert response.status_code == 202
     job_id = response.json()["job_id"]
     job_dir = client.app.state.ctx.settings.jobs_dir / job_id
     assert job_dir.is_dir()
 
-    # Let the worker start and write at least one layer.
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + 15.0
+    saw_progress_while_active = False
     while time.monotonic() < deadline:
         job = client.get(f"/api/slice/jobs/{job_id}").json()
+        if job["status"] in {"queued", "running"}:
+            assert job["layers_meta"] == [], job
+            if job["completed_layers"] > 0:
+                saw_progress_while_active = True
         if job["completed_layers"] > 0:
             break
         if job["status"] in {"completed", "failed"}:
             break
         time.sleep(0.02)
+    assert job["status"] in {"running", "completed"}, job
+    assert saw_progress_while_active, job
 
     response = client.delete(f"/api/slice/jobs/{job_id}")
     assert response.status_code == 200
     assert response.json() == {"deleted": True, "job_id": job_id}
-    assert not job_dir.exists()
+    _wait_for_removal(job_dir)
+    # Deleted jobs are gone from the registry (contract §5 allows 404).
     assert client.get(f"/api/slice/jobs/{job_id}").status_code == 404
     assert client.get(f"/api/slice/jobs/{job_id}/layers/0").status_code == 404
+
+
+def test_queued_cancel_is_immediate_and_running_writer_owns_its_output(tmp_path, fixture_dir):
+    started, finish = Event(), Event()
+
+    class BlockingEngine:
+        def slice(self, mesh, transform, spec):
+            started.set()
+            assert finish.wait(5)
+            (spec.output_dir / "writer-exited").touch()
+            return iter(())
+
+    settings = Settings(cache_dir=tmp_path, slice_workers=1)
+    model, _ = ModelStore(settings).open_path(fixture_dir / "box.stl")
+    request = SliceJobRequest.model_validate(make_slice_request(model.model_id, dpi=100))
+    transform = TransformSpec.from_payload(request.transform)
+    manager = JobManager(settings, BlockingEngine())
+    try:
+        running = manager.prepare(model, request)
+        manager.submit(running, model.mesh, transform)
+        assert started.wait(2)
+        queued = manager.prepare(model, request)
+        manager.submit(queued, model.mesh, transform)
+        upload = settings.tmp_dir / "in-flight.stl"
+        upload.touch()
+        JobManager(settings).shutdown()
+        assert upload.is_file() and running.job_dir.is_dir() and queued.job_dir.is_dir()
+
+        before = time.monotonic()
+        assert manager.delete(queued.job_id)
+        assert time.monotonic() - before < 1
+        assert not queued.job_dir.exists()
+        assert manager.delete(running.job_id)
+        assert running.job_dir.is_dir()
+        assert manager.get(running.job_id) is None
+    finally:
+        finish.set()
+        manager.shutdown()
+    assert not running.job_dir.exists()
+
+
+def test_job_layer_and_disk_limits(tmp_path, fixture_dir):
+    settings = Settings(cache_dir=tmp_path, max_job_layers=1, max_job_disk_bytes=1)
+    model, _ = ModelStore(settings).open_path(fixture_dir / "box.stl")
+    request = SliceJobRequest.model_validate(make_slice_request(model.model_id, dpi=100))
+    manager = JobManager(settings)
+    try:
+        with pytest.raises(SliceValidationError, match="单任务上限"):
+            manager.prepare(model, request)
+    finally:
+        manager.shutdown()
+
+    manager = JobManager(replace(settings, max_job_layers=100))
+    try:
+        job = manager.prepare(model, request)
+        manager.submit(job, model.mesh, TransformSpec.from_payload(request.transform))
+        job.future.result(timeout=5)
+        assert job.status == "failed" and "磁盘上限" in job.error
+        assert not job.job_dir.exists()
+    finally:
+        manager.shutdown()
 
 
 def test_delete_completed_job_removes_layers(client, fixture_dir):
@@ -76,47 +160,14 @@ def test_delete_completed_job_removes_layers(client, fixture_dir):
     job_id = client.post("/api/slice/jobs", json=payload).json()["job_id"]
     job = wait_for_job(client, job_id)
     assert job["status"] == "completed"
+    assert len(job["layers_meta"]) == job["total_layers"]
+    assert [item["index"] for item in job["layers_meta"]] == list(range(job["total_layers"]))
     assert layer_array(client, job_id, 0)[0].mode == "1"
 
     job_dir = client.app.state.ctx.settings.jobs_dir / job_id
     assert job_dir.is_dir()
     response = client.delete(f"/api/slice/jobs/{job_id}")
     assert response.status_code == 200
-    assert not job_dir.exists()
+    _wait_for_removal(job_dir)
     assert client.get(f"/api/slice/jobs/{job_id}/layers/0").status_code == 404
     assert client.delete(f"/api/slice/jobs/{job_id}").status_code == 404
-
-
-def test_delete_cancels_queued_job(client, fixture_dir):
-    # Fill the slice pool with a long job so the next job cannot start.
-    _, long_payload = _new_model_and_payload(
-        client,
-        fixture_dir,
-        bed=(50.0, 40.0, 20.0),
-        position=(25.0, 20.0, 7.0),
-        layer_height_um=10.0,
-        dpi=600,
-    )
-    long_id = client.post("/api/slice/jobs", json=long_payload).json()["job_id"]
-    long_id_2 = client.post("/api/slice/jobs", json=long_payload).json()["job_id"]
-    time.sleep(0.1)
-
-    _, quick_payload = _new_model_and_payload(
-        client,
-        fixture_dir,
-        bed=(50.0, 40.0, 20.0),
-        position=(25.0, 20.0, 7.0),
-        layer_height_um=1000.0,
-        dpi=100,
-    )
-    quick = client.post("/api/slice/jobs", json=quick_payload)
-    assert quick.status_code == 202
-    quick_id = quick.json()["job_id"]
-    assert client.get(f"/api/slice/jobs/{quick_id}").json()["status"] in {"queued", "running"}
-
-    assert client.delete(f"/api/slice/jobs/{quick_id}").status_code == 200
-    assert not (client.app.state.ctx.settings.jobs_dir / quick_id).exists()
-
-    # Always stop the long jobs before the next test touches the shared client.
-    assert client.delete(f"/api/slice/jobs/{long_id}").status_code == 200
-    assert client.delete(f"/api/slice/jobs/{long_id_2}").status_code == 200

@@ -1,3 +1,4 @@
+import * as THREE from 'three'
 import type {
   AxisOverflow,
   BoundsMM,
@@ -9,6 +10,7 @@ import type {
 export const BOUNDS_TOLERANCE_MM = 1e-3
 
 const DEG_TO_RAD = Math.PI / 180
+const RAD_TO_DEG = 180 / Math.PI
 
 export interface RotationMatrix3 {
   m00: number
@@ -38,7 +40,6 @@ export function buildEulerXYZMatrix(rotationDeg: Vec3): RotationMatrix3 {
   const cz = Math.cos(rz)
   const sz = Math.sin(rz)
 
-  // R = Rx * Ry * Rz
   return {
     m00: cy * cz,
     m01: -cy * sz,
@@ -72,8 +73,48 @@ export function createBoundsFromMinMax(
 }
 
 /**
- * Computes exact world-space AABB of raw vertices under v_world = R * (S * v_local) + t.
- * Matches backend trimesh vertex transform and Three.js Box3.setFromObject(mesh, true).
+ * Converts centered raw_extents_mm [ex, ey, ez] from backend V2 into [-e/2, +e/2] BoundsMM.
+ */
+export function rawExtentsToBounds(extents: [number, number, number]): BoundsMM {
+  const hx = Math.max(0, extents[0]) / 2
+  const hy = Math.max(0, extents[1]) / 2
+  const hz = Math.max(0, extents[2]) / 2
+  return createBoundsFromMinMax(-hx, -hy, -hz, hx, hy, hz)
+}
+
+/**
+ * Four-step world transform (strictly matching brief-v2.md §1 & dual-layer ModelRig):
+ *   v_world = t + s ⊙ ( R_xyz(rx, ry, rz) · ( u · v_local ) )
+ * 1. Uniform scale u
+ * 2. Intrinsic Euler 'XYZ' rotation R
+ * 3. World-axis anisotropic shrinkage s = (sx, sy, sz)
+ * 4. World translation t = (tx, ty, tz)
+ */
+export function transformPointFourStep(
+  vx: number,
+  vy: number,
+  vz: number,
+  transform: ModelTransform,
+  R = buildEulerXYZMatrix(transform.rotation_deg),
+): [number, number, number] {
+  const u = transform.uniform_scale
+  const ux = vx * u
+  const uy = vy * u
+  const uz = vz * u
+
+  const rx = R.m00 * ux + R.m01 * uy + R.m02 * uz
+  const ry = R.m10 * ux + R.m11 * uy + R.m12 * uz
+  const rz = R.m20 * ux + R.m21 * uy + R.m22 * uz
+
+  return [
+    rx * transform.shrinkage.x + transform.position_mm.x,
+    ry * transform.shrinkage.y + transform.position_mm.y,
+    rz * transform.shrinkage.z + transform.position_mm.z,
+  ]
+}
+
+/**
+ * Computes exact world-space AABB of raw vertices under the strict 4-step transform.
  */
 export function computeTransformedBoundsFromVertices(
   vertices: ArrayLike<number>,
@@ -90,10 +131,11 @@ export function computeTransformedBoundsFromVertices(
     )
   }
 
-  const sx = transform.uniform_scale * transform.shrinkage.x
-  const sy = transform.uniform_scale * transform.shrinkage.y
-  const sz = transform.uniform_scale * transform.shrinkage.z
+  const u = transform.uniform_scale
   const R = buildEulerXYZMatrix(transform.rotation_deg)
+  const sx = transform.shrinkage.x
+  const sy = transform.shrinkage.y
+  const sz = transform.shrinkage.z
   const tx = transform.position_mm.x
   const ty = transform.position_mm.y
   const tz = transform.position_mm.z
@@ -107,13 +149,13 @@ export function computeTransformedBoundsFromVertices(
 
   const count = vertices.length - (vertices.length % 3)
   for (let i = 0; i < count; i += 3) {
-    const vx = vertices[i] * sx
-    const vy = vertices[i + 1] * sy
-    const vz = vertices[i + 2] * sz
+    const ux = vertices[i] * u
+    const uy = vertices[i + 1] * u
+    const uz = vertices[i + 2] * u
 
-    const wx = R.m00 * vx + R.m01 * vy + R.m02 * vz + tx
-    const wy = R.m10 * vx + R.m11 * vy + R.m12 * vz + ty
-    const wz = R.m20 * vx + R.m21 * vy + R.m22 * vz + tz
+    const wx = (R.m00 * ux + R.m01 * uy + R.m02 * uz) * sx + tx
+    const wy = (R.m10 * ux + R.m11 * uy + R.m12 * uz) * sy + ty
+    const wz = (R.m20 * ux + R.m21 * uy + R.m22 * uz) * sz + tz
 
     if (wx < minX) minX = wx
     if (wx > maxX) maxX = wx
@@ -127,7 +169,7 @@ export function computeTransformedBoundsFromVertices(
 }
 
 /**
- * Fallback AABB-corner transform when only raw_bounds_mm is available.
+ * Fallback AABB-corner transform when vertex positions have not yet been extracted.
  */
 export function computeTransformedBoundsFromBox(
   rawBounds: BoundsMM,
@@ -149,7 +191,7 @@ export function computeTransformedBoundsFromBox(
 }
 
 /**
- * Computes transformed bounds with translation = (0, 0, 0), useful for auto-drop and centering.
+ * Computes transformed bounds with translation = (0, 0, 0) for auto-drop and centering.
  */
 export function computeRotatedScaledBounds(
   transform: Pick<ModelTransform, 'rotation_deg' | 'uniform_scale' | 'shrinkage'>,
@@ -179,17 +221,32 @@ export function computePositionZForBottomZ(
 }
 
 /**
+ * Computes X/Y position so the model is centered horizontally in [0, bedX] x [0, bedY],
+ * leaving Z untouched.
+ */
+export function computeCenteredXYPosition(
+  rotScaledBounds: BoundsMM,
+  buildVolume: Vec3,
+): { x: number; y: number } {
+  const centerX = (rotScaledBounds.min[0] + rotScaledBounds.max[0]) / 2
+  const centerY = (rotScaledBounds.min[1] + rotScaledBounds.max[1]) / 2
+  return {
+    x: roundTo(buildVolume.x / 2 - centerX, 3),
+    y: roundTo(buildVolume.y / 2 - centerY, 3),
+  }
+}
+
+/**
  * Computes centered + bed-dropped position_mm for the given build volume.
  */
 export function computeCenteredDroppedPosition(
   rotScaledBounds: BoundsMM,
   buildVolume: Vec3,
 ): Vec3 {
-  const centerX = (rotScaledBounds.min[0] + rotScaledBounds.max[0]) / 2
-  const centerY = (rotScaledBounds.min[1] + rotScaledBounds.max[1]) / 2
+  const xy = computeCenteredXYPosition(rotScaledBounds, buildVolume)
   return {
-    x: roundTo(buildVolume.x / 2 - centerX, 3),
-    y: roundTo(buildVolume.y / 2 - centerY, 3),
+    x: xy.x,
+    y: xy.y,
     z: roundTo(-rotScaledBounds.min[2], 3),
   }
 }
@@ -219,7 +276,7 @@ export function validateBoundsAgainstBuildVolume(
         axis,
         direction: 'min',
         amountMm: amount,
-        message: `${axis} 轴负向超出 -${amount.toFixed(2)} mm`,
+        message: `${axis} -${amount.toFixed(2)} mm`,
       })
     }
     if (maxVal > bedMax + tolerance) {
@@ -228,7 +285,7 @@ export function validateBoundsAgainstBuildVolume(
         axis,
         direction: 'max',
         amountMm: amount,
-        message: `${axis} 轴正向超出 +${amount.toFixed(2)} mm`,
+        message: `${axis} +${amount.toFixed(2)} mm`,
       })
     }
   }
@@ -246,10 +303,10 @@ export function validateBoundsAgainstBuildVolume(
 
   let summaryMessage = ''
   if (!isValid) {
-    const axisDetail = overflows.map((o) => o.message).join('；')
+    const axisDetail = overflows.map((o) => o.message).join('，')
     summaryMessage = isOversized
-      ? `${axisDetail}。模型包络尺寸大于当前打印缸，请调大打印缸尺寸或缩小模型缩放/收缩系数。`
-      : axisDetail
+      ? `超出打印盘（${axisDetail}），模型包络大于当前打印缸`
+      : `超出打印盘（${axisDetail}）`
   }
 
   return {
@@ -258,6 +315,59 @@ export function validateBoundsAgainstBuildVolume(
     overflows,
     bounds,
     summaryMessage,
+  }
+}
+
+/**
+ * Lay-on-Face quaternion alignment (brief-v2.md §6.6):
+ * 1. n_rot = q_cur * n_local (strictly WITHOUT outer anisotropic shrinkage!)
+ * 2. Shortest quaternion q_delta rotating n_rot to (0, 0, -1).
+ *    When n_rot ≈ (0, 0, +1) (180° opposite), rotate 180° around +X axis.
+ * 3. q_new = q_delta * q_cur, converted back to intrinsic Euler 'XYZ' degrees.
+ */
+export function computeLayOnFaceRotationDeg(
+  localNormal: readonly [number, number, number],
+  currentRotationDeg: Vec3,
+): Vec3 {
+  const nLocal = new THREE.Vector3(localNormal[0], localNormal[1], localNormal[2])
+  if (nLocal.lengthSq() === 0) {
+    return { ...currentRotationDeg }
+  }
+  nLocal.normalize()
+
+  const qCur = new THREE.Quaternion().setFromEuler(
+    new THREE.Euler(
+      currentRotationDeg.x * DEG_TO_RAD,
+      currentRotationDeg.y * DEG_TO_RAD,
+      currentRotationDeg.z * DEG_TO_RAD,
+      'XYZ',
+    ),
+  )
+
+  const nRot = nLocal.clone().applyQuaternion(qCur).normalize()
+  const target = new THREE.Vector3(0, 0, -1)
+  const dot = nRot.dot(target)
+  const axis = new THREE.Vector3().crossVectors(nRot, target)
+  const sinAngle = Math.hypot(axis.x, axis.y, axis.z)
+  const qDelta = new THREE.Quaternion()
+  if (sinAngle > 0) {
+    qDelta.setFromAxisAngle(axis.divideScalar(sinAngle), Math.atan2(sinAngle, dot))
+  } else if (dot < 0) {
+    qDelta.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI)
+  }
+
+  const qNew = qDelta.multiply(qCur).normalize()
+  const matrix = new THREE.Matrix4().makeRotationFromQuaternion(qNew).elements
+  const cosY = Math.hypot(matrix[0], matrix[4])
+  const singular = cosY <= Number.EPSILON * 4
+  const rx = singular ? Math.atan2(matrix[6], matrix[5]) : Math.atan2(-matrix[9], matrix[10])
+  const ry = Math.atan2(matrix[8], cosY)
+  const rz = singular ? 0 : Math.atan2(-matrix[4], matrix[0])
+
+  return {
+    x: roundTo(rx * RAD_TO_DEG, 3),
+    y: roundTo(ry * RAD_TO_DEG, 3),
+    z: roundTo(rz * RAD_TO_DEG, 3),
   }
 }
 

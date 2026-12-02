@@ -7,6 +7,7 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [vue()],
+    test: { testTransformMode: { web: ['**/slicerComponents.spec.ts'] } },
     server: {
       host: '127.0.0.1',
       port: 5173,

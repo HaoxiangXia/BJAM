@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import math
 import time
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 import pytest
 import trimesh
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from app.config import Settings
 from app.main import create_app
@@ -29,7 +31,10 @@ def build_holed_overhang() -> trimesh.Trimesh:
     pillar_r = _box([4, 8, 14], [18, 0, 7])
     body = trimesh.boolean.union([base, pillar_l, pillar_r, roof], engine="manifold")
     hole = trimesh.creation.cylinder(
-        radius=5, height=6, sections=64, transform=trimesh.transformations.translation_matrix([0, 0, 2])
+        radius=5,
+        height=6,
+        sections=64,
+        transform=trimesh.transformations.translation_matrix([0, 0, 2]),
     )
     mesh = trimesh.boolean.difference([body, hole], engine="manifold")
     assert mesh.is_watertight
@@ -51,12 +56,32 @@ def build_box() -> trimesh.Trimesh:
     return _box([20, 10, 5], [0, 0, 0])
 
 
+def build_nested_island() -> trimesh.Trimesh:
+    """A thin frame around a larger second ring with a solid central island."""
+    outer = _box([40, 40, 4], [0, 0, 2])
+    frame = trimesh.boolean.difference([outer, _box([39, 39, 6], [0, 0, 2])], engine="manifold")
+    ring = trimesh.boolean.difference(
+        [_box([32, 32, 4], [0, 0, 2]), _box([28, 28, 6], [0, 0, 2])], engine="manifold"
+    )
+    island = _box([12, 12, 4], [0, 0, 2])
+    mesh = trimesh.util.concatenate([frame, ring, island])
+    assert len(mesh.split(only_watertight=False)) == 3
+    return mesh
+
+
+def build_tall_box() -> trimesh.Trimesh:
+    """20 x 20 x 100 mm solid for long-running job / cancellation tests."""
+    return _box([20, 20, 100], [0, 0, 50])
+
+
 @pytest.fixture(scope="session")
 def fixture_meshes() -> dict[str, trimesh.Trimesh]:
     return {
         "holed": build_holed_overhang(),
         "l_shape": build_l_shape(),
         "box": build_box(),
+        "nested": build_nested_island(),
+        "tall": build_tall_box(),
     }
 
 
@@ -64,19 +89,14 @@ def fixture_meshes() -> dict[str, trimesh.Trimesh]:
 def fixture_dir(tmp_path_factory) -> Path:
     directory = tmp_path_factory.mktemp("fixtures")
     meshes = {
-        "holed": build_holed_overhang(),
+        "holed_overhang": build_holed_overhang(),
         "l_shape": build_l_shape(),
         "box": build_box(),
+        "nested": build_nested_island(),
+        "tall": build_tall_box(),
     }
-    (directory / "holed_overhang.stl").write_bytes(
-        trimesh.exchange.stl.export_stl(meshes["holed"])
-    )
-    (directory / "l_shape.stl").write_bytes(
-        trimesh.exchange.stl.export_stl(meshes["l_shape"])
-    )
-    (directory / "box.stl").write_bytes(
-        trimesh.exchange.stl.export_stl(meshes["box"])
-    )
+    for name, mesh in meshes.items():
+        (directory / f"{name}.stl").write_bytes(trimesh.exchange.stl.export_stl(mesh))
     (directory / "box_ascii.stl").write_text(
         trimesh.exchange.stl.export_stl_ascii(meshes["box"]), encoding="ascii"
     )
@@ -85,8 +105,7 @@ def fixture_dir(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="session")
 def settings(tmp_path_factory) -> Settings:
-    cache_dir = tmp_path_factory.mktemp("backend-cache")
-    return Settings(cache_dir=cache_dir)
+    return Settings(cache_dir=tmp_path_factory.mktemp("backend-cache"))
 
 
 @pytest.fixture(scope="session")
@@ -96,32 +115,32 @@ def client(settings):
         yield test_client
 
 
-def upload_file(client: TestClient, path: Path, filename: str | None = None, **form):
+def upload_file(client: TestClient, path: Path, filename: str | None = None):
     with path.open("rb") as handle:
         return client.post(
             "/api/models/upload",
             files={"file": (filename or path.name, handle, "application/octet-stream")},
-            data=form,
         )
+
+
+def open_local(client: TestClient, path: Path):
+    return client.post("/api/models/open", json={"file_path": str(path)})
 
 
 def make_slice_request(
     model_id: str,
     *,
-    bed=(50.0, 50.0, 20.0),
-    position=(25.0, 25.0, 5.0),
+    bed=(50.0, 40.0, 20.0),
+    position=(25.0, 20.0, 7.0),
     rotation=(0.0, 0.0, 0.0),
     scale=1.0,
     shrinkage=(1.0, 1.0, 1.0),
-    layer_height_um=1000.0,
-    dpi=100,
-    polarity="white_jet",
-    mirror_x=False,
-    mirror_y=False,
+    layer_height_um=500.0,
+    dpi=300,
 ):
     return {
         "model_id": model_id,
-        "build_volume": {"x": bed[0], "y": bed[1], "z": bed[2]},
+        "bed_size_mm": {"x": bed[0], "y": bed[1], "z": bed[2]},
         "transform": {
             "position_mm": {"x": position[0], "y": position[1], "z": position[2]},
             "rotation_deg": {"x": rotation[0], "y": rotation[1], "z": rotation[2]},
@@ -131,14 +150,11 @@ def make_slice_request(
         "slice_params": {
             "layer_height_um": layer_height_um,
             "dpi": dpi,
-            "polarity": polarity,
-            "mirror_x": mirror_x,
-            "mirror_y": mirror_y,
         },
     }
 
 
-def wait_for_job(client: TestClient, job_id: str, timeout: float = 180.0) -> dict:
+def wait_for_job(client: TestClient, job_id: str, timeout: float = 300.0) -> dict:
     deadline = time.monotonic() + timeout
     while True:
         response = client.get(f"/api/slice/jobs/{job_id}")
@@ -155,18 +171,14 @@ def layer_array(client: TestClient, job_id: str, index: int):
     response = client.get(f"/api/slice/jobs/{job_id}/layers/{index}")
     assert response.status_code == 200, response.text
     assert response.headers["content-type"] == "image/png"
-    from io import BytesIO
-
-    from PIL import Image
-    import numpy as np
-
     image = Image.open(BytesIO(response.content))
     assert image.mode == "1"
     return image, np.asarray(image)
 
 
 def pixel_at(arr, x_mm: float, y_mm: float, bed_x: float, bed_y: float, mm_per_px: float):
+    """Sample the canvas exactly as the engine maps it (row 0 == Y = bedY)."""
     height, width = arr.shape
     col = max(0, min(width - 1, int(math.floor(x_mm / mm_per_px))))
-    row = max(0, min(height - 1, int(height - 1 - math.floor(y_mm / mm_per_px))))
+    row = max(0, min(height - 1, int(math.floor(height - y_mm / mm_per_px))))
     return bool(arr[row, col])

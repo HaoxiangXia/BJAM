@@ -1,23 +1,30 @@
-"""FastAPI application exposing the frozen BJAM V1.0 backend contract."""
+"""FastAPI application exposing the frozen BJAM V2.0 backend contract."""
 
 from __future__ import annotations
 
 import importlib.util
 import logging
-import math
+import os
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from .config import APP_VERSION, Settings
-from .jobs import JobManager, SliceValidationError
-from .loaders import ModelParseError, parse_model
-from .model_store import ModelStore
-from .schemas import SliceJobRequest
+from .core.job_manager import JobManager, SliceValidationError
+from .core.loader import (
+    MODEL_ID_RE,
+    SUPPORTED_SUFFIXES,
+    ModelParseError,
+    ModelStore,
+    parse_model,
+)
+from .core.transform import TransformSpec
+from .schemas import OpenModelRequest, SliceJobRequest
 
 logger = logging.getLogger(__name__)
 
@@ -70,64 +77,73 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def health() -> dict:
         return {
             "status": "ok",
-            "ocp_available": _module_available("OCP"),
-            "cascadio_available": _module_available("cascadio"),
             "version": APP_VERSION,
+            "cascadio_available": _module_available("cascadio"),
+            "ocp_available": _module_available("OCP"),
         }
 
+    @app.post("/api/models/open")
+    def open_model(payload: OpenModelRequest, request: Request):
+        """Open a local CAD file by absolute path (test / desktop integration)."""
+        ctx: AppState = request.app.state.ctx
+        path = Path(payload.file_path.strip()).expanduser()
+        if not path.is_absolute():
+            raise HTTPException(status_code=400, detail="file_path 必须是绝对路径")
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="文件不存在")
+        suffix = path.suffix.lower()
+        if suffix not in SUPPORTED_SUFFIXES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的文件格式：{suffix or '未知'}（仅支持 .stl / .step / .stp）",
+            )
+        try:
+            record, cached = ctx.models.open_path(path)
+        except ModelParseError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail=f"文件不可读：{exc}") from exc
+        return record.public(cached)
+
     @app.post("/api/models/upload")
-    async def upload_model(
-        request: Request,
-        file: UploadFile = File(...),
-        linear_deflection: float = Form(0.01, gt=0.0, le=10.0),
-        angular_deflection: float = Form(0.1, gt=0.0, le=math.pi),
-    ):
+    async def upload_model(request: Request, file: UploadFile = File(...)):
+        """Browser multipart upload (same response shape as ``open``)."""
         ctx: AppState = request.app.state.ctx
         filename = file.filename or ""
         suffix = Path(filename).suffix.lower()
-        if suffix not in {".stl", ".step", ".stp"}:
+        if suffix not in SUPPORTED_SUFFIXES:
             raise HTTPException(
                 status_code=400,
                 detail=f"不支持的文件格式：{suffix or '未知'}（仅支持 .stl / .step / .stp）",
             )
 
-        tmp_path = Path(
-            await run_in_threadpool(
-                _reserve_temp_path, ctx.settings.tmp_dir, suffix
-            )
-        )
+        tmp_path = Path(await run_in_threadpool(_reserve_temp_path, ctx.settings.tmp_dir, suffix))
         try:
             try:
                 await _stream_upload(file, tmp_path, ctx.settings.max_upload_bytes)
             except HTTPException:
                 raise
             try:
-                parsed = await run_in_threadpool(
-                    parse_model,
-                    tmp_path,
-                    suffix,
-                    linear_deflection,
-                    angular_deflection,
-                )
+                parsed = await run_in_threadpool(parse_model, tmp_path, suffix)
             except ModelParseError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            record = await run_in_threadpool(ctx.models.add, parsed, filename)
+            record = await run_in_threadpool(ctx.models.add_uploaded, parsed, filename)
         finally:
             await file.close()
             tmp_path.unlink(missing_ok=True)
 
-        return record.public()
+        return record.public(False)
 
-    @app.get("/api/models/{model_id}/preview.stl")
+    @app.get("/api/models/{model_id}/mesh.glb")
     def preview_mesh(model_id: str, request: Request):
         ctx: AppState = request.app.state.ctx
         record = ctx.models.get(model_id)
-        if record is None or not record.preview_path.is_file():
+        if record is None or not MODEL_ID_RE.match(model_id) or not record.glb_path.is_file():
             raise HTTPException(status_code=404, detail="模型不存在")
         return FileResponse(
-            record.preview_path,
-            media_type="model/stl",
-            headers={"Cache-Control": "public, max-age=3600"},
+            record.glb_path,
+            media_type="model/gltf-binary",
+            headers={"Cache-Control": "public, max-age=86400"},
         )
 
     @app.post("/api/slice/jobs", status_code=202)
@@ -137,17 +153,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if model is None:
             raise HTTPException(status_code=404, detail="模型不存在")
         try:
-            record, transformed_mesh = await run_in_threadpool(
-                ctx.jobs.prepare, model, payload
-            )
+            record = await run_in_threadpool(ctx.jobs.prepare, model, payload)
         except SliceValidationError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-        ctx.jobs.submit(record, transformed_mesh, payload.slice_params)
+        ctx.jobs.submit(record, model.mesh, TransformSpec.from_payload(payload.transform))
         return {
             "job_id": record.job_id,
             "status": "queued",
             "estimated_layers": record.total_layers,
-            "total_layers": record.total_layers,
             "image_width_px": record.image_width_px,
             "image_height_px": record.image_height_px,
         }
@@ -163,16 +176,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/slice/jobs/{job_id}/layers/{index}")
     def get_layer(job_id: str, index: int, request: Request):
         ctx: AppState = request.app.state.ctx
-        record = ctx.jobs.get(job_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail="切片任务不存在")
-        if index < 0 or index >= record.total_layers:
-            raise HTTPException(status_code=404, detail="层号越界")
-        path = record.layer_path(index)
-        if not path.is_file():
+        try:
+            data = ctx.jobs.read_layer(job_id, index)
+        except SliceValidationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        if data is None:
             raise HTTPException(status_code=404, detail="该层尚未生成")
-        return FileResponse(
-            path,
+        return Response(
+            data,
             media_type="image/png",
             headers={"Cache-Control": "public, max-age=3600"},
         )
@@ -180,8 +191,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/api/slice/jobs/{job_id}")
     def delete_slice_job(job_id: str, request: Request):
         ctx: AppState = request.app.state.ctx
-        deleted = ctx.jobs.delete(job_id)
-        if not deleted:
+        if not ctx.jobs.delete(job_id):
             raise HTTPException(status_code=404, detail="切片任务不存在")
         return {"deleted": True, "job_id": job_id}
 
@@ -189,9 +199,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 def _reserve_temp_path(directory: Path, suffix: str) -> Path:
-    import os
-    import tempfile
-
     directory.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(dir=directory, suffix=suffix)
     os.close(descriptor)
@@ -209,9 +216,7 @@ async def _stream_upload(file: UploadFile, path: Path, max_bytes: int) -> None:
             if total > max_bytes:
                 raise HTTPException(
                     status_code=413,
-                    detail=(
-                        f"文件超过 {max_bytes / (1024 * 1024):.0f} MB 上传上限"
-                    ),
+                    detail=f"文件超过 {max_bytes / (1024 * 1024):.0f} MB 上传上限",
                 )
             output.write(chunk)
 

@@ -10,9 +10,9 @@ def test_health_contract(client):
     payload = response.json()
     assert payload == {
         "status": "ok",
-        "ocp_available": False,
+        "version": "2.0.0",
         "cascadio_available": True,
-        "version": "1.0.0",
+        "ocp_available": False,
     }
 
 
@@ -29,7 +29,6 @@ def test_cors_preflight_for_vite_origin(client):
 
 
 def test_health_without_lifespan_still_responds(settings):
-    # Direct construction is used by uvicorn; health must not require startup work.
     app = create_app(Settings(cache_dir=settings.cache_dir / "no-lifespan"))
     with TestClient(app) as test_client:
         assert test_client.get("/api/health").status_code == 200

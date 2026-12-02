@@ -28,16 +28,28 @@ export type PolarityMode = 'white_jet' | 'black_jet'
 export interface SliceParams {
   layer_height_um: number
   dpi: number
+}
+
+export interface DisplayOptions {
   polarity: PolarityMode
   mirror_x: boolean
   mirror_y: boolean
+  ghost_enabled: boolean
 }
 
 export interface HealthResponse {
   status: string
-  ocp_available: boolean
-  cascadio_available: boolean
   version: string
+  cascadio_available: boolean
+  ocp_available: boolean
+}
+
+export interface CandidateFace {
+  id: number
+  normal: [number, number, number]
+  centroid: [number, number, number]
+  area: number
+  triangles: number[][]
 }
 
 export interface UploadedModel {
@@ -45,15 +57,17 @@ export interface UploadedModel {
   filename: string
   format: 'stl' | 'step' | 'stp' | string
   preview_mesh_url: string
-  raw_bounds_mm: BoundsMM
+  raw_extents_mm: [number, number, number]
   triangle_count: number
   is_watertight: boolean
+  cached: boolean
+  candidate_faces: CandidateFace[]
   warnings: string[]
 }
 
 export interface SliceJobCreateRequest {
   model_id: string
-  build_volume: Vec3
+  bed_size_mm: Vec3
   transform: ModelTransform
   slice_params: SliceParams
 }
@@ -84,8 +98,6 @@ export interface SliceJobStatusResponse {
   image_width_px: number
   image_height_px: number
   mm_per_px: number
-  model_z_min_mm: number
-  model_z_max_mm: number
   transformed_bounds_mm: BoundsMM
   error: string | null
   layers_meta: LayerMeta[]
@@ -96,7 +108,8 @@ export interface DeleteJobResponse {
   job_id: string
 }
 
-export type ViewMode = '3d' | 'split' | '2d'
+export type WorkbenchMode = 'prepare' | 'preview'
+export type PreviewSubMode = '3d' | '2d' | 'split'
 export type GizmoMode = 'view' | 'translate' | 'rotate'
 export type CameraViewPreset = 'iso' | 'top' | 'front' | 'right'
 

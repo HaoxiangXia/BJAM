@@ -1,4 +1,4 @@
-"""Runtime configuration for the BJAM V1.0 backend."""
+"""Runtime configuration for the BJAM V2.0 backend."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.0.0"
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache"
 
 
@@ -21,25 +21,37 @@ def _env_int(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+def _default_slice_workers() -> int:
+    """One worker on 1-2 core machines: slicing is GIL-bound pure Python, so
+    a second thread adds no throughput there and only starves the UI."""
+    return max(1, min(2, (os.cpu_count() or 2) - 1))
+
+
 @dataclass(frozen=True)
 class Settings:
     """All tunables in one immutable object (easy to override in tests)."""
 
-    cache_dir: Path = field(default_factory=lambda: Path(os.environ.get("BJAM_CACHE_DIR", DEFAULT_CACHE_DIR)))
+    cache_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("BJAM_CACHE_DIR", DEFAULT_CACHE_DIR))
+    )
     max_upload_bytes: int = 200 * 1024 * 1024
     # Image guard rails: a 200 mm bed at 2400 dpi would be 357 megapixels.
     # 250 MP keeps a single 1-bit canvas below ~32 MB while covering every
     # documented 300/600/1200 dpi workflow.
     max_image_dim: int = 20_000
     max_image_pixels: int = 250_000_000
-    slice_workers: int = 2
-    save_workers: int = 2
+    max_job_layers: int = 10_000
+    max_job_disk_bytes: int = 4 * 1024**3
+    slice_workers: int = field(default_factory=_default_slice_workers)
     # Float tolerance for the server-side out-of-bounds reject (mm).
     bounds_tolerance_mm: float = 1e-3
     cors_origins: tuple[str, ...] = (
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "cache_dir", Path(self.cache_dir))
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -48,8 +60,9 @@ class Settings:
             max_upload_bytes=_env_int("BJAM_MAX_UPLOAD_BYTES", 200 * 1024 * 1024),
             max_image_dim=_env_int("BJAM_MAX_IMAGE_DIM", 20_000),
             max_image_pixels=_env_int("BJAM_MAX_IMAGE_PIXELS", 250_000_000),
-            slice_workers=_env_int("BJAM_SLICE_WORKERS", 2),
-            save_workers=_env_int("BJAM_SAVE_WORKERS", 2),
+            max_job_layers=_env_int("BJAM_MAX_JOB_LAYERS", 10_000),
+            max_job_disk_bytes=_env_int("BJAM_MAX_JOB_DISK_BYTES", 4 * 1024**3),
+            slice_workers=_env_int("BJAM_SLICE_WORKERS", _default_slice_workers()),
         )
 
     @property

@@ -1,379 +1,261 @@
 <script setup lang="ts">
 import {
+  AlertCircle,
   Box,
   Compass,
+  FlipVertical2,
   Move,
   RotateCw,
   Upload,
-  AlertCircle,
   X,
 } from 'lucide-vue-next'
 import * as THREE from 'three'
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
-import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
-import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type {
-  BoundsMM,
-  CameraViewPreset,
-  GizmoMode,
-  ModelTransform,
-  UploadedModel,
-  Vec3,
-} from '../types/slicer'
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { fetchModelGlbBuffer } from '../api/client'
+import { useSlicerStore } from '../stores/slicerStore'
+import { LayOnFaceOverlay } from '../three/LayOnFaceOverlay'
+import { ModelRig } from '../three/ModelRig'
+import { disposeObjectHierarchy, SceneManager } from '../three/SceneManager'
+import { SliceClipPreview } from '../three/SliceClipPreview'
+import type { CameraViewPreset, GizmoMode } from '../types/slicer'
 
-// Enforce Z-Up engineering coordinate system globally before instantiating cameras/scenes
-THREE.Object3D.DEFAULT_UP.set(0, 0, 1)
-
-const props = defineProps<{
-  buildVolume: Vec3
-  uploadedModel: UploadedModel | null
-  transform: ModelTransform
-  worldBounds: BoundsMM | null
-  autoDrop: boolean
-  isOutOfBounds: boolean
-  gizmoMode: GizmoMode
-  slicePlaneZMm: number | null
-  showSlicePlane: boolean
-  uploadState: {
-    uploading: boolean
-    progressPct: number
-    stageText: string
-    error: string | null
-  }
-}>()
-
-const emit = defineEmits<{
-  (e: 'update:gizmoMode', mode: GizmoMode): void
-  (e: 'gizmoTransform', pos: Vec3, rotDeg: Vec3): void
-  (e: 'meshLoaded', vertices: Float32Array): void
-  (e: 'uploadFile', file: File): void
-  (e: 'clearUploadError'): void
-}>()
+const store = useSlicerStore()
 
 const containerRef = ref<HTMLDivElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const isDragOver = ref(false)
 const meshLoading = ref(false)
 const meshLoadError = ref<string | null>(null)
+const hoveredFaceArea = ref<number | null>(null)
+const hoveredFaceId = ref<number | null>(null)
 
-let scene: THREE.Scene
-let camera: THREE.PerspectiveCamera
-let renderer: THREE.WebGLRenderer
-let orbitControls: OrbitControls
-let transformControls: TransformControls
-let resizeObserver: ResizeObserver | null = null
-let animFrameId = 0
-
-let bedGroup: THREE.Group
-let slicePlaneGroup: THREE.Group
-let modelMesh: THREE.Mesh | null = null
+let sceneMgr: SceneManager | null = null
+let modelRig: ModelRig | null = null
+let layOnFaceOverlay: LayOnFaceOverlay | null = null
+let sliceClipPreview: SliceClipPreview | null = null
 let isGizmoDragging = false
-let stlLoadToken = 0
+let isCancellingGizmo = false
+let activeGizmoDragMode: GizmoMode | null = null
+let glbAbortController: AbortController | null = null
+let pointerDownPos: { x: number; y: number } | null = null
 
-const validMaterial = new THREE.MeshStandardMaterial({
-  color: 0xa4b3c4,
-  metalness: 0.34,
-  roughness: 0.44,
-  side: THREE.DoubleSide,
+const isPreviewSliceActive = computed(
+  () => store.workbenchMode === 'preview' && store.hasCompletedSlice,
+)
+
+const sliceRasterSize = computed(() => {
+  const job = store.sliceJob
+  return {
+    rasterWidthMm: job ? job.image_width_px * job.mm_per_px : 0,
+    rasterHeightMm: job ? job.image_height_px * job.mm_per_px : 0,
+  }
 })
 
-const invalidMaterial = new THREE.MeshStandardMaterial({
-  color: 0xfa5252,
-  emissive: 0x5c1010,
-  emissiveIntensity: 0.45,
-  transparent: true,
-  opacity: 0.72,
-  metalness: 0.15,
-  roughness: 0.4,
-  side: THREE.DoubleSide,
-})
+const is3DVisible = computed(
+  () => store.workbenchMode === 'prepare' || store.previewSubMode !== '2d',
+)
 
-function disposeGroupChildren(group: THREE.Group) {
-  while (group.children.length > 0) {
-    const child = group.children[0]
-    group.remove(child)
-    child.traverse((obj) => {
-      if ((obj as THREE.Mesh).geometry) {
-        ;(obj as THREE.Mesh).geometry.dispose()
-      }
-      const mat = (obj as THREE.Mesh).material
-      if (Array.isArray(mat)) {
-        mat.forEach((m) => m.dispose())
-      } else if (mat) {
-        mat.dispose()
-      }
-    })
+function cancelGizmoDrag() {
+  if (!sceneMgr) return
+  const tc = sceneMgr.transformControls
+  if (!isGizmoDragging && !tc.dragging) return
+
+  isCancellingGizmo = true
+  try {
+    const tcInternal = tc as unknown as {
+      _onPointerMove?: EventListener
+      pointerUp?: (pointer: null) => void
+    }
+    if (tcInternal._onPointerMove) {
+      sceneMgr.renderer.domElement.removeEventListener('pointermove', tcInternal._onPointerMove)
+    }
+    if (tc.dragging) {
+      tcInternal.pointerUp?.(null)
+    }
+    isGizmoDragging = false
+    activeGizmoDragMode = null
+    sceneMgr.orbitControls.enabled = true
+    sceneMgr.resetOrbitPointerState()
+    store.cancelGizmoTransform()
+    syncRigFromStore()
+  } finally {
+    isCancellingGizmo = false
   }
-}
-
-function rebuildBuildChamber() {
-  if (!bedGroup) return
-  disposeGroupChildren(bedGroup)
-
-  const { x: bx, y: by, z: bz } = props.buildVolume
-
-  // 1. Dark powder bed plate at z = -0.05
-  const plateGeo = new THREE.PlaneGeometry(bx, by)
-  const plateMat = new THREE.MeshStandardMaterial({
-    color: 0x141820,
-    roughness: 0.9,
-    metalness: 0.1,
-    side: THREE.DoubleSide,
-  })
-  const plate = new THREE.Mesh(plateGeo, plateMat)
-  plate.position.set(bx / 2, by / 2, -0.05)
-  bedGroup.add(plate)
-
-  // 2. 10 mm grid lines & 50 mm major lines on z = 0
-  const minorPoints: number[] = []
-  const majorPoints: number[] = []
-
-  for (let x = 0; x <= bx + 1e-4; x += 10) {
-    const clampedX = Math.min(x, bx)
-    const target = Math.round(x) % 50 === 0 ? majorPoints : minorPoints
-    target.push(clampedX, 0, 0.02, clampedX, by, 0.02)
-  }
-  for (let y = 0; y <= by + 1e-4; y += 10) {
-    const clampedY = Math.min(y, by)
-    const target = Math.round(y) % 50 === 0 ? majorPoints : minorPoints
-    target.push(0, clampedY, 0.02, bx, clampedY, 0.02)
-  }
-
-  if (minorPoints.length > 0) {
-    const minorGeo = new THREE.BufferGeometry()
-    minorGeo.setAttribute('position', new THREE.Float32BufferAttribute(minorPoints, 3))
-    const minorMat = new THREE.LineBasicMaterial({
-      color: 0x222934,
-      transparent: true,
-      opacity: 0.85,
-    })
-    bedGroup.add(new THREE.LineSegments(minorGeo, minorMat))
-  }
-
-  if (majorPoints.length > 0) {
-    const majorGeo = new THREE.BufferGeometry()
-    majorGeo.setAttribute('position', new THREE.Float32BufferAttribute(majorPoints, 3))
-    const majorMat = new THREE.LineBasicMaterial({
-      color: 0x344050,
-      transparent: true,
-      opacity: 0.95,
-    })
-    bedGroup.add(new THREE.LineSegments(majorGeo, majorMat))
-  }
-
-  // 3. Build volume wireframe box [0, bx] x [0, by] x [0, bz]
-  const boxGeo = new THREE.BoxGeometry(bx, by, bz)
-  const edgesGeo = new THREE.EdgesGeometry(boxGeo)
-  boxGeo.dispose()
-  const edgesMat = new THREE.LineBasicMaterial({
-    color: 0x45566c,
-    transparent: true,
-    opacity: 0.85,
-  })
-  const chamberWireframe = new THREE.LineSegments(edgesGeo, edgesMat)
-  chamberWireframe.position.set(bx / 2, by / 2, bz / 2)
-  bedGroup.add(chamberWireframe)
-
-  // 4. Crisp base perimeter highlight at z = 0.05
-  const baseRectPts = [
-    new THREE.Vector3(0, 0, 0.05),
-    new THREE.Vector3(bx, 0, 0.05),
-    new THREE.Vector3(bx, by, 0.05),
-    new THREE.Vector3(0, by, 0.05),
-  ]
-  const baseRectGeo = new THREE.BufferGeometry().setFromPoints(baseRectPts)
-  const baseRectMat = new THREE.LineBasicMaterial({ color: 0x5c728f })
-  bedGroup.add(new THREE.LineLoop(baseRectGeo, baseRectMat))
-
-  // 5. Origin triad at (0, 0, 0)
-  const triadLen = Math.max(18, Math.min(45, Math.min(bx, by, bz) * 0.2))
-  const addAxisLine = (end: [number, number, number], color: number) => {
-    const g = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(0, 0, 0.08),
-      new THREE.Vector3(end[0], end[1], end[2]),
-    ])
-    const m = new THREE.LineBasicMaterial({ color })
-    bedGroup.add(new THREE.Line(g, m))
-  }
-  addAxisLine([triadLen, 0, 0.08], 0xfa5252) // X Red
-  addAxisLine([0, triadLen, 0.08], 0x40c057) // Y Green
-  addAxisLine([0, 0, triadLen], 0x339af0) // Z Blue
-}
-
-function rebuildSlicePlane() {
-  if (!slicePlaneGroup) return
-  disposeGroupChildren(slicePlaneGroup)
-
-  if (!props.showSlicePlane || props.slicePlaneZMm === null) {
-    slicePlaneGroup.visible = false
-    return
-  }
-
-  const { x: bx, y: by } = props.buildVolume
-  const z = props.slicePlaneZMm
-
-  const planeGeo = new THREE.PlaneGeometry(bx, by)
-  const planeMat = new THREE.MeshBasicMaterial({
-    color: 0x22b8cf,
-    transparent: true,
-    opacity: 0.14,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  })
-  const planeMesh = new THREE.Mesh(planeGeo, planeMat)
-  planeMesh.position.set(bx / 2, by / 2, z)
-  slicePlaneGroup.add(planeMesh)
-
-  const borderPts = [
-    new THREE.Vector3(0, 0, z),
-    new THREE.Vector3(bx, 0, z),
-    new THREE.Vector3(bx, by, z),
-    new THREE.Vector3(0, by, z),
-  ]
-  const borderGeo = new THREE.BufferGeometry().setFromPoints(borderPts)
-  const borderMat = new THREE.LineBasicMaterial({
-    color: 0x3bc9db,
-    transparent: true,
-    opacity: 0.95,
-  })
-  slicePlaneGroup.add(new THREE.LineLoop(borderGeo, borderMat))
-  slicePlaneGroup.visible = true
-}
-
-function applyTransformPropsToMesh() {
-  if (!modelMesh || isGizmoDragging) return
-  const t = props.transform
-  modelMesh.scale.set(
-    t.uniform_scale * t.shrinkage.x,
-    t.uniform_scale * t.shrinkage.y,
-    t.uniform_scale * t.shrinkage.z,
-  )
-  modelMesh.rotation.order = 'XYZ'
-  modelMesh.rotation.set(
-    THREE.MathUtils.degToRad(t.rotation_deg.x),
-    THREE.MathUtils.degToRad(t.rotation_deg.y),
-    THREE.MathUtils.degToRad(t.rotation_deg.z),
-  )
-  modelMesh.position.set(t.position_mm.x, t.position_mm.y, t.position_mm.z)
-  modelMesh.updateMatrixWorld(true)
-}
-
-function updateMeshMaterial() {
-  if (!modelMesh) return
-  modelMesh.material = props.isOutOfBounds ? invalidMaterial : validMaterial
 }
 
 function updateGizmoState() {
-  if (!transformControls) return
-  if (!modelMesh || props.gizmoMode === 'view') {
-    transformControls.detach()
-    transformControls.enabled = false
-    transformControls.getHelper().visible = false
+  if (!sceneMgr || !modelRig) return
+  const tc = sceneMgr.transformControls
+
+  if (
+    !modelRig.hasModel() ||
+    store.workbenchMode !== 'prepare' ||
+    store.layOnFaceActive ||
+    store.gizmoMode === 'view'
+  ) {
+    cancelGizmoDrag()
+    tc.detach()
+    tc.enabled = false
+    tc.getHelper().visible = false
+    sceneMgr.requestRender()
     return
   }
 
-  transformControls.attach(modelMesh)
-  transformControls.enabled = true
-  transformControls.getHelper().visible = true
-  transformControls.setMode(props.gizmoMode)
-  transformControls.showX = true
-  transformControls.showY = true
-  // Lock Z-drag handle when autoDrop is active in translate mode; allow all 3 axes in rotate mode
-  transformControls.showZ = props.gizmoMode === 'rotate' || !props.autoDrop
-}
-
-function setCameraView(preset: CameraViewPreset) {
-  if (!camera || !orbitControls) return
-  const { x: bx, y: by, z: bz } = props.buildVolume
-  const cx = bx / 2
-  const cy = by / 2
-  const cz = bz * 0.35
-  const maxDim = Math.max(bx, by, bz)
-  const dist = maxDim * 1.45
-
-  camera.up.set(0, 0, 1)
-
-  if (preset === 'iso') {
-    orbitControls.target.set(cx, cy, cz)
-    camera.position.set(cx + maxDim * 0.95, cy - maxDim * 1.05, cz + maxDim * 0.85)
-  } else if (preset === 'top') {
-    orbitControls.target.set(cx, cy, 0)
-    // Slight -Y offset avoids gimbal lock with Z-Up and keeps +X right, +Y up (matching 2D slice)
-    camera.position.set(cx, cy - 0.01, Math.max(bx, by) * 1.45)
-  } else if (preset === 'front') {
-    orbitControls.target.set(cx, cy, bz / 2)
-    camera.position.set(cx, cy - dist, bz / 2)
-  } else if (preset === 'right') {
-    orbitControls.target.set(cx, cy, bz / 2)
-    camera.position.set(cx + dist, cy, bz / 2)
+  if (tc.mode !== store.gizmoMode) {
+    cancelGizmoDrag()
   }
-
-  camera.lookAt(orbitControls.target)
-  orbitControls.update()
+  tc.attach(modelRig.gizmoProxy)
+  tc.enabled = true
+  tc.getHelper().visible = true
+  tc.setMode(store.gizmoMode)
+  tc.showX = true
+  tc.showY = true
+  tc.showZ = true
+  sceneMgr.requestRender()
 }
 
-async function loadPreviewMesh(url: string | null) {
-  const token = ++stlLoadToken
+function updateSliceClipState() {
+  if (!sliceClipPreview) return
+  sliceClipPreview.update({
+    enabled: isPreviewSliceActive.value,
+    zMm: store.currentLayerZMm,
+    bedSize: store.viewBedSize,
+    ...sliceRasterSize.value,
+    texture: store.activeLayerTexture,
+    display: store.displayOptions,
+  })
+  sceneMgr?.requestRender()
+}
+
+function syncRigFromStore() {
+  if (!modelRig) return
+  if (!isGizmoDragging) modelRig.applyTransform(store.viewTransform)
+  modelRig.setOutOfBounds(!isPreviewSliceActive.value && store.isOutOfBounds)
+  sceneMgr?.requestRender()
+}
+
+async function loadGlbModel(revision: number) {
+  glbAbortController?.abort()
+  glbAbortController = null
   meshLoadError.value = null
+  meshLoading.value = false
 
-  if (modelMesh) {
-    transformControls.detach()
-    scene.remove(modelMesh)
-    modelMesh.geometry.dispose()
-    modelMesh = null
-  }
+  if (!modelRig || !layOnFaceOverlay) return
+  cancelGizmoDrag()
+  modelRig.setModelObject(null)
+  layOnFaceOverlay.setCandidateFaces([])
+  hoveredFaceId.value = null
+  hoveredFaceArea.value = null
+  updateGizmoState()
+  updateSliceClipState()
+  const model = store.uploadedModel
+  if (!model) return
 
-  if (!url) {
-    updateGizmoState()
-    return
-  }
-
+  const controller = new AbortController()
+  glbAbortController = controller
   meshLoading.value = true
+
   try {
-    const loader = new STLLoader()
-    const response = await fetch(url)
-    if (!response.ok) {
-      throw new Error(`加载预览网格失败 (HTTP ${response.status})`)
+    const buffer = await fetchModelGlbBuffer(model.preview_mesh_url, controller.signal)
+    if (controller.signal.aborted || revision !== store.loadRevision) return
+
+    const loader = new GLTFLoader()
+    const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+      loader.parse(buffer, '', resolve, reject)
+    })
+    if (controller.signal.aborted || revision !== store.loadRevision) {
+      disposeObjectHierarchy(gltf.scene)
+      return
     }
-    const buffer = await response.arrayBuffer()
-    if (token !== stlLoadToken) return
 
-    const geometry = loader.parse(buffer)
-    geometry.computeBoundingBox()
-    geometry.computeBoundingSphere()
-
-    const posAttr = geometry.getAttribute('position')
-    const vertices = posAttr ? new Float32Array(posAttr.array as ArrayLike<number>) : new Float32Array()
-
-    const mesh = new THREE.Mesh(geometry, props.isOutOfBounds ? invalidMaterial : validMaterial)
-    mesh.rotation.order = 'XYZ'
-    modelMesh = mesh
-    scene.add(mesh)
-
-    emit('meshLoaded', vertices)
-    applyTransformPropsToMesh()
-    updateMeshMaterial()
+    const vertices = modelRig.setModelObject(gltf.scene)
+    if (!vertices?.length) {
+      modelRig.setModelObject(null)
+      throw new Error('模型网格没有顶点')
+    }
+    store.onPreviewMeshLoaded(vertices, revision)
+    layOnFaceOverlay.setCandidateFaces(model.candidate_faces)
+    layOnFaceOverlay.setActive(store.layOnFaceActive)
+    syncRigFromStore()
     updateGizmoState()
+    updateSliceClipState()
+    sceneMgr?.requestRender()
   } catch (err) {
-    if (token !== stlLoadToken) return
-    meshLoadError.value =
-      err instanceof Error ? err.message : '无法解析预览网格文件'
+    if (controller.signal.aborted || revision !== store.loadRevision) return
+    meshLoadError.value = `GLB 预览加载失败。${err instanceof Error ? err.message : ''}`
   } finally {
-    if (token === stlLoadToken) {
+    if (glbAbortController === controller) {
       meshLoading.value = false
     }
   }
 }
 
-function handleResize() {
-  if (!containerRef.value || !renderer || !camera) return
-  const width = containerRef.value.clientWidth
-  const height = containerRef.value.clientHeight
-  if (width <= 0 || height <= 0) return
-  camera.aspect = width / height
-  camera.updateProjectionMatrix()
-  renderer.setSize(width, height)
+function setCameraView(preset: CameraViewPreset) {
+  sceneMgr?.setCameraView(preset, store.viewBedSize)
+}
+
+function getPointerNdc(e: PointerEvent): THREE.Vector2 | null {
+  if (!sceneMgr) return null
+  const rect = sceneMgr.renderer.domElement.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return null
+  return new THREE.Vector2(
+    ((e.clientX - rect.left) / rect.width) * 2 - 1,
+    -((e.clientY - rect.top) / rect.height) * 2 + 1,
+  )
+}
+
+function onViewportPointerMove(e: PointerEvent) {
+  const model = modelRig?.getModelObject()
+  if (!sceneMgr || !layOnFaceOverlay || !store.layOnFaceActive || !model) {
+    if (hoveredFaceId.value !== null) {
+      hoveredFaceId.value = null
+      hoveredFaceArea.value = null
+      sceneMgr?.requestRender()
+    }
+    return
+  }
+  const ndc = getPointerNdc(e)
+  if (!ndc) return
+  const prevId = hoveredFaceId.value
+  const hit = layOnFaceOverlay.handlePointerMove(ndc, sceneMgr.camera, model)
+  const nextId = hit ? hit.id : null
+  hoveredFaceId.value = nextId
+  hoveredFaceArea.value = hit ? hit.area : null
+  if (prevId !== nextId) {
+    sceneMgr.requestRender()
+  }
+}
+
+function onViewportPointerDown(e: PointerEvent) {
+  if (e.button === 0) {
+    pointerDownPos = { x: e.clientX, y: e.clientY }
+  }
+}
+
+function onViewportPointerUp(e: PointerEvent) {
+  if (e.button !== 0 || !pointerDownPos) return
+  const dx = e.clientX - pointerDownPos.x
+  const dy = e.clientY - pointerDownPos.y
+  pointerDownPos = null
+  if (Math.hypot(dx, dy) > 5) return
+  const model = modelRig?.getModelObject()
+  if (!sceneMgr || !layOnFaceOverlay || !store.layOnFaceActive || !model) return
+
+  const ndc = getPointerNdc(e)
+  if (!ndc) return
+  const face = layOnFaceOverlay.pickFace(ndc, sceneMgr.camera, model)
+  if (face) {
+    store.applyLayOnFace(face)
+    hoveredFaceId.value = null
+    hoveredFaceArea.value = null
+    sceneMgr.requestRender()
+  }
+}
+
+function onViewportPointerCancel() {
+  pointerDownPos = null
+  cancelGizmoDrag()
 }
 
 function handleKeyDown(e: KeyboardEvent) {
@@ -387,14 +269,26 @@ function handleKeyDown(e: KeyboardEvent) {
   ) {
     return
   }
-  if (!props.uploadedModel) return
+  if (!store.uploadedModel || store.workbenchMode !== 'prepare') return
 
   if (e.key === 'Escape') {
-    emit('update:gizmoMode', 'view')
+    if (isGizmoDragging || sceneMgr?.transformControls.dragging) {
+      e.preventDefault()
+      cancelGizmoDrag()
+      return
+    }
+    if (store.layOnFaceActive) {
+      store.toggleLayOnFace(false)
+    } else {
+      store.setGizmoMode('view')
+    }
+  } else if (e.key === 'f' || e.key === 'F') {
+    e.preventDefault()
+    store.toggleLayOnFace()
   } else if (e.key === 'g' || e.key === 'G') {
-    emit('update:gizmoMode', 'translate')
+    store.setGizmoMode('translate')
   } else if (e.key === 'r' || e.key === 'R') {
-    emit('update:gizmoMode', 'rotate')
+    store.setGizmoMode('rotate')
   }
 }
 
@@ -411,10 +305,11 @@ function onDragLeave(e: DragEvent) {
 
 function onDrop(e: DragEvent) {
   e.preventDefault()
+  e.stopPropagation()
   isDragOver.value = false
   const file = e.dataTransfer?.files?.[0]
   if (file) {
-    emit('uploadFile', file)
+    void store.handleModelUpload(file)
   }
 }
 
@@ -426,7 +321,7 @@ function onFilePicked(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   if (file) {
-    emit('uploadFile', file)
+    void store.handleModelUpload(file)
   }
   input.value = ''
 }
@@ -435,177 +330,162 @@ onMounted(() => {
   const el = containerRef.value
   if (!el) return
 
-  scene = new THREE.Scene()
-  scene.background = new THREE.Color(0x0c0e12)
+  sceneMgr = new SceneManager(el)
+  store.setMaxTextureSize(sceneMgr.renderer.capabilities.maxTextureSize)
+  modelRig = new ModelRig(sceneMgr.scene)
+  layOnFaceOverlay = new LayOnFaceOverlay(modelRig.modelNode)
+  sliceClipPreview = new SliceClipPreview(sceneMgr.scene, modelRig)
 
-  camera = new THREE.PerspectiveCamera(
-    40,
-    Math.max(1, el.clientWidth) / Math.max(1, el.clientHeight),
-    0.5,
-    10000,
-  )
-  camera.up.set(0, 0, 1)
+  sceneMgr.rebuildBuildChamber(store.viewBedSize)
+  sceneMgr.setCameraView('iso', store.viewBedSize)
 
-  renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
-  renderer.setSize(el.clientWidth, el.clientHeight)
-  el.appendChild(renderer.domElement)
-
-  // Industrial 3-point + hemisphere CAD lighting
-  const hemiLight = new THREE.HemisphereLight(0xdce7f5, 0x1b2029, 0.95)
-  scene.add(hemiLight)
-
-  const keyLight = new THREE.DirectionalLight(0xffffff, 1.35)
-  keyLight.position.set(240, -180, 360)
-  scene.add(keyLight)
-
-  const rimLight = new THREE.DirectionalLight(0x8ecae6, 0.65)
-  rimLight.position.set(-220, 260, 140)
-  scene.add(rimLight)
-
-  bedGroup = new THREE.Group()
-  scene.add(bedGroup)
-  rebuildBuildChamber()
-
-  slicePlaneGroup = new THREE.Group()
-  slicePlaneGroup.visible = false
-  scene.add(slicePlaneGroup)
-
-  orbitControls = new OrbitControls(camera, renderer.domElement)
-  orbitControls.enableDamping = true
-  orbitControls.dampingFactor = 0.08
-  orbitControls.mouseButtons = {
-    LEFT: THREE.MOUSE.ROTATE,
-    MIDDLE: THREE.MOUSE.DOLLY,
-    RIGHT: THREE.MOUSE.PAN,
-  }
-
-  transformControls = new TransformControls(camera, renderer.domElement)
-  transformControls.setSpace('world')
-  transformControls.setSize(0.85)
-  scene.add(transformControls.getHelper())
-
-  transformControls.addEventListener('dragging-changed', (event) => {
+  const tc = sceneMgr.transformControls
+  tc.addEventListener('dragging-changed', (event) => {
     const dragging = Boolean(event.value)
-    isGizmoDragging = dragging
-    orbitControls.enabled = !dragging
-    if (!dragging) {
-      applyTransformPropsToMesh()
-    }
-  })
-
-  transformControls.addEventListener('objectChange', () => {
-    if (!modelMesh) return
-    modelMesh.rotation.order = 'XYZ'
-    const pos: Vec3 = {
-      x: modelMesh.position.x,
-      y: modelMesh.position.y,
-      z: modelMesh.position.z,
-    }
-    const rotDeg: Vec3 = {
-      x: THREE.MathUtils.radToDeg(modelMesh.rotation.x),
-      y: THREE.MathUtils.radToDeg(modelMesh.rotation.y),
-      z: THREE.MathUtils.radToDeg(modelMesh.rotation.z),
-    }
-    emit('gizmoTransform', pos, rotDeg)
-
-    // Keep mesh Z locked visually during drag if autoDrop is active
-    if (props.autoDrop) {
-      modelMesh.updateMatrixWorld(true)
-      const box = new THREE.Box3().setFromObject(modelMesh, true)
-      if (Number.isFinite(box.min.z) && Math.abs(box.min.z) > 1e-4) {
-        modelMesh.position.z -= box.min.z
-        modelMesh.updateMatrixWorld(true)
+    if (dragging) {
+      isGizmoDragging = true
+      activeGizmoDragMode = tc.mode as GizmoMode
+      store.beginGizmoTransform()
+      if (sceneMgr) {
+        sceneMgr.orbitControls.enabled = false
+        sceneMgr.resetOrbitPointerState()
       }
+      return
     }
+
+    // Re-entrant dragging=false fired during cancelGizmoDrag() must never commit or drop
+    if (isCancellingGizmo || !isGizmoDragging) {
+      isGizmoDragging = false
+      activeGizmoDragMode = null
+      if (sceneMgr) {
+        sceneMgr.orbitControls.enabled = true
+      }
+      return
+    }
+
+    const completedMode = activeGizmoDragMode ?? (tc.mode as GizmoMode)
+    isGizmoDragging = false
+    activeGizmoDragMode = null
+    if (sceneMgr) {
+      sceneMgr.orbitControls.enabled = true
+    }
+    store.finishGizmoTransform(completedMode)
+    syncRigFromStore()
   })
 
-  setCameraView('iso')
+  tc.addEventListener('objectChange', () => {
+    if (!modelRig) return
+    const { position, rotationDeg } = modelRig.syncFromGizmoProxy()
+    store.syncTransformFromGizmo(
+      { x: position.x, y: position.y, z: position.z },
+      { x: rotationDeg.x, y: rotationDeg.y, z: rotationDeg.z },
+    )
+  })
 
-  if (props.uploadedModel?.preview_mesh_url) {
-    void loadPreviewMesh(props.uploadedModel.preview_mesh_url)
-  }
-
-  resizeObserver = new ResizeObserver(() => handleResize())
-  resizeObserver.observe(el)
+  const dom = sceneMgr.renderer.domElement
+  dom.addEventListener('pointermove', onViewportPointerMove)
+  dom.addEventListener('pointerdown', onViewportPointerDown)
+  dom.addEventListener('pointerup', onViewportPointerUp)
+  dom.addEventListener('pointercancel', onViewportPointerCancel)
+  window.addEventListener('blur', onViewportPointerCancel)
   window.addEventListener('keydown', handleKeyDown)
 
-  const animate = () => {
-    animFrameId = window.requestAnimationFrame(animate)
-    orbitControls.update()
-    renderer.render(scene, camera)
+  if (store.uploadedModel?.preview_mesh_url) {
+    void loadGlbModel(store.loadRevision)
   }
-  animate()
+  sceneMgr.setActive(is3DVisible.value)
 })
 
 onBeforeUnmount(() => {
-  window.cancelAnimationFrame(animFrameId)
+  glbAbortController?.abort()
+  cancelGizmoDrag()
   window.removeEventListener('keydown', handleKeyDown)
-  resizeObserver?.disconnect()
-  transformControls?.dispose()
-  orbitControls?.dispose()
-  if (modelMesh) {
-    modelMesh.geometry.dispose()
-    modelMesh = null
+  window.removeEventListener('blur', onViewportPointerCancel)
+  if (sceneMgr) {
+    const dom = sceneMgr.renderer.domElement
+    dom.removeEventListener('pointermove', onViewportPointerMove)
+    dom.removeEventListener('pointerdown', onViewportPointerDown)
+    dom.removeEventListener('pointerup', onViewportPointerUp)
+    dom.removeEventListener('pointercancel', onViewportPointerCancel)
   }
-  if (bedGroup) disposeGroupChildren(bedGroup)
-  if (slicePlaneGroup) disposeGroupChildren(slicePlaneGroup)
-  validMaterial.dispose()
-  invalidMaterial.dispose()
-  renderer?.dispose()
+  layOnFaceOverlay?.dispose()
+  sliceClipPreview?.dispose()
+  modelRig?.dispose()
+  sceneMgr?.dispose()
 })
 
 watch(
-  () => [props.buildVolume.x, props.buildVolume.y, props.buildVolume.z],
+  () => [store.viewBedSize.x, store.viewBedSize.y, store.viewBedSize.z],
   () => {
-    rebuildBuildChamber()
-    rebuildSlicePlane()
+    sceneMgr?.rebuildBuildChamber(store.viewBedSize)
+    updateSliceClipState()
   },
 )
 
 watch(
-  () => props.uploadedModel?.preview_mesh_url ?? null,
-  (url) => {
-    void loadPreviewMesh(url)
+  () => store.loadRevision,
+  (revision) => {
+    void loadGlbModel(revision)
   },
 )
 
 watch(
   () => [
-    props.transform.position_mm.x,
-    props.transform.position_mm.y,
-    props.transform.position_mm.z,
-    props.transform.rotation_deg.x,
-    props.transform.rotation_deg.y,
-    props.transform.rotation_deg.z,
-    props.transform.uniform_scale,
-    props.transform.shrinkage.x,
-    props.transform.shrinkage.y,
-    props.transform.shrinkage.z,
+    store.viewTransform.position_mm.x,
+    store.viewTransform.position_mm.y,
+    store.viewTransform.position_mm.z,
+    store.viewTransform.rotation_deg.x,
+    store.viewTransform.rotation_deg.y,
+    store.viewTransform.rotation_deg.z,
+    store.viewTransform.uniform_scale,
+    store.viewTransform.shrinkage.x,
+    store.viewTransform.shrinkage.y,
+    store.viewTransform.shrinkage.z,
+    store.isOutOfBounds,
+    isPreviewSliceActive.value,
   ],
   () => {
-    applyTransformPropsToMesh()
+    syncRigFromStore()
   },
 )
 
 watch(
-  () => props.isOutOfBounds,
+  () => [store.workbenchMode, store.gizmoMode, store.layOnFaceActive],
   () => {
-    updateMeshMaterial()
-  },
-)
-
-watch(
-  () => [props.gizmoMode, props.autoDrop],
-  () => {
+    layOnFaceOverlay?.setActive(store.layOnFaceActive && store.workbenchMode === 'prepare')
+    if (!store.layOnFaceActive) {
+      hoveredFaceId.value = null
+      hoveredFaceArea.value = null
+    }
     updateGizmoState()
+    updateSliceClipState()
+    sceneMgr?.requestRender()
   },
 )
 
+watch(is3DVisible, async (visible) => {
+  if (!sceneMgr) return
+  if (!visible) {
+    sceneMgr.setActive(false)
+  } else {
+    await nextTick()
+    sceneMgr?.setActive(true)
+  }
+})
+
 watch(
-  () => [props.showSlicePlane, props.slicePlaneZMm],
+  () => [
+    isPreviewSliceActive.value,
+    sliceRasterSize.value,
+    store.currentLayerZMm,
+    store.activeLayerTexture,
+    store.displayOptions.polarity,
+    store.displayOptions.mirror_x,
+    store.displayOptions.mirror_y,
+    store.displayOptions.ghost_enabled,
+  ],
   () => {
-    rebuildSlicePlane()
+    updateSliceClipState()
   },
 )
 </script>
@@ -614,6 +494,7 @@ watch(
   <div
     ref="containerRef"
     class="viewport-3d"
+    :class="{ 'pick-cursor': store.layOnFaceActive && hoveredFaceArea !== null }"
     @dragover="onDragOver"
     @dragleave="onDragLeave"
     @drop="onDrop"
@@ -626,16 +507,20 @@ watch(
       @change="onFilePicked"
     />
 
-    <!-- Top-left Gizmo & Camera Control Bar -->
+    <!-- Top-left Toolbar -->
     <div class="vp-toolbar">
-      <div class="vp-btn-group" role="group" aria-label="交互手柄模式">
+      <div
+        v-if="store.workbenchMode === 'prepare'"
+        class="vp-btn-group"
+        role="group"
+        aria-label="交互手柄模式"
+      >
         <button
           type="button"
           class="vp-btn"
-          :class="{ active: gizmoMode === 'view' }"
-          :disabled="!uploadedModel"
-          title="观察视角 (Esc)"
-          @click="emit('update:gizmoMode', 'view')"
+          :class="{ active: store.gizmoMode === 'view' && !store.layOnFaceActive }"
+          :disabled="!store.uploadedModel"
+          @click="store.setGizmoMode('view')"
         >
           <Compass :size="14" />
           <span>观察</span>
@@ -644,10 +529,9 @@ watch(
         <button
           type="button"
           class="vp-btn"
-          :class="{ active: gizmoMode === 'translate' }"
-          :disabled="!uploadedModel"
-          title="平移模型 (G)"
-          @click="emit('update:gizmoMode', 'translate')"
+          :class="{ active: store.gizmoMode === 'translate' && !store.layOnFaceActive }"
+          :disabled="!store.uploadedModel"
+          @click="store.setGizmoMode('translate')"
         >
           <Move :size="14" />
           <span>平移</span>
@@ -656,14 +540,24 @@ watch(
         <button
           type="button"
           class="vp-btn"
-          :class="{ active: gizmoMode === 'rotate' }"
-          :disabled="!uploadedModel"
-          title="旋转模型 (R)"
-          @click="emit('update:gizmoMode', 'rotate')"
+          :class="{ active: store.gizmoMode === 'rotate' && !store.layOnFaceActive }"
+          :disabled="!store.uploadedModel"
+          @click="store.setGizmoMode('rotate')"
         >
           <RotateCw :size="14" />
           <span>旋转</span>
           <kbd>R</kbd>
+        </button>
+        <button
+          type="button"
+          class="vp-btn"
+          :class="{ active: store.layOnFaceActive }"
+          :disabled="!store.uploadedModel"
+          @click="store.toggleLayOnFace()"
+        >
+          <FlipVertical2 :size="14" />
+          <span>底面</span>
+          <kbd>F</kbd>
         </button>
       </div>
 
@@ -673,6 +567,29 @@ watch(
         <button type="button" class="vp-btn" @click="setCameraView('front')">前视</button>
         <button type="button" class="vp-btn" @click="setCameraView('right')">右视</button>
       </div>
+
+      <div v-if="isPreviewSliceActive" class="vp-btn-group ghost-toggle">
+        <label class="ghost-label">
+          <input
+            type="checkbox"
+            :checked="store.displayOptions.ghost_enabled"
+            @change="(e) => store.setGhostEnabled((e.target as HTMLInputElement).checked)"
+          />
+          <span>顶部幽灵轮廓</span>
+        </label>
+        <span v-if="store.currentLayerZMm !== null" class="slice-z-badge mono">
+          Z = {{ store.currentLayerZMm.toFixed(3) }} mm
+        </span>
+        <span v-if="store.layerDownsampled" role="status">3D 已降采样，2D 保留原图</span>
+      </div>
+    </div>
+
+    <!-- Lay-on-Face Prompt Banner -->
+    <div v-if="store.layOnFaceActive && store.workbenchMode === 'prepare'" class="lay-face-banner">
+      <span>选择底面模式：点击模型表面高亮候选平面即可垂直贴底（Esc 退出）</span>
+      <span v-if="hoveredFaceArea !== null" class="mono area-tag">
+        候选面面积 {{ hoveredFaceArea.toFixed(1) }} mm²
+      </span>
     </div>
 
     <!-- Bottom-left Axis Legend & Transformed Bounds Readout -->
@@ -683,15 +600,15 @@ watch(
         <span class="axis-tag"><i class="dot dot-z"></i>Z 高</span>
         <span class="grid-tag">网格 10 mm</span>
       </div>
-      <div v-if="worldBounds" class="bounds-readout mono">
-        包络 {{ worldBounds.size[0].toFixed(2) }} × {{ worldBounds.size[1].toFixed(2) }} ×
-        {{ worldBounds.size[2].toFixed(2) }} mm
+      <div v-if="store.viewBounds" class="bounds-readout mono">
+        包络 {{ store.viewBounds.size[0].toFixed(2) }} ×
+        {{ store.viewBounds.size[1].toFixed(2) }} × {{ store.viewBounds.size[2].toFixed(2) }} mm
       </div>
     </div>
 
     <!-- Empty State Dropzone -->
     <div
-      v-if="!uploadedModel && !uploadState.uploading"
+      v-if="!store.uploadedModel && !store.uploadState.uploading"
       class="empty-dropzone"
       @click="triggerFilePicker"
     >
@@ -718,29 +635,33 @@ watch(
       </div>
     </div>
 
-    <!-- Upload / Mesh Parsing Progress Overlay -->
-    <div v-if="uploadState.uploading || meshLoading" class="loading-overlay">
+    <!-- Upload / Mesh Loading Progress -->
+    <div v-if="store.uploadState.uploading || meshLoading" class="loading-overlay">
       <div class="loading-card">
         <div class="loading-header">
-          <span>{{ uploadState.uploading ? uploadState.stageText : '正在加载 3D 预览网格...' }}</span>
-          <span v-if="uploadState.uploading" class="mono">{{ uploadState.progressPct }}%</span>
+          <span>
+            {{ store.uploadState.uploading ? store.uploadState.stageText : '正在加载 GLB 预览网格...' }}
+          </span>
+          <span v-if="store.uploadState.uploading" class="mono">
+            {{ store.uploadState.progressPct }}%
+          </span>
         </div>
         <div class="progress-track">
           <div
             class="progress-fill"
             :style="{
-              width: uploadState.uploading ? `${uploadState.progressPct}%` : '100%',
+              width: store.uploadState.uploading ? `${store.uploadState.progressPct}%` : '100%',
             }"
-            :class="{ indeterminate: meshLoading || uploadState.progressPct >= 100 }"
+            :class="{ indeterminate: meshLoading || store.uploadState.progressPct >= 100 }"
           />
         </div>
       </div>
     </div>
 
-    <!-- Error Toast inside 3D Viewport (non-blocking) -->
-    <div v-if="uploadState.error || meshLoadError" class="vp-error-toast" role="alert">
+    <!-- Non-blocking Error Toast -->
+    <div v-if="store.uploadState.error || meshLoadError" class="vp-error-toast" role="alert">
       <AlertCircle :size="16" class="err-icon" />
-      <span class="err-text">{{ uploadState.error || meshLoadError }}</span>
+      <span class="err-text">{{ store.uploadState.error || meshLoadError }}</span>
       <button
         type="button"
         class="err-close"
@@ -748,7 +669,7 @@ watch(
         @click="
           () => {
             meshLoadError = null
-            emit('clearUploadError')
+            store.clearUploadError()
           }
         "
       >
@@ -766,6 +687,10 @@ watch(
   background: var(--bg-well);
   overflow: hidden;
   user-select: none;
+}
+
+.viewport-3d.pick-cursor :deep(canvas) {
+  cursor: pointer;
 }
 
 .sr-only {
@@ -788,7 +713,8 @@ watch(
 
 .vp-btn-group {
   display: inline-flex;
-  background: rgba(23, 27, 33, 0.88);
+  align-items: center;
+  background: rgba(23, 27, 33, 0.9);
   border: 1px solid var(--border-machined);
   border-radius: 4px;
   backdrop-filter: blur(8px);
@@ -799,14 +725,14 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 6px 10px;
-  font-size: 12px;
-  color: var(--text-secondary);
-  background: transparent;
+  padding: 5px 9px;
   border: none;
   border-right: 1px solid var(--border-machined);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
   cursor: pointer;
-  transition: background-color 0.12s, color 0.12s;
+  transition: background 0.15s, color 0.15s;
 }
 
 .vp-btn:last-child {
@@ -819,7 +745,7 @@ watch(
 }
 
 .vp-btn.active {
-  background: rgba(34, 184, 207, 0.18);
+  background: rgba(34, 184, 207, 0.22);
   color: var(--accent-primary);
 }
 
@@ -829,35 +755,79 @@ watch(
 }
 
 .vp-btn kbd {
-  font-family: var(--font-mono);
-  font-size: 10px;
   padding: 1px 4px;
-  border-radius: 2px;
-  background: rgba(255, 255, 255, 0.08);
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 10px;
+  font-family: var(--font-mono);
   color: var(--text-muted);
+}
+
+.ghost-toggle {
+  padding: 4px 10px;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ghost-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.slice-z-badge {
+  color: var(--accent-primary);
+  font-size: 11px;
+}
+
+.lay-face-banner {
+  position: absolute;
+  top: 52px;
+  left: 12px;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 4px;
+  background: rgba(245, 159, 0, 0.18);
+  border: 1px solid rgba(245, 159, 0, 0.55);
+  color: #ffd8a8;
+  font-size: 12px;
+}
+
+.area-tag {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #fff;
 }
 
 .vp-hud-bottom {
   position: absolute;
-  left: 12px;
   bottom: 12px;
+  left: 12px;
   z-index: 10;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 6px 10px;
-  background: rgba(17, 20, 24, 0.84);
-  border: 1px solid var(--border-machined);
-  border-radius: 4px;
-  font-size: 11px;
-  color: var(--text-muted);
+  gap: 10px;
   pointer-events: none;
 }
 
-.axis-legend {
-  display: flex;
+.axis-legend,
+.bounds-readout {
+  display: inline-flex;
   align-items: center;
   gap: 10px;
+  padding: 5px 10px;
+  background: rgba(17, 20, 24, 0.85);
+  border: 1px solid var(--border-machined);
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 
 .axis-tag {
@@ -872,99 +842,82 @@ watch(
   border-radius: 50%;
   display: inline-block;
 }
+
 .dot-x {
   background: #fa5252;
 }
+
 .dot-y {
   background: #40c057;
 }
+
 .dot-z {
   background: #339af0;
 }
 
 .grid-tag {
-  padding-left: 8px;
-  border-left: 1px solid var(--border-machined);
-}
-
-.bounds-readout {
-  padding-left: 10px;
-  border-left: 1px solid var(--border-machined);
-  color: var(--text-secondary);
+  color: var(--text-muted);
 }
 
 .empty-dropzone {
   position: absolute;
   inset: 0;
-  z-index: 5;
   display: flex;
   align-items: center;
   justify-content: center;
-  pointer-events: none;
+  z-index: 5;
+  cursor: pointer;
 }
 
 .empty-card {
-  pointer-events: auto;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 10px;
-  padding: 28px 34px;
-  max-width: 400px;
-  background: rgba(23, 27, 33, 0.86);
-  border: 1px dashed #3d4858;
+  width: 340px;
+  padding: 24px 20px;
   border-radius: 6px;
+  background: rgba(23, 27, 33, 0.88);
+  border: 1px dashed #3d4859;
+  text-align: center;
   backdrop-filter: blur(8px);
-  cursor: pointer;
-  transition: border-color 0.15s, background-color 0.15s;
+  transition: border-color 0.2s, transform 0.15s;
 }
 
-.empty-card:hover {
+.empty-dropzone:hover .empty-card {
   border-color: var(--accent-primary);
-  background: rgba(23, 27, 33, 0.95);
 }
 
 .empty-icon {
-  width: 48px;
-  height: 48px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 6px;
+  display: inline-flex;
+  padding: 10px;
+  border-radius: 8px;
   background: rgba(34, 184, 207, 0.12);
   color: var(--accent-primary);
+  margin-bottom: 10px;
 }
 
 .empty-title {
   font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
+  margin-bottom: 6px;
 }
 
 .empty-desc {
   font-size: 12px;
-  line-height: 1.5;
   color: var(--text-muted);
-}
-
-.empty-desc code {
-  font-family: var(--font-mono);
-  color: var(--text-secondary);
+  line-height: 1.5;
+  margin-bottom: 14px;
 }
 
 .empty-cta {
-  margin-top: 4px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 7px 14px;
-  font-size: 12px;
-  font-weight: 500;
-  color: #0c0e12;
-  background: var(--accent-primary);
   border: none;
   border-radius: 4px;
+  background: var(--accent-primary);
+  color: #081014;
+  font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
 }
 
@@ -972,11 +925,10 @@ watch(
   position: absolute;
   inset: 0;
   z-index: 30;
+  background: rgba(12, 14, 18, 0.78);
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(12, 14, 18, 0.78);
-  border: 2px dashed var(--accent-primary);
   pointer-events: none;
 }
 
@@ -985,8 +937,12 @@ watch(
   flex-direction: column;
   align-items: center;
   gap: 10px;
+  padding: 28px 40px;
+  border-radius: 8px;
+  border: 2px dashed var(--accent-primary);
+  background: rgba(23, 27, 33, 0.94);
   color: var(--accent-primary);
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 600;
 }
 
@@ -994,19 +950,18 @@ watch(
   position: absolute;
   inset: 0;
   z-index: 25;
+  background: rgba(12, 14, 18, 0.65);
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(12, 14, 18, 0.65);
-  backdrop-filter: blur(4px);
 }
 
 .loading-card {
   width: 300px;
-  padding: 16px 18px;
+  padding: 14px 16px;
+  border-radius: 6px;
   background: var(--bg-panel);
   border: 1px solid var(--border-machined);
-  border-radius: 6px;
 }
 
 .loading-header {
@@ -1014,13 +969,13 @@ watch(
   justify-content: space-between;
   font-size: 12px;
   color: var(--text-primary);
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
 .progress-track {
-  height: 5px;
-  background: var(--bg-well);
+  height: 6px;
   border-radius: 3px;
+  background: var(--bg-well);
   overflow: hidden;
 }
 
@@ -1031,53 +986,51 @@ watch(
 }
 
 .progress-fill.indeterminate {
-  width: 45% !important;
-  animation: slide-indeterminate 1.1s infinite ease-in-out;
+  animation: pulse 1.2s ease-in-out infinite;
 }
 
-@keyframes slide-indeterminate {
-  0% {
-    transform: translateX(-100%);
-  }
+@keyframes pulse {
+  0%,
   100% {
-    transform: translateX(250%);
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
   }
 }
 
 .vp-error-toast {
   position: absolute;
-  top: 58px;
-  left: 12px;
-  right: 12px;
-  max-width: 520px;
+  bottom: 14px;
+  right: 14px;
   z-index: 28;
+  max-width: 420px;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 9px 12px;
-  background: rgba(45, 16, 20, 0.94);
-  border: 1px solid var(--accent-danger);
+  padding: 8px 12px;
   border-radius: 4px;
-  color: #ffc9c9;
+  background: rgba(54, 16, 18, 0.95);
+  border: 1px solid var(--accent-danger);
+  color: #ffe3e3;
   font-size: 12px;
 }
 
 .err-icon {
-  flex-shrink: 0;
   color: var(--accent-danger);
+  flex-shrink: 0;
 }
 
 .err-text {
   flex: 1;
-  line-height: 1.4;
 }
 
 .err-close {
-  background: transparent;
   border: none;
-  color: #ffc9c9;
+  background: transparent;
+  color: inherit;
   cursor: pointer;
-  padding: 2px;
   display: inline-flex;
+  padding: 2px;
 }
 </style>

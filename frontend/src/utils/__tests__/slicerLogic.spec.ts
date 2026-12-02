@@ -1,19 +1,30 @@
 import * as THREE from 'three'
+import { createPinia, setActivePinia } from 'pinia'
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
 import { describe, expect, it, vi } from 'vitest'
+import { useSlicerStore } from '../../stores/slicerStore'
+import { ModelRig, ensureGeometryNormals } from '../../three/ModelRig'
+import { OnDemandRenderLoop, restrictRotateGizmoToSingleAxes } from '../../three/SceneManager'
+import { LayOnFaceOverlay } from '../../three/LayOnFaceOverlay'
+import { SliceClipPreview } from '../../three/SliceClipPreview'
 import type { ModelTransform } from '../../types/slicer'
 import {
   computeCenteredDroppedPosition,
+  computeCenteredXYPosition,
+  computeLayOnFaceRotationDeg,
   computePositionZForBottomZ,
   computeRotatedScaledBounds,
   computeTransformedBoundsFromVertices,
+  rawExtentsToBounds,
+  transformPointFourStep,
   validateBoundsAgainstBuildVolume,
 } from '../geometry'
-import { LruBitmapCache } from '../lruBitmapCache'
-import { computeSliceEstimates, matchBuildVolumePresetId } from '../slicing'
+import { SharedLayerLruCache, createNearestSliceTexture } from '../layerCache'
+import { clamp2DZoom, compute2DDrawParams } from '../sliceRender'
+import { computeLayerZMm, computeSliceEstimates, matchBuildVolumePresetId } from '../slicing'
 
-describe('geometry transform & bounds math', () => {
-  it('matches Three.js Matrix4 compose with Euler XYZ and anisotropic shrinkage', () => {
-    // Asymmetric box centered around origin
+describe('V2 4-step transform & dual-layer Three.js AABB parity', () => {
+  it('matches dual-layer worldGroup(shrinkage, pos) -> modelNode(u, Euler XYZ) Box3', () => {
     const rawVertices = new Float32Array([
       -10, -20, -5,
       10, -20, -5,
@@ -29,30 +40,37 @@ describe('geometry transform & bounds math', () => {
       position_mm: { x: 112.5, y: 88.25, z: 24.1 },
       rotation_deg: { x: 35, y: -22.5, z: 48 },
       uniform_scale: 1.25,
-      shrinkage: { x: 1.18, y: 1.18, z: 1.22 },
+      shrinkage: { x: 1.15, y: 1.18, z: 1.35 },
     }
 
     const pureBounds = computeTransformedBoundsFromVertices(rawVertices, transform)
 
-    // Compute exact reference bounds using Three.js Mesh/Matrix4
+    const worldGroup = new THREE.Group()
+    const modelNode = new THREE.Group()
+    worldGroup.add(modelNode)
+
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.BufferAttribute(rawVertices, 3))
     const mesh = new THREE.Mesh(geo)
-    mesh.scale.set(
-      transform.uniform_scale * transform.shrinkage.x,
-      transform.uniform_scale * transform.shrinkage.y,
-      transform.uniform_scale * transform.shrinkage.z,
-    )
-    mesh.rotation.order = 'XYZ'
-    mesh.rotation.set(
+    modelNode.add(mesh)
+
+    modelNode.scale.setScalar(transform.uniform_scale)
+    modelNode.rotation.order = 'XYZ'
+    modelNode.rotation.set(
       THREE.MathUtils.degToRad(transform.rotation_deg.x),
       THREE.MathUtils.degToRad(transform.rotation_deg.y),
       THREE.MathUtils.degToRad(transform.rotation_deg.z),
     )
-    mesh.position.set(transform.position_mm.x, transform.position_mm.y, transform.position_mm.z)
-    mesh.updateMatrixWorld(true)
 
-    const threeBox = new THREE.Box3().setFromObject(mesh, true)
+    worldGroup.scale.set(transform.shrinkage.x, transform.shrinkage.y, transform.shrinkage.z)
+    worldGroup.position.set(
+      transform.position_mm.x,
+      transform.position_mm.y,
+      transform.position_mm.z,
+    )
+    worldGroup.updateMatrixWorld(true)
+
+    const threeBox = new THREE.Box3().setFromObject(worldGroup, true)
     geo.dispose()
 
     expect(pureBounds.min[0]).toBeCloseTo(threeBox.min.x, 5)
@@ -63,16 +81,12 @@ describe('geometry transform & bounds math', () => {
     expect(pureBounds.max[2]).toBeCloseTo(threeBox.max.z, 5)
   })
 
-  it('computes auto-drop and centered position so world min.z === 0', () => {
+  it('computes auto-drop and centered position with post-rotation world shrinkage', () => {
     const rawVertices = new Float32Array([
       -20, -15, -10,
       20, 15, 10,
     ])
-    const rawBounds = {
-      min: [-20, -15, -10] as [number, number, number],
-      max: [20, 15, 10] as [number, number, number],
-      size: [40, 30, 20] as [number, number, number],
-    }
+    const rawBounds = rawExtentsToBounds([40, 30, 20])
 
     const rotScaled = computeRotatedScaledBounds(
       {
@@ -84,21 +98,59 @@ describe('geometry transform & bounds math', () => {
       rawBounds,
     )
 
-    // After 90 deg rotation around X, local Y ([-15*1.18, 15*1.18] = [-17.7, 17.7]) becomes Z!
     const bed = { x: 200, y: 200, z: 150 }
+    const xy = computeCenteredXYPosition(rotScaled, bed)
+    expect(xy.x).toBeCloseTo(100, 3)
+    expect(xy.y).toBeCloseTo(100, 3)
+
     const centered = computeCenteredDroppedPosition(rotScaled, bed)
     expect(centered.x).toBeCloseTo(100, 3)
     expect(centered.y).toBeCloseTo(100, 3)
-    expect(centered.z).toBeCloseTo(17.7, 3)
+    expect(centered.z).toBeCloseTo(18.3, 3)
 
     const zForHover = computePositionZForBottomZ(rotScaled, 12.5)
-    expect(zForHover).toBeCloseTo(30.2, 3)
+    expect(zForHover).toBeCloseTo(30.8, 3)
   })
 
-  it('validates out-of-bounds axes with 1e-3 mm tolerance and detects oversized parts', () => {
+  it('splits centerXY() and dropToBed() independently in slicerStore', () => {
+    setActivePinia(createPinia())
+    const store = useSlicerStore()
+    store.setBuildVolume({ x: 200, y: 200, z: 150 })
+    store.uploadedModel = {
+      model_id: 'mdl_test',
+      filename: 'box.step',
+      format: 'step',
+      preview_mesh_url: '/api/models/mdl_test/mesh.glb',
+      raw_extents_mm: [20, 30, 40],
+      triangle_count: 12,
+      is_watertight: true,
+      cached: false,
+      candidate_faces: [],
+      warnings: [],
+    }
+    store.setPositionAxis('x', 15)
+    store.setPositionAxis('y', 25)
+    store.setPositionAxis('z', 42.5)
+
+    // centerXY() must ONLY change X/Y and preserve Z = 42.5
+    store.centerXY()
+    expect(store.transform.position_mm.x).toBeCloseTo(100, 3)
+    expect(store.transform.position_mm.y).toBeCloseTo(100, 3)
+    expect(store.transform.position_mm.z).toBeCloseTo(42.5, 3)
+
+    // Move X/Y off-center, then dropToBed() must ONLY change Z to min.z === 0 and preserve X/Y
+    store.setPositionAxis('x', 33.25)
+    store.setPositionAxis('y', 66.75)
+    store.dropToBed()
+    expect(store.transform.position_mm.x).toBeCloseTo(33.25, 3)
+    expect(store.transform.position_mm.y).toBeCloseTo(66.75, 3)
+    expect(store.transform.position_mm.z).toBeCloseTo(20, 3)
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+  })
+
+  it('validates out-of-bounds axes with 1e-3 mm tolerance', () => {
     const bed = { x: 200, y: 200, z: 150 }
 
-    // Within 1e-3 tolerance -> valid
     const validResult = validateBoundsAgainstBuildVolume(
       {
         min: [-0.0005, 0, 0],
@@ -110,7 +162,6 @@ describe('geometry transform & bounds math', () => {
     expect(validResult.isValid).toBe(true)
     expect(validResult.overflows).toHaveLength(0)
 
-    // Exceeds X max and Z min
     const invalidResult = validateBoundsAgainstBuildVolume(
       {
         min: [10, 20, -2.5],
@@ -122,82 +173,627 @@ describe('geometry transform & bounds math', () => {
     expect(invalidResult.isValid).toBe(false)
     expect(invalidResult.isOversized).toBe(false)
     expect(invalidResult.overflows.map((o) => o.axis)).toEqual(['X', 'Z'])
-    expect(invalidResult.summaryMessage).toContain('X 轴正向超出 +5.25 mm')
-    expect(invalidResult.summaryMessage).toContain('Z 轴负向超出 -2.50 mm')
+    expect(invalidResult.summaryMessage).toContain('X +5.25 mm')
+    expect(invalidResult.summaryMessage).toContain('Z -2.50 mm')
+  })
+})
 
-    // Oversized part
-    const oversized = validateBoundsAgainstBuildVolume(
-      {
-        min: [-10, 0, 0],
-        max: [210, 180, 120],
-        size: [220, 180, 120],
-      },
-      bed,
+describe('GLB missing normals repair & single-axis rotate gizmo', () => {
+  it('generates valid non-zero normals when GLB BufferGeometry lacks normal attribute', () => {
+    const scene = new THREE.Scene()
+    const rig = new ModelRig(scene)
+
+    // Indexed BoxGeometry stripped of normals (simulating trimesh GLB output)
+    const boxGeo = new THREE.BoxGeometry(10, 20, 30)
+    boxGeo.deleteAttribute('normal')
+    expect(boxGeo.getAttribute('normal')).toBeUndefined()
+
+    const mesh = new THREE.Mesh(boxGeo)
+    const group = new THREE.Group()
+    group.add(mesh)
+
+    const vertices = rig.setModelObject(group)
+    expect(vertices).not.toBeNull()
+    expect(vertices!.length).toBeGreaterThan(0)
+
+    // Inspect resulting mesh geometry inside modelNode
+    let normAttr: THREE.BufferAttribute | undefined
+    rig.modelNode.traverse((obj) => {
+      const m = obj as THREE.Mesh
+      if (m.isMesh && m.geometry) {
+        normAttr = m.geometry.getAttribute('normal') as THREE.BufferAttribute | undefined
+      }
+    })
+    expect(normAttr).toBeDefined()
+    expect(normAttr!.count).toBeGreaterThan(0)
+
+    let hasNonZeroNormal = false
+    for (let i = 0; i < normAttr!.count; i++) {
+      const nx = normAttr!.getX(i)
+      const ny = normAttr!.getY(i)
+      const nz = normAttr!.getZ(i)
+      const len = Math.hypot(nx, ny, nz)
+      expect(len).toBeCloseTo(1, 4)
+      if (len > 0.5) hasNonZeroNormal = true
+    }
+    expect(hasNonZeroNormal).toBe(true)
+
+    rig.dispose()
+  })
+
+  it('ensureGeometryNormals also handles non-indexed geometry without normals', () => {
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute([0, 0, 0, 10, 0, 0, 0, 10, 0], 3),
     )
-    expect(oversized.isValid).toBe(false)
-    expect(oversized.isOversized).toBe(true)
-    expect(oversized.summaryMessage).toContain('调大打印缸尺寸或缩小模型')
+    const mesh = new THREE.Mesh(geo)
+    ensureGeometryNormals(mesh)
+    const normal = mesh.geometry.getAttribute('normal')
+    expect(normal).toBeDefined()
+    expect(normal.getZ(0)).toBeCloseTo(1, 5)
+    mesh.geometry.dispose()
+  })
+
+  it('strips XYZE and E handles from TransformControls rotate gizmo and picker', () => {
+    const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 1000)
+    const fakeDom = {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      style: {},
+    } as unknown as HTMLElement
+    const tc = new TransformControls(camera, fakeDom)
+    restrictRotateGizmoToSingleAxes(tc)
+
+    const helperRoot = tc.getHelper() as unknown as THREE.Object3D
+    let gizmoRotateNames: string[] = []
+    let pickerRotateNames: string[] = []
+    helperRoot.traverse((obj) => {
+      const g = obj as unknown as {
+        gizmo?: { rotate?: THREE.Object3D }
+        picker?: { rotate?: THREE.Object3D }
+      }
+      if (g.gizmo?.rotate) {
+        gizmoRotateNames = g.gizmo.rotate.children.map((c) => c.name)
+      }
+      if (g.picker?.rotate) {
+        pickerRotateNames = g.picker.rotate.children.map((c) => c.name)
+      }
+    })
+
+    expect(gizmoRotateNames).not.toContain('XYZE')
+    expect(gizmoRotateNames).not.toContain('E')
+    expect(new Set(gizmoRotateNames)).toEqual(new Set(['X', 'Y', 'Z']))
+
+    expect(pickerRotateNames).not.toContain('XYZE')
+    expect(pickerRotateNames).not.toContain('E')
+    expect(new Set(pickerRotateNames)).toEqual(new Set(['X', 'Y', 'Z']))
+
+    tc.dispose()
   })
 })
 
-describe('LruBitmapCache eviction & close() lifecycle', () => {
-  it('evicts least recently used entry and invokes .close()', () => {
-    const cache = new LruBitmapCache<{ id: number; close: () => void }>(3)
-    const close1 = vi.fn()
-    const close2 = vi.fn()
-    const close3 = vi.fn()
-    const close4 = vi.fn()
+describe('Lay on Face quaternion alignment', () => {
+  it('rotates an arbitrary face normal cleanly to (0, 0, -1) in rotation space', () => {
+    const localNormal: [number, number, number] = [0.6, 0.0, 0.8]
+    const currentRot = { x: 15, y: 20, z: -30 }
+    const nextRot = computeLayOnFaceRotationDeg(localNormal, currentRot)
 
-    cache.set(1, { id: 1, close: close1 })
-    cache.set(2, { id: 2, close: close2 })
-    cache.set(3, { id: 3, close: close3 })
+    const q = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(nextRot.x),
+        THREE.MathUtils.degToRad(nextRot.y),
+        THREE.MathUtils.degToRad(nextRot.z),
+        'XYZ',
+      ),
+    )
+    const aligned = new THREE.Vector3(...localNormal).normalize().applyQuaternion(q)
+    expect(aligned.x).toBeCloseTo(0, 4)
+    expect(aligned.y).toBeCloseTo(0, 4)
+    expect(aligned.z).toBeCloseTo(-1, 4)
+  })
 
-    // Touch key 1 so key 2 becomes LRU
-    expect(cache.get(1)?.id).toBe(1)
+  it('handles n_rot ≈ (0, 0, +1) 180-degree singular branch by rotating 180 deg around X axis', () => {
+    const nextRot = computeLayOnFaceRotationDeg([0, 0, 1], { x: 0, y: 0, z: 0 })
+    expect(nextRot.x).toBeCloseTo(180, 3)
+    expect(nextRot.y).toBeCloseTo(0, 3)
+    expect(nextRot.z).toBeCloseTo(0, 3)
 
-    // Adding key 4 should evict key 2 and call close2()
-    cache.set(4, { id: 4, close: close4 })
+    const nextRotWithZ = computeLayOnFaceRotationDeg([0, 0, 1], { x: 0, y: 0, z: 45 })
+    const q = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(nextRotWithZ.x),
+        THREE.MathUtils.degToRad(nextRotWithZ.y),
+        THREE.MathUtils.degToRad(nextRotWithZ.z),
+        'XYZ',
+      ),
+    )
+    const aligned = new THREE.Vector3(0, 0, 1).applyQuaternion(q)
+    expect(aligned.x).toBeCloseTo(0, 4)
+    expect(aligned.y).toBeCloseTo(0, 4)
+    expect(aligned.z).toBeCloseTo(-1, 4)
+  })
 
-    expect(cache.has(2)).toBe(false)
-    expect(cache.has(1)).toBe(true)
-    expect(cache.has(3)).toBe(true)
-    expect(cache.has(4)).toBe(true)
-    expect(close2).toHaveBeenCalledTimes(1)
-    expect(close1).not.toHaveBeenCalled()
-    expect(close3).not.toHaveBeenCalled()
+  it.each([1, -1])('aligns a nearly collinear face on the %i Z side', (sign) => {
+    const normal: [number, number, number] = [0.0005, -0.0004, sign]
+    const rotation = computeLayOnFaceRotationDeg(normal, { x: 0, y: 0, z: 0 })
+    const radians = THREE.MathUtils.degToRad
+    const aligned = new THREE.Vector3(...normal).normalize().applyEuler(new THREE.Euler(
+      radians(rotation.x), radians(rotation.y), radians(rotation.z),
+    ))
+    expect(aligned.distanceTo(new THREE.Vector3(0, 0, -1))).toBeLessThan(0.00002)
+  })
 
-    // Replacing existing key closes old value
-    const close1New = vi.fn()
-    cache.set(1, { id: 101, close: close1New })
-    expect(close1).toHaveBeenCalledTimes(1)
-
-    // Clear closes all remaining
-    cache.clear()
-    expect(close3).toHaveBeenCalledTimes(1)
-    expect(close4).toHaveBeenCalledTimes(1)
-    expect(close1New).toHaveBeenCalledTimes(1)
-    expect(cache.size).toBe(0)
+  it('rejects a back candidate occluded by the model surface', () => {
+    const scene = new THREE.Scene()
+    const rig = new ModelRig(scene)
+    const overlay = new LayOnFaceOverlay(rig.modelNode)
+    const solid = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2))
+    rig.setModelObject(solid)
+    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100)
+    camera.position.z = 10
+    camera.lookAt(0, 0, 0)
+    overlay.setActive(true)
+    const ndc = new THREE.Vector2(0.02, 0)
+    for (const z of [-1, 1]) {
+      overlay.setCandidateFaces([{
+        id: z, area: 2, normal: [0, 0, z], centroid: [0, 0, z],
+        triangles: [[-1, -1, z, 1, -1, z, 0, 1, z]],
+      }])
+      expect(overlay.handlePointerMove(ndc, camera, solid)?.id).toBe(z === 1 ? 1 : undefined)
+      expect(overlay.pickFace(ndc, camera, solid)?.id).toBe(z === 1 ? 1 : undefined)
+    }
+    overlay.dispose()
+    rig.dispose()
   })
 })
 
-describe('slicing estimates and presets', () => {
-  it('calculates exact pixel canvas dimensions and layer count', () => {
+it('evicts the least recent bitmap under either cache limit and reserves active layer bytes', () => {
+  expect(new SharedLayerLruCache().capacity).toBe(30)
+  const cache = new SharedLayerLruCache(2, 48)
+  const bitmap = () => ({ width: 2, height: 2, close: vi.fn() } as ImageBitmap)
+  const first = bitmap()
+  const second = bitmap()
+  const third = bitmap()
+  cache.set(1, first)
+  cache.set(2, second)
+  cache.set(1, cache.take(1)!)
+  cache.set(3, third)
+  expect(second.close).toHaveBeenCalledOnce()
+  expect(cache.has(1)).toBe(true)
+  cache.reserve(40)
+  expect(cache.size).toBe(0)
+  expect(first.close).toHaveBeenCalledOnce()
+  expect(third.close).toHaveBeenCalledOnce()
+})
+
+describe('V2 slice estimates, layer midpoints, and 2D render params', () => {
+  it('computes ceiling pixel dimensions and preserves the nominal midpoint when it fits', () => {
     const est = computeSliceEstimates(
       { x: 200, y: 200, z: 150 },
       { layer_height_um: 100, dpi: 600 },
-      { min: [50, 50, 0], max: [150, 150, 36.6], size: [100, 100, 36.6] },
+      { min: [50, 50, 5], max: [150, 150, 43.95], size: [100, 100, 38.95] },
     )
     expect(est.mmPerPx).toBeCloseTo(25.4 / 600, 8)
-    expect(est.umPerPx).toBeCloseTo(42.3333, 3)
-    expect(est.imageWidthPx).toBe(4724)
-    expect(est.imageHeightPx).toBe(4724)
-    expect(est.estimatedLayers).toBe(366)
+    expect(est.imageWidthPx).toBe(4725)
+    expect(est.imageHeightPx).toBe(4725)
+    expect(est.estimatedLayers).toBe(440)
+    expect(computeLayerZMm(0, 100, 43.95)).toBeCloseTo(0.05, 6)
+    expect(computeLayerZMm(439, 100, 43.95)).toBeCloseTo(43.95, 6)
+    expect(computeLayerZMm(50, 100, 5.08)).toBeCloseTo(5.05, 6)
+    expect(computeLayerZMm(50, 100, 5.04)).toBeCloseTo(5.02, 6)
+    expect(matchBuildVolumePresetId({ x: 200, y: 200, z: 150 })).toBe('desktop')
   })
 
-  it('matches known build volume presets and custom dimensions', () => {
-    expect(matchBuildVolumePresetId({ x: 200, y: 200, z: 150 })).toBe('desktop')
-    expect(matchBuildVolumePresetId({ x: 300, y: 250, z: 200 })).toBe('industrial')
-    expect(matchBuildVolumePresetId({ x: 120, y: 120, z: 100 })).toBe('compact')
-    expect(matchBuildVolumePresetId({ x: 250, y: 250, z: 180 })).toBe('custom')
+  it('computes local 0-ms invert/mirror/smoothing draw parameters and 10%-4000% zoom clamping', () => {
+    const normalParams = compute2DDrawParams({
+      originX: 100,
+      originY: 50,
+      imageWidthPx: 1000,
+      imageHeightPx: 800,
+      zoomScale: 0.5,
+      display: { polarity: 'white_jet', mirror_x: false, mirror_y: false },
+    })
+    expect(normalParams.scaleX).toBe(1)
+    expect(normalParams.scaleY).toBe(1)
+    expect(normalParams.translateX).toBe(100)
+    expect(normalParams.translateY).toBe(50)
+    expect(normalParams.invertPolarity).toBe(false)
+    expect(normalParams.imageSmoothingEnabled).toBe(true)
+
+    const inspectParams = compute2DDrawParams({
+      originX: 100,
+      originY: 50,
+      imageWidthPx: 1000,
+      imageHeightPx: 800,
+      zoomScale: 12,
+      display: { polarity: 'black_jet', mirror_x: true, mirror_y: true },
+    })
+    expect(inspectParams.scaleX).toBe(-1)
+    expect(inspectParams.scaleY).toBe(-1)
+    expect(inspectParams.translateX).toBe(100 + 12000)
+    expect(inspectParams.translateY).toBe(50 + 9600)
+    expect(inspectParams.invertPolarity).toBe(true)
+    expect(inspectParams.imageSmoothingEnabled).toBe(false)
+
+    expect(clamp2DZoom(0.01)).toBe(0.1)
+    expect(clamp2DZoom(55)).toBe(40)
+  })
+})
+
+describe('P0 frontend performance optimizations', () => {
+  it('P0-1: OnDemandRenderLoop stops scheduling after damping converges and skips when inactive or hidden', () => {
+    const queue: Array<() => void> = []
+    let nextId = 1
+    let hidden = false
+    let dampingFramesRemaining = 2
+    const onActivated = vi.fn()
+
+    const loop = new OnDemandRenderLoop({
+      isDocumentHidden: () => hidden,
+      scheduleFrame: (cb) => {
+        queue.push(cb)
+        return nextId++
+      },
+      cancelFrame: vi.fn(),
+      onActivated,
+      onRenderFrame: () => {
+        if (dampingFramesRemaining > 0) {
+          dampingFramesRemaining -= 1
+          return true
+        }
+        return false
+      },
+    })
+
+    // First requestRender triggers 2 damping frames + 1 settled frame = 3 frames, then stops
+    loop.requestRender()
+    expect(queue).toHaveLength(1)
+    let executed = 0
+    while (queue.length > 0) {
+      const cb = queue.shift()!
+      cb()
+      executed += 1
+    }
+    expect(executed).toBe(3)
+    expect(loop.hasPendingFrame()).toBe(false)
+
+    // When active=false, requestRender must NOT schedule frames
+    loop.setActive(false)
+    loop.requestRender()
+    expect(queue).toHaveLength(0)
+    expect(loop.hasPendingFrame()).toBe(false)
+
+    // Re-activating triggers onActivated (resize) and schedules a fresh frame
+    loop.setActive(true)
+    expect(onActivated).toHaveBeenCalledTimes(1)
+    expect(queue).toHaveLength(1)
+
+    // Tab hidden cancels pending frame and ignores requests until visible
+    hidden = true
+    loop.handleVisibilityChange()
+    expect(loop.hasPendingFrame()).toBe(false)
+    loop.requestRender()
+    expect(queue).toHaveLength(1) // no new frame appended
+  })
+
+  it('P0-2: ModelRig only marks materials needsUpdate when clipping plane count changes (0 <-> 1)', () => {
+    const scene = new THREE.Scene()
+    const rig = new ModelRig(scene)
+    const planeA = new THREE.Plane(new THREE.Vector3(0, 0, -1), 1.0)
+    const planeB = new THREE.Plane(new THREE.Vector3(0, 0, -1), 2.5)
+    const ghostPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -1.0)
+
+    const v0 = rig.validMaterial.version
+    const i0 = rig.invalidMaterial.version
+    const g0 = rig.ghostMaterial.version
+
+    // 0 -> 1: must trigger shader recompile once
+    rig.setClipPlanes([planeA])
+    rig.setGhostVisible(true, ghostPlane)
+    expect(rig.validMaterial.version).toBe(v0 + 1)
+    expect(rig.invalidMaterial.version).toBe(i0 + 1)
+    expect(rig.ghostMaterial.version).toBe(g0 + 1)
+
+    // 1 -> 1 across layer scrubs: must NOT increment material.version
+    planeA.constant = 1.5
+    rig.setClipPlanes([planeA])
+    rig.setClipPlanes([planeB])
+    ghostPlane.constant = -2.5
+    rig.setGhostVisible(true, ghostPlane)
+    expect(rig.validMaterial.version).toBe(v0 + 1)
+    expect(rig.invalidMaterial.version).toBe(i0 + 1)
+    expect(rig.ghostMaterial.version).toBe(g0 + 1)
+
+    // 1 -> 0 when leaving preview: must trigger shader recompile once
+    rig.setClipPlanes(null)
+    rig.setGhostVisible(false, null)
+    expect(rig.validMaterial.version).toBe(v0 + 2)
+    expect(rig.invalidMaterial.version).toBe(i0 + 2)
+    expect(rig.ghostMaterial.version).toBe(g0 + 2)
+
+    rig.dispose()
+  })
+
+})
+
+describe('3D slice preview', () => {
+  it('defaults slicerStore.previewSubMode to "3d" so slice completion highlights directly in 3D', () => {
+    setActivePinia(createPinia())
+    const store = useSlicerStore()
+    expect(store.previewSubMode).toBe('3d')
+  })
+
+  it.each([[true, false], [false, true], [true, true]])(
+    'aligns transformed model, ghost and raster with mirror X=%s, Y=%s', (mirror_x, mirror_y) => {
+      const scene = new THREE.Scene()
+      const rig = new ModelRig(scene)
+      const preview = new SliceClipPreview(scene, rig)
+      const solid = new THREE.Mesh(new THREE.BoxGeometry(4, 6, 2))
+      const texture = new THREE.Texture()
+      rig.setModelObject(solid)
+      const transform: ModelTransform = {
+        position_mm: { x: 115, y: 90, z: 10 },
+        rotation_deg: { x: 15, y: -20, z: 35 },
+        uniform_scale: 1.2,
+        shrinkage: { x: 1.05, y: 1.3, z: 1.1 },
+      }
+      const localPoint = new THREE.Vector3(2, -3, 1)
+      const [x, y, z] = transformPointFourStep(2, -3, 1, transform)
+      const display = { polarity: 'white_jet' as const, mirror_x, mirror_y, ghost_enabled: true }
+      const state = {
+        enabled: true, zMm: z, bedSize: { x: 200, y: 180, z: 150 },
+        rasterWidthMm: 200.025, rasterHeightMm: 180.025, texture, display,
+      }
+
+      preview.update(state)
+      rig.applyTransform(transform)
+      const quad = preview.group.children[0] as THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>
+      const { width, height } = quad.geometry.parameters
+      const { uMirrorX, uMirrorY } = quad.material.uniforms
+      expect([uMirrorX.value, uMirrorY.value]).toEqual([Number(mirror_x), Number(mirror_y)])
+      const slicePoint = quad.localToWorld(new THREE.Vector3(
+        (x - width / 2) * (uMirrorX.value ? -1 : 1),
+        (y - height / 2) * (uMirrorY.value ? -1 : 1),
+        -0.01,
+      ))
+      const canvas = compute2DDrawParams({
+        originX: 0, originY: 0, imageWidthPx: width, imageHeightPx: height, zoomScale: 1, display,
+      })
+      expect(slicePoint.x).toBeCloseTo(canvas.translateX + x * canvas.scaleX, 8)
+      expect(slicePoint.y).toBeCloseTo(height - (canvas.translateY + (height - y) * canvas.scaleY), 8)
+      expect(rig.ghostNode.visible).toBe(true)
+      expect(solid.localToWorld(localPoint.clone()).distanceTo(slicePoint)).toBeLessThan(1e-8)
+      expect(rig.ghostNode.children[0].localToWorld(localPoint.clone()).distanceTo(slicePoint)).toBeLessThan(1e-8)
+      expect(rig.validMaterial.clippingPlanes![0].distanceToPoint(slicePoint)).toBeCloseTo(0, 8)
+      expect(rig.gizmoProxy.position.toArray()).toEqual([115, 90, 10])
+
+      preview.update({ ...state, enabled: false })
+      expect(rig.ghostNode.visible).toBe(false)
+      expect(rig.validMaterial.clippingPlanes).toBeNull()
+      expect(solid.localToWorld(localPoint.clone()).distanceTo(new THREE.Vector3(x, y, z))).toBeLessThan(1e-8)
+      preview.dispose()
+      rig.dispose()
+      texture.dispose()
+    },
+  )
+
+  it('samples top-first bitmap rows on the padded raster and keeps the discard mask for both polarities', () => {
+    const scene = new THREE.Scene()
+    const rig = new ModelRig(scene)
+    const preview = new SliceClipPreview(scene, rig)
+    const texture = createNearestSliceTexture({ width: 3, height: 2 } as ImageBitmap)
+    const display = { polarity: 'white_jet' as const, mirror_x: true, mirror_y: true, ghost_enabled: false }
+    const state = { enabled: true, zMm: 0.05, bedSize: { x: 2.6, y: 1.8, z: 10 },
+      rasterWidthMm: 3, rasterHeightMm: 2, texture, display }
+    preview.update(state)
+    const quad = preview.group.children[0] as THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>
+    expect(quad.geometry.parameters).toMatchObject({ width: 3, height: 2 })
+    expect(quad.position.toArray().slice(0, 2)).toEqual([1.5, 1])
+    expect(quad.position.z).toBeCloseTo(0.06)
+    expect(texture.flipY).toBe(false)
+    expect(texture.minFilter).toBe(THREE.NearestFilter)
+    const { fragmentShader, uniforms } = quad.material
+    expect(fragmentShader).toMatch(/vec2\(vUv.x, 1.0 - vUv.y\);\s*if \(uMirrorX[^\n]*\n\s*if \(uMirrorY/)
+    expect(fragmentShader).toContain('if (sampleVal < 0.5) discard;')
+    expect(uniforms.uMirrorX.value).toBe(1)
+    expect(uniforms.uMirrorY.value).toBe(1)
+    const whiteJetColor = uniforms.uColor.value.getHex()
+    preview.update({ ...state, display: { ...display, polarity: 'black_jet' } })
+    expect(uniforms.uColor.value.getHex()).not.toBe(whiteJetColor)
+    expect(uniforms.uTexture.value).toBe(texture)
+    preview.dispose()
+    rig.dispose()
+    texture.dispose()
+  })
+
+  it('downsamples the 3D texture to the device limit while retaining the original bitmap', () => {
+    const context = { imageSmoothingEnabled: true, drawImage: vi.fn() }
+    const canvas = { width: 0, height: 0, getContext: () => context }
+    const bitmap = { width: 6, height: 4, close: vi.fn() } as ImageBitmap
+    vi.stubGlobal('document', { createElement: () => canvas })
+    try {
+      const texture = createNearestSliceTexture(bitmap, 3)
+      expect(texture.image).toBe(canvas)
+      expect(texture.flipY).toBe(false)
+      expect(context.imageSmoothingEnabled).toBe(false)
+      expect(context.drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 3, 2)
+      texture.dispose()
+      expect(bitmap.close).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('Operation-end bed drop & free Z translate regressions', () => {
+  function setupStoreWithBoxModel() {
+    setActivePinia(createPinia())
+    const store = useSlicerStore()
+    store.setBuildVolume({ x: 200, y: 200, z: 150 })
+    store.uploadedModel = {
+      model_id: 'mdl_reg',
+      filename: 'asymmetric.step',
+      format: 'step',
+      preview_mesh_url: '/api/models/mdl_reg/mesh.glb',
+      raw_extents_mm: [40, 30, 20],
+      triangle_count: 12,
+      is_watertight: true,
+      cached: false,
+      candidate_faces: [
+        {
+          id: 0,
+          normal: [0, 1, 0],
+          centroid: [0, 15, 0],
+          area: 800,
+          triangles: [[-20, 15, -10, 20, 15, -10, 20, 15, 10]],
+        },
+      ],
+      warnings: [],
+    }
+    const vertices = new Float32Array([
+      -20, -15, -10,
+      20, -15, -10,
+      20, 15, -10,
+      -20, 15, -10,
+      -20, -15, 10,
+      20, -15, 10,
+      20, 15, 10,
+      -20, 15, 10,
+    ])
+    store.onPreviewMeshLoaded(vertices, store.loadRevision)
+    store.centerXY()
+    store.dropToBed()
+    return store
+  }
+
+  it('removes autoDrop switch/state/setAutoDrop completely from store', () => {
+    const store = setupStoreWithBoxModel()
+    expect('autoDrop' in store).toBe(false)
+    expect('setAutoDrop' in store).toBe(false)
+  })
+
+  it('does NOT drop to bed during gizmo drag (objectChange), and drops ONCE on rotate drag end using world AABB', () => {
+    const store = setupStoreWithBoxModel()
+    const scene = new THREE.Scene()
+    const rig = new ModelRig(scene)
+    rig.applyTransform(store.transform)
+
+    // Initial centered & dropped state: z = 10, bottomZ = 0
+    expect(store.transform.position_mm.z).toBeCloseTo(10, 3)
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+
+    // Apply anisotropic shrinkage first -> drops to 10 * 1.22 = 12.2
+    store.applyShrinkagePreset({ x: 1.18, y: 1.18, z: 1.22 })
+    expect(store.transform.position_mm.z).toBeCloseTo(12.2, 3)
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+    rig.applyTransform(store.transform)
+
+    // Simulate active gizmo rotation drag (objectChange): rotate Rx = 90 deg WITHOUT releasing
+    store.beginGizmoTransform()
+    rig.gizmoProxy.rotation.set(THREE.MathUtils.degToRad(90), 0, 0)
+    const live = rig.syncFromGizmoProxy()
+    store.syncTransformFromGizmo(
+      { x: live.position.x, y: live.position.y, z: live.position.z },
+      { x: live.rotationDeg.x, y: live.rotationDeg.y, z: live.rotationDeg.z },
+    )
+
+    // Mid-drag: position.z MUST NOT jump/drop while mouse is still held!
+    expect(store.transform.rotation_deg.x).toBeCloseTo(90, 2)
+    expect(store.transform.position_mm.z).toBeCloseTo(12.2, 3)
+    // With Rx=90, half-height is 15 * 1.22 = 18.3, so bottomZ = 12.2 - 18.3 = -6.1 (not 0 yet)
+    expect(store.bottomZ).toBeCloseTo(-6.1, 3)
+
+    // Drag ends (dragging-changed -> false) in rotate mode: drops ONCE so world AABB min.z === 0
+    store.finishGizmoTransform('rotate')
+    expect(store.transform.position_mm.z).toBeCloseTo(18.3, 3)
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+
+    rig.dispose()
+  })
+
+  it('preserves user Z height after explicit Z translate drag end, numeric Z commit, and centerXY()', () => {
+    const store = setupStoreWithBoxModel()
+
+    // Explicit Z translate drag via gizmo (pos.z moved to 35)
+    store.syncTransformFromGizmo(
+      { x: 100, y: 100, z: 35 },
+      { x: 0, y: 0, z: 0 },
+    )
+    store.finishGizmoTransform('translate')
+    expect(store.transform.position_mm.z).toBeCloseTo(35, 3)
+    expect(store.bottomZ).toBeCloseTo(25, 3)
+
+    // Explicit numeric Z & bottomZ commits preserve user height
+    store.setPositionAxis('z', 42)
+    expect(store.transform.position_mm.z).toBeCloseTo(42, 3)
+    expect(store.bottomZ).toBeCloseTo(32, 3)
+
+    store.setBottomZ(14.5)
+    expect(store.bottomZ).toBeCloseTo(14.5, 3)
+    expect(store.transform.position_mm.z).toBeCloseTo(24.5, 3)
+
+    // centerXY keeps Z height intact
+    store.setPositionAxis('x', 55)
+    store.centerXY()
+    expect(store.transform.position_mm.x).toBeCloseTo(100, 3)
+    expect(store.bottomZ).toBeCloseTo(14.5, 3)
+
+    // Confirmed rotation / scale / shrinkage commits drop to bed; Lay on Face forces drop
+    store.setRotationDeg('x', 90)
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+
+    store.setBottomZ(12)
+    expect(store.bottomZ).toBeCloseTo(12, 3)
+    store.setUniformScalePct(150)
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+
+    store.setBottomZ(8)
+    store.setShrinkageAxis('z', 1.2)
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+
+    store.setBottomZ(15)
+    store.applyLayOnFace(store.uploadedModel!.candidate_faces[0])
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+  })
+
+  it('restores snapshot without dropping when cancelling a rotation drag on a hovering model', () => {
+    const store = setupStoreWithBoxModel()
+    store.setBottomZ(15)
+    expect(store.bottomZ).toBeCloseTo(15, 3)
+
+    // Begin rotation drag while hovering at bottomZ=15
+    store.beginGizmoTransform()
+    store.syncTransformFromGizmo(
+      { x: store.transform.position_mm.x, y: store.transform.position_mm.y, z: store.transform.position_mm.z },
+      { x: 45, y: 12, z: 0 },
+    )
+    expect(store.transform.rotation_deg.x).toBeCloseTo(45, 2)
+
+    // Cancel drag (pointercancel / Escape / blur / detach): must restore snapshot and NOT drop to 0
+    store.cancelGizmoTransform()
+    expect(store.transform.rotation_deg.x).toBeCloseTo(0, 2)
+    expect(store.transform.rotation_deg.y).toBeCloseTo(0, 2)
+    expect(store.bottomZ).toBeCloseTo(15, 3)
+    expect(store.sliceDirty).toBe(false)
+  })
+
+  it('does NOT drop to bed or mark dirty on no-op gizmo release or unchanged numeric confirmations', () => {
+    const store = setupStoreWithBoxModel()
+    store.setBottomZ(15)
+
+    // No-op gizmo rotate click (begin -> finish without transform delta)
+    store.beginGizmoTransform()
+    store.finishGizmoTransform('rotate')
+    expect(store.bottomZ).toBeCloseTo(15, 3)
+    expect(store.sliceDirty).toBe(false)
+
+    // Unchanged numeric confirmations for rotation, scale, shrinkage
+    store.setRotationDeg('x', 0)
+    store.setUniformScalePct(100)
+    store.setShrinkageAxis('x', 1.0)
+    store.applyShrinkagePreset({ x: 1.0, y: 1.0, z: 1.0 })
+    expect(store.bottomZ).toBeCloseTo(15, 3)
+    expect(store.sliceDirty).toBe(false)
   })
 })

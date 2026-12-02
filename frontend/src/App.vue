@@ -1,104 +1,95 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
-import ParamSidebar from './components/ParamSidebar.vue'
+import { AlertTriangle, X } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted } from 'vue'
+import LayerSlider from './components/LayerSlider.vue'
+import ParamPanel from './components/ParamPanel.vue'
 import SliceViewer2D from './components/SliceViewer2D.vue'
-import TopHeader from './components/TopHeader.vue'
+import TopBar from './components/TopBar.vue'
 import Viewport3D from './components/Viewport3D.vue'
-import { useSlicerState } from './composables/useSlicerState'
+import { useSlicerStore } from './stores/slicerStore'
 
-const state = useSlicerState()
+const store = useSlicerStore()
+
+const show3DViewport = computed(
+  () =>
+    store.workbenchMode === 'prepare' ||
+    store.previewSubMode === '3d' ||
+    store.previewSubMode === 'split',
+)
+
+const show2DViewer = computed(
+  () =>
+    store.workbenchMode === 'preview' &&
+    (store.previewSubMode === '2d' || store.previewSubMode === 'split'),
+)
+
+function onWindowDragOver(e: DragEvent) {
+  if (e.dataTransfer?.types?.includes('Files')) {
+    e.preventDefault()
+  }
+}
+
+function onWindowDrop(e: DragEvent) {
+  const file = e.dataTransfer?.files?.[0]
+  if (file) {
+    e.preventDefault()
+    void store.handleModelUpload(file)
+  }
+}
 
 onMounted(() => {
-  void state.checkHealth()
+  void store.checkHealth()
+  window.addEventListener('dragover', onWindowDragOver)
+  window.addEventListener('drop', onWindowDrop)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('dragover', onWindowDragOver)
+  window.removeEventListener('drop', onWindowDrop)
+  store.disposeResources()
 })
 </script>
 
 <template>
   <div class="app-shell">
-    <TopHeader
-      :health="state.health.value"
-      :health-loading="state.healthLoading.value"
-      :health-error="state.healthError.value"
-      :uploaded-model="state.uploadedModel.value"
-      :uploading="state.uploadState.uploading"
-      :view-mode="state.viewMode.value"
-      :has-completed-slice="state.hasCompletedSlice.value"
-      @upload-file="state.handleModelUpload"
-      @update:view-mode="(m) => (state.viewMode.value = m)"
-      @refresh-health="state.checkHealth"
-    />
+    <TopBar />
+
+    <!-- Slice Error Alert Strip -->
+    <div v-if="store.sliceError" class="alert-strip danger">
+      <div class="alert-left">
+        <AlertTriangle :size="15" />
+        <span>{{ store.sliceError }}</span>
+      </div>
+      <button
+        type="button"
+        class="strip-close"
+        aria-label="关闭切片错误"
+        @click="store.sliceError = null"
+      >
+        <X :size="14" />
+      </button>
+    </div>
 
     <main class="workspace-main">
-      <div class="stage-area" :class="`mode-${state.viewMode.value}`">
-        <!-- In split mode, 2D Slice Inspector takes primary left pane per PRD §3.5 -->
-        <section
-          v-show="state.viewMode.value === '2d' || state.viewMode.value === 'split'"
-          class="pane pane-2d"
-        >
-          <SliceViewer2D
-            :slice-job="state.sliceJob.value"
-            :build-volume="state.buildVolume"
-            :current-layer-index="state.currentLayerIndex.value"
-            :current-layer-meta="state.currentLayerMeta.value"
-            :current-layer-z-mm="state.currentLayerZMm.value"
-            @update:current-layer-index="state.setLayerIndex"
-          />
+      <ParamPanel />
+
+      <div
+        class="stage-area"
+        :class="{
+          'is-split': store.workbenchMode === 'preview' && store.previewSubMode === 'split',
+        }"
+      >
+        <!-- Both views stay mounted via v-show (never rebuilt on view switch) -->
+        <section v-show="show2DViewer" class="pane pane-2d">
+          <SliceViewer2D />
         </section>
 
-        <section
-          v-show="state.viewMode.value === '3d' || state.viewMode.value === 'split'"
-          class="pane pane-3d"
-        >
-          <Viewport3D
-            :build-volume="state.buildVolume"
-            :uploaded-model="state.uploadedModel.value"
-            :transform="state.transform"
-            :world-bounds="state.worldBounds.value"
-            :auto-drop="state.autoDrop.value"
-            :is-out-of-bounds="Boolean(state.boundsValidation.value && !state.boundsValidation.value.isValid)"
-            :gizmo-mode="state.gizmoMode.value"
-            :slice-plane-z-mm="state.currentLayerZMm.value"
-            :show-slice-plane="state.hasCompletedSlice.value"
-            :upload-state="state.uploadState"
-            @update:gizmo-mode="(m) => (state.gizmoMode.value = m)"
-            @gizmo-transform="state.syncTransformFromGizmo"
-            @mesh-loaded="state.onPreviewMeshLoaded"
-            @upload-file="state.handleModelUpload"
-            @clear-upload-error="state.clearUploadError"
-          />
+        <section v-show="show3DViewport" class="pane pane-3d">
+          <Viewport3D />
         </section>
       </div>
 
-      <ParamSidebar
-        :has-model="Boolean(state.uploadedModel.value)"
-        :build-volume="state.buildVolume"
-        :selected-preset-id="state.selectedPresetId.value"
-        :auto-drop="state.autoDrop.value"
-        :transform="state.transform"
-        :bottom-z="state.bottomZ.value"
-        :bounds-validation="state.boundsValidation.value"
-        :slice-params="state.sliceParams"
-        :slice-estimates="state.sliceEstimates.value"
-        :slice-dirty="state.sliceDirty.value"
-        :slice-job="state.sliceJob.value"
-        :slice-error="state.sliceError.value"
-        :slicing-in-progress="state.slicingInProgress.value"
-        :can-start-slice="state.canStartSlice.value"
-        @apply-preset="state.applyBuildVolumeDimensions"
-        @set-build-volume-axis="(axis, val) => state.setBuildVolume({ [axis]: val })"
-        @set-auto-drop="state.setAutoDrop"
-        @set-position-axis="state.setPositionAxis"
-        @set-bottom-z="state.setBottomZ"
-        @set-rotation-deg="state.setRotationDeg"
-        @set-uniform-scale-pct="state.setUniformScalePct"
-        @set-shrinkage-axis="state.setShrinkageAxis"
-        @apply-shrinkage-preset="state.applyShrinkagePreset"
-        @center-and-drop="state.centerAndDrop"
-        @reset-transform="state.resetTransform"
-        @update-slice-param="state.updateSliceParam"
-        @start-slice="state.startSlice"
-        @cancel-slice="state.cancelSlice"
-      />
+      <LayerSlider v-if="store.workbenchMode === 'preview'" />
     </main>
   </div>
 </template>
@@ -110,6 +101,37 @@ onMounted(() => {
   width: 100%;
   height: 100%;
   overflow: hidden;
+}
+
+.alert-strip {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 14px;
+  font-size: 12px;
+}
+
+.alert-strip.danger {
+  background: rgba(250, 82, 82, 0.16);
+  border-bottom: 1px solid rgba(250, 82, 82, 0.55);
+  color: #ffc9c9;
+}
+
+.alert-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.strip-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  padding: 2px;
 }
 
 .workspace-main {
@@ -128,22 +150,18 @@ onMounted(() => {
 }
 
 .pane {
+  flex: 1;
   min-width: 0;
   min-height: 0;
   height: 100%;
 }
 
-.stage-area.mode-3d .pane-3d,
-.stage-area.mode-2d .pane-2d {
-  flex: 1;
-}
-
-.stage-area.mode-split .pane-2d {
-  flex: 1.25;
+.stage-area.is-split .pane-2d {
+  flex: 1.15;
   border-right: 1px solid var(--border-machined);
 }
 
-.stage-area.mode-split .pane-3d {
+.stage-area.is-split .pane-3d {
   flex: 1;
 }
 </style>

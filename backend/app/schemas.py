@@ -1,11 +1,8 @@
-"""Pydantic request/response schema for the frozen V1.0 API contract."""
+"""Pydantic v2 request schemas for the frozen V2.0 API contract."""
 
 from __future__ import annotations
 
-from typing import Literal
-
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-
+from pydantic import BaseModel, ConfigDict, Field
 
 _FINITE = ConfigDict(allow_inf_nan=False, extra="ignore", populate_by_name=True)
 
@@ -26,36 +23,44 @@ class Size3(BaseModel):
     z: float = Field(gt=0)
 
 
+class Shrinkage3(BaseModel):
+    """Sintering compensation per world axis (brief-v2 §3.4)."""
+
+    model_config = _FINITE
+
+    x: float = Field(default=1.0, ge=0.50, le=2.00)
+    y: float = Field(default=1.0, ge=0.50, le=2.00)
+    z: float = Field(default=1.0, ge=0.50, le=2.00)
+
+
 class Transform(BaseModel):
     model_config = _FINITE
 
     position_mm: Vec3
     rotation_deg: Vec3 = Field(default_factory=lambda: Vec3(x=0.0, y=0.0, z=0.0))
     uniform_scale: float = Field(default=1.0, gt=0)
-    shrinkage: Vec3 = Field(default_factory=lambda: Vec3(x=1.0, y=1.0, z=1.0))
-
-    @model_validator(mode="after")
-    def _shrinkage_positive(self) -> "Transform":
-        for axis in ("x", "y", "z"):
-            if getattr(self.shrinkage, axis) <= 0:
-                raise ValueError(f"shrinkage.{axis} 必须大于 0")
-        return self
+    shrinkage: Shrinkage3 = Field(default_factory=Shrinkage3)
 
 
 class SliceParams(BaseModel):
-    model_config = _FINITE
+    """``polarity`` / ``mirror_*`` were removed in V2 and are rejected."""
 
-    layer_height_um: float = Field(ge=10.0, le=2000.0)
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    layer_height_um: float = Field(ge=20.0, le=500.0)
     dpi: int = Field(ge=50, le=2400)
-    polarity: Literal["white_jet", "black_jet"] = "white_jet"
-    mirror_x: bool = False
-    mirror_y: bool = False
 
 
 class SliceJobRequest(BaseModel):
     model_config = _FINITE
 
     model_id: str
-    build_volume: Size3
+    bed_size_mm: Size3
     transform: Transform
     slice_params: SliceParams
+
+
+class OpenModelRequest(BaseModel):
+    model_config = _FINITE
+
+    file_path: str = Field(min_length=1)

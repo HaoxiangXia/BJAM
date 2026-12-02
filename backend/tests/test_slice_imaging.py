@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import trimesh
+
+from app.core.transform import layer_z, total_layers
 
 from .conftest import (
     layer_array,
@@ -19,116 +22,151 @@ def _start_job(client, fixture_dir, mesh_filename, **kwargs):
     payload = make_slice_request(model_id, **kwargs)
     response = client.post("/api/slice/jobs", json=payload)
     assert response.status_code == 202, response.text
-    job_id = response.json()["job_id"]
-    return job_id, wait_for_job(client, job_id), payload
+    summary = response.json()
+    job = wait_for_job(client, summary["job_id"])
+    return summary, job, payload
 
 
 def test_hole_is_empty_and_overhang_is_solid(client, fixture_dir):
-    job_id, job, payload = _start_job(
+    summary, job, payload = _start_job(
         client,
         fixture_dir,
         "holed_overhang.stl",
         bed=(50.0, 40.0, 20.0),
         position=(25.0, 20.0, 7.0),
-        layer_height_um=1000.0,
+        layer_height_um=500.0,
         dpi=300,
     )
     assert job["status"] == "completed", job
-    assert job["total_layers"] == 14
+    assert summary["estimated_layers"] == 28
+    assert summary["image_width_px"] == 591  # ceil(50 / (25.4/300))
+    assert summary["image_height_px"] == 473
     mm_per_px = job["mm_per_px"]
-    bed_x, bed_y = payload["build_volume"]["x"], payload["build_volume"]["y"]
+    bed_x, bed_y = payload["bed_size_mm"]["x"], payload["bed_size_mm"]["y"]
 
-    # Layer 2: z = 2.5 mm, through the 5 mm radius hole in the 40x30 base.
-    image, arr = layer_array(client, job_id, 2)
+    # Layer 4: z = 2.25 mm, through the 5 mm radius hole in the 40x30 base.
+    image, arr = layer_array(client, summary["job_id"], 4)
     assert image.size == (job["image_width_px"], job["image_height_px"])
     assert image.mode == "1"
     assert not pixel_at(arr, 25.0, 20.0, bed_x, bed_y, mm_per_px)
-    for x, y in [(22, 20), (28, 20), (25, 17), (25, 23), (27, 21), (23, 19)]:
+    for x, y in [(22, 20), (28, 20), (25, 17), (25, 23), (23, 19), (27, 21)]:
         assert not pixel_at(arr, x, y, bed_x, bed_y, mm_per_px), (x, y)
     for x, y in [(17, 20), (33, 20), (25, 12), (25, 28), (31, 25), (19, 15)]:
         assert pixel_at(arr, x, y, bed_x, bed_y, mm_per_px), (x, y)
-    coverage = job["layers_meta"][2]["coverage_pct"]
+    coverage = job["layers_meta"][4]["coverage_pct"]
     expected = (40.0 * 30.0 - np.pi * 5.0**2) / (bed_x * bed_y) * 100.0
     assert coverage == pytest.approx(expected, abs=1.0)
+    assert coverage == pytest.approx(arr.sum() / arr.size * 100.0, abs=0.015)
 
-    # The hole must remain open across the full base thickness.
-    for index in (1, 3):
-        _, hole_layer = layer_array(client, job_id, index)
+    # The hole stays open across the base and each layer is non-blank.
+    for index in (5, 7):
+        _, hole_layer = layer_array(client, summary["job_id"], index)
         assert not pixel_at(hole_layer, 25.0, 20.0, bed_x, bed_y, mm_per_px)
 
-    # Layer 7: z = 7.5 mm -> only two pillars, middle of the span is empty.
-    _, mid = layer_array(client, job_id, 7)
+    # Layer 14: z = 7.25 mm -> only the two pillars, middle span empty.
+    _, mid = layer_array(client, summary["job_id"], 14)
     assert not pixel_at(mid, 25.0, 20.0, bed_x, bed_y, mm_per_px)
     assert pixel_at(mid, 7.0, 20.0, bed_x, bed_y, mm_per_px)
     assert pixel_at(mid, 43.0, 20.0, bed_x, bed_y, mm_per_px)
 
-    # Layer 9: z = 9.5 mm -> still open under the bridge.
-    _, under_roof = layer_array(client, job_id, 9)
+    # Layer 19: z = 9.75 mm -> still open under the bridge.
+    _, under_roof = layer_array(client, summary["job_id"], 19)
     assert not pixel_at(under_roof, 25.0, 20.0, bed_x, bed_y, mm_per_px)
 
-    # Layer 12: z = 12.5 mm -> the unsupported roof bridges the gap.
-    _, roof = layer_array(client, job_id, 12)
+    # Layer 24: z = 12.25 mm -> the unsupported roof bridges the gap.
+    _, roof = layer_array(client, summary["job_id"], 24)
     assert pixel_at(roof, 25.0, 20.0, bed_x, bed_y, mm_per_px)
     assert pixel_at(roof, 10.0, 20.0, bed_x, bed_y, mm_per_px)
     assert pixel_at(roof, 40.0, 20.0, bed_x, bed_y, mm_per_px)
 
-
-def test_polarity_mirror_and_coverage(client, fixture_dir):
-    common = dict(
-        bed=(50.0, 50.0, 20.0),
-        position=(25.0, 25.0, 5.0),
-        layer_height_um=1000.0,
-        dpi=100,
-    )
-    variants = {}
-    for name, kwargs in {
-        "white": {},
-        "black": {"polarity": "black_jet"},
-        "mirror_x": {"mirror_x": True},
-        "mirror_y": {"mirror_y": True},
-        "both": {"mirror_x": True, "mirror_y": True},
-    }.items():
-        job_id, job, _ = _start_job(
-            client, fixture_dir, "l_shape.stl", **{**common, **kwargs}
-        )
-        assert job["status"] == "completed", job
-        _, arr = layer_array(client, job_id, 5)
-        variants[name] = (arr, job)
-
-    base, base_job = variants["white"]
-    bed_x = bed_y = 50.0
-    mm_per_px = base_job["mm_per_px"]
-    # L occupies the left column and bottom row; top-right quadrant is empty.
-    assert pixel_at(base, 15.0, 35.0, bed_x, bed_y, mm_per_px)
-    assert not pixel_at(base, 35.0, 35.0, bed_x, bed_y, mm_per_px)
-    assert pixel_at(base, 15.0, 15.0, bed_x, bed_y, mm_per_px)
-    assert pixel_at(base, 35.0, 15.0, bed_x, bed_y, mm_per_px)
-
-    black, _ = variants["black"]
-    np.testing.assert_array_equal(black, np.logical_not(base))
-    np.testing.assert_array_equal(variants["mirror_x"][0], base[:, ::-1])
-    np.testing.assert_array_equal(variants["mirror_y"][0], base[::-1, :])
-    np.testing.assert_array_equal(variants["both"][0], base[::-1, ::-1])
-
-    coverages = [float(variants[name][1]["layers_meta"][5]["coverage_pct"]) for name in variants]
-    assert coverages == pytest.approx([coverages[0]] * len(coverages), abs=1e-9)
-    assert 45.0 < coverages[0] < 50.0
+    _, last = layer_array(client, summary["job_id"], job["total_layers"] - 1)
+    assert int(last.sum()) > 0
+    assert job["layers_meta"][-1]["z_mm"] == pytest.approx(13.75)
 
 
-def test_white_jet_matches_coverage_across_layers(client, fixture_dir):
-    job_id, job, payload = _start_job(
+def test_top_view_orientation_and_one_means_jet(client, fixture_dir):
+    summary, job, _ = _start_job(
         client,
         fixture_dir,
-        "holed_overhang.stl",
-        bed=(50.0, 40.0, 20.0),
-        position=(25.0, 20.0, 7.0),
-        layer_height_um=1000.0,
+        "l_shape.stl",
+        bed=(50.0, 50.0, 20.0),
+        position=(25.0, 25.0, 5.0),
+        layer_height_um=500.0,
         dpi=100,
     )
     assert job["status"] == "completed"
-    assert len(job["layers_meta"]) == job["total_layers"]
-    for index in (0, 5, 13):
-        image, arr = layer_array(client, job_id, index)
-        coverage = job["layers_meta"][index]["coverage_pct"]
-        computed = arr.sum() / arr.size * 100.0
-        assert coverage == pytest.approx(computed, abs=0.015)
+    _, arr = layer_array(client, summary["job_id"], 9)
+    bed_x = bed_y = 50.0
+    mm_per_px = job["mm_per_px"]
+    # L occupies the left column and bottom row; the top-right quadrant is empty.
+    assert pixel_at(arr, 15.0, 35.0, bed_x, bed_y, mm_per_px)
+    assert not pixel_at(arr, 35.0, 35.0, bed_x, bed_y, mm_per_px)
+    assert pixel_at(arr, 15.0, 15.0, bed_x, bed_y, mm_per_px)
+    assert pixel_at(arr, 35.0, 15.0, bed_x, bed_y, mm_per_px)
+    # Frozen baseline: 1 = jet, so the solid L is True and nothing else is.
+    solid = int(arr.sum())
+    expected = 0.75 * 40.0 * 40.0 / (bed_x * bed_y) * arr.size
+    assert abs(solid - expected) / expected < 0.035
+    assert job["layers_meta"][9]["coverage_pct"] == pytest.approx(
+        arr.sum() / arr.size * 100.0, abs=0.015
+    )
+
+
+def test_first_and_last_layers_are_non_empty_with_truncated_last_layer(client, fixture_dir):
+    summary, job, _ = _start_job(
+        client,
+        fixture_dir,
+        "box.stl",
+        bed=(40.0, 40.0, 20.0),
+        position=(20.0, 20.0, 2.6),
+        layer_height_um=500.0,
+        dpi=100,
+    )
+    z_max = 5.1
+    h = 0.5
+    expected_layers = total_layers(z_max, h)
+    assert job["total_layers"] == expected_layers == 11
+    assert len(job["layers_meta"]) == expected_layers
+    expected_z = [layer_z(i, h, z_max) for i in range(expected_layers)]
+    assert [item["z_mm"] for item in job["layers_meta"]] == pytest.approx(expected_z)
+    assert job["layers_meta"][-1]["z_mm"] == pytest.approx(5.05)
+
+    for index in (0, expected_layers - 1):
+        image, arr = layer_array(client, summary["job_id"], index)
+        assert image.mode == "1"
+        assert int(arr.sum()) > 0
+        assert job["layers_meta"][index]["coverage_pct"] == pytest.approx(
+            arr.sum() / arr.size * 100.0, abs=0.015
+        )
+
+
+def test_nested_island_inside_hole_stays_solid(client, fixture_dir):
+    summary, job, _ = _start_job(
+        client,
+        fixture_dir,
+        "nested.stl",
+        bed=(50.0, 50.0, 20.0),
+        position=(25.0, 25.0, 2.0),
+        layer_height_um=500.0,
+        dpi=300,
+    )
+    assert job["status"] == "completed"
+    mm_per_px = job["mm_per_px"]
+    _, arr = layer_array(client, summary["job_id"], 3)
+    for x, is_solid in [(5.2, True), (6.5, False), (9.5, True), (12, False), (25, True)]:
+        assert pixel_at(arr, x, 25, 50, 50, mm_per_px) == is_solid
+
+
+@pytest.mark.parametrize(("bottom", "top", "sample"), [(5.04, 5.08, 5.05), (5.01, 5.04, 5.02)])
+def test_floating_thin_part_remains_in_its_last_layer(client, tmp_path, bottom, top, sample):
+    model = tmp_path / "thin.stl"
+    model.write_bytes(trimesh.creation.box(extents=[2, 2, top - bottom]).export(file_type="stl"))
+    summary, job, _ = _start_job(
+        client, tmp_path, model.name, bed=(10, 10, 10), position=(5, 5, (bottom + top) / 2),
+        layer_height_um=100, dpi=100,
+    )
+    assert job["status"] == "completed"
+    assert job["total_layers"] == 51
+    assert job["layers_meta"][-1]["z_mm"] == pytest.approx(sample)
+    assert all(layer["coverage_pct"] == 0 for layer in job["layers_meta"][:-1])
+    assert layer_array(client, summary["job_id"], 50)[1].any()
