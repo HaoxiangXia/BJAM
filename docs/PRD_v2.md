@@ -18,7 +18,7 @@
 * **开发环境**：Linux（`bun` + `uv` + Rust 工具链），支持本地热重载开发。
 * **桌面外壳**：**Tauri v2**（Rust，原生文件对话框 `@tauri-apps/plugin-dialog`、文件拖拽、Sidecar 进程生命周期管理 `@tauri-apps/plugin-shell`）。
 * **前端**：**Vue 3**（Composition API + TypeScript，Bun 管理）+ Vite + Pinia + **Three.js**（`OrbitControls`、`TransformControls`、`GLTFLoader`）+ Element Plus（暗色工业风主题）。
-* **本地计算后端（Sidecar）**：**Python 3.11+**（`uv` 管理）+ FastAPI + Uvicorn + `trimesh` + `cascadio`（OpenCASCADE `.step` 解析）+ `shapely` + `networkx` + `numpy` + `pillow`。
+* **本地计算后端（Sidecar）**：**Python 3.12+**（`uv` 管理）+ FastAPI + Uvicorn + `trimesh` + `cascadio`（OpenCASCADE `.step` 解析）+ `shapely` + `networkx` + `numpy` + `pillow`。
 * **架构演进预留**：后端必须通过抽象协议 `SlicerEngine` 隔离核心切片计算，V1 采用纯 Python 实现，仓库预留 `rust_core/`，便于 V2 使用 `PyO3 + maturin` 原地替换计算热路径而不改动上层代码。
 
 ### 2.2 Sidecar 生命周期与进程通信规范（核心防坑）
@@ -101,7 +101,7 @@ bjam-slicer/
 │   │   │   └── LayerSlider.vue       # 右侧垂直切层滑块 + 层号跳转 + HUD（不含播放功能）
 │   │   └── App.vue
 │   └── package.json
-├── backend/                          # uv + Python 3.11 + FastAPI
+├── backend/                          # uv + Python 3.12 + FastAPI
 │   ├── app/
 │   │   ├── cli.py                    # Sidecar 启动入口（解析 --port/--parent-pid + Watchdog）
 │   │   ├── main.py                   # FastAPI 路由注册与 CORS
@@ -293,7 +293,7 @@ Sidecar 仅监听 `127.0.0.1:{dynamic_port}`。
 
 仓库必须内置 `.github/workflows/build-windows.yml`（支持手动 `workflow_dispatch` 与打 `v*` Tag 自动触发），在 `runs-on: windows-latest` 上执行以下步骤：
 
-1. 安装 Rust stable、Bun 与 `uv`（Python 3.11）。
+1. 安装 Rust stable、Bun 与 `uv`（Python 3.12）。
 2. 在 `backend/` 下使用 `uv sync` 安装依赖并运行 PyInstaller：
 * 通过 `pyinstaller.spec` 打包单文件 `bjam-backend-x86_64-pc-windows-msvc.exe`（注意显式 `collect_all('cascadio')`、`collect_dynamic_libs('shapely')` 与 `trimesh` 隐藏导入，避免 `.step` 解析在干净 Windows 机器上缺失 DLL）。
 * 将产出的 `.exe` 拷贝至 `src-tauri/binaries/`。
