@@ -9,7 +9,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tokio::sync::watch;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STDERR_LINES: usize = 40;
 
 #[derive(Clone, Debug)]
@@ -314,7 +314,8 @@ async fn wait_for_backend(state: &BackendState) -> Result<String, String> {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(format!(
-                "后端启动超时（30 秒）。stderr 摘要：\n{}",
+                "后端启动超时（{} 秒）。stderr 摘要：\n{}",
+                HANDSHAKE_TIMEOUT.as_secs(),
                 state.stderr_summary()
             ));
         }
@@ -328,7 +329,8 @@ async fn wait_for_backend(state: &BackendState) -> Result<String, String> {
             }
             Err(_) => {
                 return Err(format!(
-                    "后端启动超时（30 秒）。stderr 摘要：\n{}",
+                    "后端启动超时（{} 秒）。stderr 摘要：\n{}",
+                    HANDSHAKE_TIMEOUT.as_secs(),
                     state.stderr_summary()
                 ));
             }
@@ -345,7 +347,6 @@ async fn get_backend_url(state: State<'_, BackendState>) -> Result<String, Strin
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![get_backend_url])
         .setup(|app| {
             let exe_dir = std::env::current_exe()

@@ -56,9 +56,13 @@ function setupNativeDragDrop() {
         store.setExternalDragOver(false)
         if (payload.type !== 'drop' || payload.paths.length === 0) return
         const path = payload.paths[0]
-        const ext = path?.split('.').pop()?.toLowerCase()
-        if (path && ext && ['stl', 'step', 'stp'].includes(ext)) {
+        if (!path) return
+        const fileName = path.split(/[/\\]/).pop() ?? path
+        const ext = fileName.includes('.') ? (fileName.split('.').pop()?.toLowerCase() ?? '') : ''
+        if (['stl', 'step', 'stp'].includes(ext)) {
           void store.handleOpenLocalPath(path)
+        } else {
+          store.uploadState.error = `不支持的文件格式 ".${ext || '未知'}"，请拖入 .stl、.step 或 .stp 文件。`
         }
       }),
     )
