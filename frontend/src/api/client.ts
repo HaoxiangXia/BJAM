@@ -6,6 +6,7 @@ import type {
   SliceJobStatusResponse,
   UploadedModel,
 } from '../types/slicer'
+import { buildApiUrl } from '../utils/tauriRuntime'
 
 export class ApiError extends Error {
   readonly status: number
@@ -84,7 +85,8 @@ async function parseErrorDetail(response: Response): Promise<ParsedError> {
 }
 
 async function fetchJson<T>(input: RequestInfo | URL, init?: RequestInit): Promise<T> {
-  const response = await fetch(input, init)
+  const url = typeof input === 'string' ? await buildApiUrl(input) : input
+  const response = await fetch(url, init)
   if (!response.ok) {
     const parsed = await parseErrorDetail(response)
     throw new ApiError(response.status, parsed.detail, {
@@ -108,10 +110,11 @@ export interface UploadModelOptions {
  * Uploads .stl/.step/.stp via XMLHttpRequest to report real upload progress
  * up to 200 MB and support AbortSignal cancellation.
  */
-export function uploadModelFile(
+export async function uploadModelFile(
   file: File,
   options: UploadModelOptions = {},
 ): Promise<UploadedModel> {
+  const uploadUrl = await buildApiUrl('/api/models/upload')
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
       reject(new DOMException('Aborted', 'AbortError'))
@@ -122,7 +125,7 @@ export function uploadModelFile(
     formData.append('file', file)
 
     const xhr = new XMLHttpRequest()
-    xhr.open('POST', '/api/models/upload', true)
+    xhr.open('POST', uploadUrl, true)
 
     const onAbort = () => {
       xhr.abort()
@@ -195,7 +198,8 @@ export async function fetchModelGlbBuffer(
   url: string,
   signal?: AbortSignal,
 ): Promise<ArrayBuffer> {
-  const response = await fetch(url, { signal })
+  const resolvedUrl = await buildApiUrl(url)
+  const response = await fetch(resolvedUrl, { signal })
   if (!response.ok) {
     const parsed = await parseErrorDetail(response)
     throw new ApiError(response.status, parsed.detail)
@@ -229,10 +233,10 @@ export async function fetchSliceLayerBlob(
   layerIndex: number,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  const response = await fetch(
+  const layerUrl = await buildApiUrl(
     `/api/slice/jobs/${encodeURIComponent(jobId)}/layers/${layerIndex}`,
-    { signal },
   )
+  const response = await fetch(layerUrl, { signal })
   if (!response.ok) {
     const parsed = await parseErrorDetail(response)
     throw new ApiError(response.status, parsed.detail)

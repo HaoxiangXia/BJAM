@@ -16,11 +16,13 @@ import {
 import { computed, ref } from 'vue'
 import { useSlicerStore } from '../stores/slicerStore'
 import type { PreviewSubMode, WorkbenchMode } from '../types/slicer'
+import { isTauriRuntime } from '../utils/tauriRuntime'
 
 const store = useSlicerStore()
+const isTauri = isTauriRuntime()
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const localPathPopoverOpen = ref(false)
-const localPathInput = ref('/home/xiang/BJAM/A1侧吹挤出机固定.STEP')
+const localPathInput = ref('')
 
 const sliceProgressPct = computed(() => {
   const job = store.sliceJob
@@ -41,6 +43,10 @@ const healthClass = computed(() => {
 })
 
 function triggerFileOpen() {
+  if (isTauri) {
+    void store.pickAndOpenModel()
+    return
+  }
   fileInputRef.value?.click()
 }
 
@@ -125,7 +131,13 @@ function onPreviewSubModeChange(mode: PreviewSubMode) {
           打开模型
         </el-button>
 
-        <el-popover v-model:visible="localPathPopoverOpen" placement="bottom" :width="340" trigger="click">
+        <el-popover
+          v-if="!isTauri"
+          v-model:visible="localPathPopoverOpen"
+          placement="bottom"
+          :width="340"
+          trigger="click"
+        >
           <template #reference>
             <el-button size="small" title="通过服务端本地绝对路径打开模型">
               <Link :size="13" class="btn-icon" />
