@@ -7,8 +7,11 @@ import SliceViewer2D from './components/SliceViewer2D.vue'
 import TopBar from './components/TopBar.vue'
 import Viewport3D from './components/Viewport3D.vue'
 import { useSlicerStore } from './stores/slicerStore'
+import { isTauriRuntime } from './utils/tauriRuntime'
 
 const store = useSlicerStore()
+let unlistenNativeDrop: (() => void) | null = null
+let disposed = false
 
 const show3DViewport = computed(
   () =>
@@ -37,13 +40,55 @@ function onWindowDrop(e: DragEvent) {
   }
 }
 
+function setupNativeDragDrop() {
+  void import('@tauri-apps/api/webview')
+    .then(({ getCurrentWebview }) =>
+      getCurrentWebview().onDragDropEvent((event) => {
+        const payload = event.payload
+        if (payload.type === 'enter' || payload.type === 'over') {
+          store.setExternalDragOver(true)
+          return
+        }
+        if (payload.type === 'leave') {
+          store.setExternalDragOver(false)
+          return
+        }
+        store.setExternalDragOver(false)
+        if (payload.type !== 'drop' || payload.paths.length === 0) return
+        const path = payload.paths[0]
+        const ext = path?.split('.').pop()?.toLowerCase()
+        if (path && ext && ['stl', 'step', 'stp'].includes(ext)) {
+          void store.handleOpenLocalPath(path)
+        }
+      }),
+    )
+    .then((unlisten) => {
+      if (disposed) {
+        unlisten()
+      } else {
+        unlistenNativeDrop = unlisten
+      }
+    })
+    .catch((err) => {
+      store.uploadState.error =
+        err instanceof Error ? err.message : '无法监听桌面拖放，请使用「打开模型」按钮。'
+    })
+}
+
 onMounted(() => {
   void store.checkHealth()
-  window.addEventListener('dragover', onWindowDragOver)
-  window.addEventListener('drop', onWindowDrop)
+  if (isTauriRuntime()) {
+    setupNativeDragDrop()
+  } else {
+    window.addEventListener('dragover', onWindowDragOver)
+    window.addEventListener('drop', onWindowDrop)
+  }
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  store.setExternalDragOver(false)
+  unlistenNativeDrop?.()
   window.removeEventListener('dragover', onWindowDragOver)
   window.removeEventListener('drop', onWindowDrop)
   store.disposeResources()

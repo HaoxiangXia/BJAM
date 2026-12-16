@@ -28,6 +28,7 @@ import type {
   Vec3,
   WorkbenchMode,
 } from '../types/slicer'
+import { isTauriRuntime } from '../utils/tauriRuntime'
 import {
   computeCenteredXYPosition,
   computeLayOnFaceRotationDeg,
@@ -80,6 +81,7 @@ export const useSlicerStore = defineStore('slicer', () => {
   const gizmoMode = ref<GizmoMode>('translate')
   const layOnFaceActive = ref(false)
   const sidebarCollapsed = ref(false)
+  const externalDragOver = ref(false)
 
   // Build volume (persisted to localStorage)
   const buildVolume = reactive<Vec3>(loadPersistedBuildVolume())
@@ -824,6 +826,34 @@ export const useSlicerStore = defineStore('slicer', () => {
     }
   }
 
+  function setExternalDragOver(active: boolean) {
+    externalDragOver.value = active
+  }
+
+  async function pickAndOpenModel() {
+    if (!isTauriRuntime()) return
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog')
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        title: '打开模型',
+        filters: [
+          {
+            name: '3D CAD Models',
+            extensions: ['stl', 'step', 'stp', 'STL', 'STEP', 'STP'],
+          },
+        ],
+      })
+      if (typeof selected === 'string' && selected) {
+        await handleOpenLocalPath(selected)
+      }
+    } catch (err) {
+      uploadState.error =
+        err instanceof Error ? err.message : '无法打开原生文件选择器，请重试。'
+    }
+  }
+
   function clearUploadError() {
     uploadState.error = null
   }
@@ -962,6 +992,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     uploadState,
     handleModelUpload,
     handleOpenLocalPath,
+    pickAndOpenModel,
     clearUploadError,
     onPreviewMeshLoaded,
     transform,
@@ -995,6 +1026,8 @@ export const useSlicerStore = defineStore('slicer', () => {
     viewBounds,
     sliceJob,
     sliceError,
+    externalDragOver,
+    setExternalDragOver,
     sliceSubmitting,
     slicingInProgress,
     hasCompletedSlice,

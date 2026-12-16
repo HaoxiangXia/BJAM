@@ -5,5 +5,16 @@ backend/.venv/
 backend/.cache/
 backend/.pytest_cache/
 backend/**/__pycache__/
+node_modules/
 frontend/node_modules/
 frontend/dist/
+backend/build/
+backend/dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+
+# Local Windows portable build outputs
+BJAM-Slicer-Windows-Portable/
+BJAM-Slicer-Windows-Portable.zip

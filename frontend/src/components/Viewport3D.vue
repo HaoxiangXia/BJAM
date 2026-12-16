@@ -19,6 +19,7 @@ import { ModelRig } from '../three/ModelRig'
 import { disposeObjectHierarchy, SceneManager } from '../three/SceneManager'
 import { SliceClipPreview } from '../three/SliceClipPreview'
 import type { CameraViewPreset, GizmoMode } from '../types/slicer'
+import { isTauriRuntime } from '../utils/tauriRuntime'
 
 const store = useSlicerStore()
 
@@ -293,17 +294,20 @@ function handleKeyDown(e: KeyboardEvent) {
 }
 
 function onDragOver(e: DragEvent) {
+  if (isTauriRuntime()) return
   e.preventDefault()
   isDragOver.value = true
 }
 
 function onDragLeave(e: DragEvent) {
+  if (isTauriRuntime()) return
   if (e.currentTarget === e.target) {
     isDragOver.value = false
   }
 }
 
 function onDrop(e: DragEvent) {
+  if (isTauriRuntime()) return
   e.preventDefault()
   e.stopPropagation()
   isDragOver.value = false
@@ -314,6 +318,10 @@ function onDrop(e: DragEvent) {
 }
 
 function triggerFilePicker() {
+  if (isTauriRuntime()) {
+    void store.pickAndOpenModel()
+    return
+  }
   fileInputRef.value?.click()
 }
 
@@ -628,10 +636,10 @@ watch(
     </div>
 
     <!-- Drag Over Overlay -->
-    <div v-if="isDragOver" class="drag-overlay">
+    <div v-if="isDragOver || store.externalDragOver" class="drag-overlay">
       <div class="drag-overlay-box">
         <Upload :size="28" />
-        <span>松开鼠标立即上传解析模型</span>
+        <span>松开鼠标立即打开模型</span>
       </div>
     </div>
 
