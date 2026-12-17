@@ -1,33 +1,37 @@
 # AGENTS.md — BJAM 3D 排版与切片预览系统
 
-面向在本仓库协作的编码代理。动手前先读本文件与 `docs/PRD_v2.md`。
+面向在本仓库协作的编码代理。动手前先读本文件、`docs/PRD_v3.md` 与 `docs/UI_Design_System.md`。
 
 ## 1. 项目定位与当前进度
 
-- **产品定位**：面向金属粘结剂喷射（BJAM）工艺的离线 3D 排版与 1-bit 黑白位图切片预览软件（无支撑、支持三轴独立烧结收缩补偿）。
+- **产品定位**：面向金属粘结剂喷射（BJAM）工艺的离线 3D 排版与 1-bit 黑白位图切片预览桌面软件（V3.0，无支撑、支持三轴独立烧结收缩补偿）。
 - **当前状态**：
-  - **已完成（Web 内核，M2–M4 + M1 Web 侧）**：`.stl`/`.step` 解析与 `.glb` 缓存、3D 排版与选择底面、4 步矩阵变换、异步流式 1-bit PNG 切片、3D 实时剖切贴图与 2D 像素级双屏联动预览。
-  - **待完成（桌面化交付，M1 桌面壳 + M5）**：`src-tauri/`（Tauri v2 Rust 外壳）、`backend/app/cli.py`（`--port 0` 动态端口握手 + `--parent-pid` Watchdog）、`backend/pyinstaller.spec` 与 `.github/workflows/build-windows.yml`（Windows 绿色便携版）。
+  - **V1–V2 内核与桌面化交付**：`.stl`/`.step` 解析与 `.glb` 缓存、3D 排版与选择底面、4 步矩阵变换、异步流式 1-bit PNG 切片、3D 实时剖切贴图、Tauri v2 Rust 外壳（`src-tauri/`）、Sidecar（`backend/app/cli.py`）与 Windows 绿色便携版 CI（`.github/workflows/build-windows.yml`）已落地并验证。
+  - **V3.0 前端重构与视觉精修**：已收敛为单一 3D 沉浸工作台（移除 2D 视图）、建立 `styles/` 契约层与 `components/ui/` 6 个原子组件、实现 40px 无边框原生标题栏 + 24px 原生底栏 + Blender 扁平侧栏 + 全套 Native-Feel 质感，并统一版本号至 `3.0.0`。
 
 ## 2. 技术栈与目录结构
 
 - **后端（`backend/`）**：Python **3.12+**（`uv` 管理）、FastAPI、Uvicorn、`trimesh`、`cascadio`（OpenCASCADE `.step`）、`shapely`、`numpy`、`Pillow`。
+  - `app/cli.py`：Sidecar 启动入口（`--port 0` 握手、`--parent-pid` 跨平台 Watchdog）
   - `app/main.py`：FastAPI 路由与 CORS
-  - `app/config.py`：环境变量与缓存路径/预算限制
+  - `app/config.py`：环境变量、冻结态便携缓存路径与预算限制
   - `app/schemas.py`：Pydantic v2 请求契约
   - `app/core/transform.py`：前后端对齐的 4 步矩阵、世界 AABB 与层几何
   - `app/core/loader.py`：STL/STEP 解析、中心归零、GLB 与 `candidate_faces.json` 永久缓存
   - `app/core/lay_on_face.py`：凸包共面聚类候选底面（按统一法向逐顶点校验 `<= 0.05 mm`）
   - `app/core/job_manager.py`：异步任务队列、进度、取消与目录清理
-  - `app/engine/base.py` / `python_slicer.py`：`SlicerEngine` 协议与 V1 Python 切片实现
-  - `rust_core/README.md`：V2 PyO3 替换边界说明（当前不实现 Rust 计算核）
-- **前端（`frontend/`）**：Vue 3（Composition API + TypeScript）、Vite、Pinia、Three.js、Element Plus（`bun` / `npm` 均可，推荐 `bun`）。
-  - `src/api/client.ts`：HTTP 请求封装（开发态 `/api` 代理至 `127.0.0.1:8000`）
+  - `app/engine/base.py` / `python_slicer.py`：`SlicerEngine` 协议与 Python 切片实现
+  - `rust_core/README.md`：PyO3 替换边界说明（当前不实现 Rust 计算核）
+- **前端（`frontend/`）**：Vue 3（Composition API + TypeScript）、Vite、Pinia、Three.js、Element Plus（`bun` 优先，亦支持 `npm`）。
+  - `src/styles/`：`tokens.css`（唯一视觉变量源）、`element-override.css`、`native-feel.css`
+  - `src/api/client.ts`：HTTP 请求封装（Tauri 动态端口解析与浏览器 `/api` 代理兼容）
   - `src/stores/slicerStore.ts`：全局排版、切片任务快照、图层原子发布与共享 LRU 缓存调度
-  - `src/three/`：`SceneManager.ts`（按需渲染）、`ModelRig.ts`、`LayOnFaceOverlay.ts`、`SliceClipPreview.ts`
-  - `src/components/`：`TopBar.vue`、`ParamPanel.vue`、`Viewport3D.vue`、`SliceViewer2D.vue`、`LayerSlider.vue`、`CommitNumberInput.vue`
-  - `src/utils/`：`geometry.ts`、`slicing.ts`、`layerCache.ts`、`sliceRender.ts`、`numberInput.ts`
-- **文档（`docs/`）**：`PRD_v2.md`（当前主规格）、`PRD_v1.md`（历史 MVP）、`perf_slice_preview_2026-11-28.md`。
+  - `src/three/`：`SceneManager.ts`（按需渲染与打印盘舞台）、`ModelRig.ts`、`LayOnFaceOverlay.ts`、`SliceClipPreview.ts`
+  - `src/components/ui/`：6 个原子基础组件（`UiSection`、`UiJoinedAxisInput`、`UiNumberInput`、`UiSegmented`、`UiButton`、`UiTelemetryStrip`）及开发期 `UiShowcase.vue`
+  - `src/components/`：`TopBar.vue`（40px 无边框标题栏）、`ParamPanel.vue`（Blender 扁平侧栏）、`Viewport3D.vue`、`LayerSlider.vue`、`StatusBar.vue`（24px 底栏）、`CommitNumberInput.vue`
+  - `src/utils/`：`geometry.ts`、`slicing.ts`、`layerCache.ts`、`numberInput.ts`、`tauriRuntime.ts`
+- **桌面壳与 CI（`src-tauri/`、`.github/workflows/`）**：Tauri v2 Rust 外壳（`src/lib.rs`、`tauri.conf.json`、`capabilities/default.json`）、`backend/pyinstaller.spec` 与 `build-windows.yml`。
+- **文档（`docs/`）**：`PRD_v3.md`（当前 V3.0 主规格）、`UI_Design_System.md`（设计系统与原子组件契约）、`windows_acceptance_checklist.md`（Windows 真机验收标准）、`PRD_v2.md` / `PRD_v1.md`（历史版本）、`perf_slice_preview_2026-11-28.md`。
 
 ## 3. 常用开发与验证命令
 
@@ -65,17 +69,23 @@ npm run build
    - 归一化网格、GLB、候选面与切片必须共享同一量化顶点精度，避免首次导入与重启缓存重载层数不一致。
    - `rasterize_layer` 必须按包含深度（外环→孔→岛）绘制，并对多体 STEP 截面取并集，禁止按净面积 `polygon.area` 排序（会擦除薄框内的实体岛）。
    - 层采样高度：标准中点 `(i + 0.5) * h` 不超过 `z_max` 时直接采用，仅超出模型顶部时取截断区间 `[i*h, z_max]` 中点。
-3. **3D/2D 切片预览约定**：
+3. **3D 切片预览约定**：
    - 后端基准 1-bit PNG 固定 `1 = 喷射`、`0 = 不喷`；反色（`white_jet`/`black_jet`）与镜像（`mirror_x`/`mirror_y`）在前端 0 ms 本地生效，不触发后端重切。
    - `ImageBitmap` 上传 WebGL 忽略 `UNPACK_FLIP_Y_WEBGL`，纹理统一 `flipY = false`，在 Shader 中显式翻转基准 V（`1.0 - vUv.y`）并按物理栅格尺寸对齐；`discard` 永远只按原始喷射位判断，`black_jet` 只换高亮色。
    - Preview 镜像需让 3D 剖切模型、幽灵轮廓与彩色贴面共用同一镜像中心，且不得污染 Prepare 态的真实排版坐标。
 4. **前端性能与显存红线**：
    - 保持按需渲染（`OnDemandRenderLoop`），禁止常驻空转 `requestAnimationFrame`。
-   - 共享图层 LRU 缓存受层数（30 层）与字节预算（512 MiB）双重限制；淘汰/切任务时必须调用 `bitmap.close()` 和 `texture.dispose()`；切到纯 2D 时释放 GPU 纹理。
+   - 共享图层 LRU 缓存受层数（30 层）与字节预算（512 MiB）双重限制；淘汰/切任务时必须调用 `bitmap.close()` 和 `texture.dispose()`；退出 3D 剖切预览时释放 GPU 纹理。
    - 异步请求（切片提交、轮询、GLB 载入、切层）必须带请求代次/取消控制与快照隔离，防止迟到响应复活已取消任务或覆盖用户新编辑。
+
+### UI 设计系统与组件复用铁律
+- **严禁硬编码样式**：所有前端组件禁止手写 `#hex`/`rgba()` 颜色或裸 `border-radius`，必须引用 `frontend/src/styles/tokens.css` 中的 CSS 变量。
+- **优先组合基础组件**：凡涉及折叠分区、三轴数值、单值数值、分段选择、按钮与遥测条，必须直接使用 `frontend/src/components/ui/` 中的原子组件，禁止在业务页私自重写同类原生控件。
+- **主色与圆角配额**：全屏仅允许存在 1 个 `UiButton variant="primary"`；全站禁止 `9999px` 胶囊元素；所有浮层卡片统一 `1px solid var(--border-subtle)` 描边，禁止左侧高亮竖线。
+- **原生桌面质感**：维持 `cursor: default`（禁 `cursor: pointer`）、全局 `user-select: none`（仅输入框放开）、无拖沓 `fade` 动效，且不在 V1 引入任何 FDM 概念或 2D 视图。
 
 ## 5. 范围边界与反过度设计原则
 
-- **V1 明确不做**（见 `docs/PRD_v2.md` §3.2）：任何 FDM 概念（填充/支撑/挤出机）、ZIP/G-code/Klipper 输出、Clipper2 偏移、工艺预设管理、多模型同盘、2.5D 阶梯挤出预览。
+- **V3.0 明确不做**（见 `docs/PRD_v3.md` §3.2）：任何 FDM 概念（填充/支撑/挤出机）、2D 独立视图与喷嘴条带、ZIP/G-code/Klipper 输出、Clipper2 偏移、工艺预设管理、多模型同盘、2.5D 阶梯挤出预览。
 - **定位是单人本地离线软件**：保持实现简单直接，不要引入面向公网多租户的过度防御（如 Session Token 鉴权、文件授权白名单、OpenAPI 代码生成流水线、服务端前端幂等映射表、WebGL 分块拼图 Shader 或多进程 Worker 池）。
 - **改动验收**：修改后端后跑 `pytest -q`，修改前端后跑 `npm run typecheck`、`npm run test` 和 `npm run build`；如涉及 UI/3D 渲染改动，需在真实浏览器中目视验证。

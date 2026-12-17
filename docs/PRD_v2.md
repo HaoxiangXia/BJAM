@@ -16,7 +16,7 @@
 ### 2.1 技术选型
 
 * **开发环境**：Linux（`bun` + `uv` + Rust 工具链），支持本地热重载开发。
-* **桌面外壳**：**Tauri v2**（Rust，原生文件对话框 `@tauri-apps/plugin-dialog`、文件拖拽、Sidecar 进程生命周期管理 `@tauri-apps/plugin-shell`）。
+* **桌面外壳**：**Tauri v2**（Rust，原生文件对话框 `@tauri-apps/plugin-dialog`、Webview 原生文件拖拽、Rust `std::process::Command` 自管 Sidecar 子进程生命周期与 Windows `CREATE_NO_WINDOW` 静默拉起）。
 * **前端**：**Vue 3**（Composition API + TypeScript，Bun 管理）+ Vite + Pinia + **Three.js**（`OrbitControls`、`TransformControls`、`GLTFLoader`）+ Element Plus（暗色工业风主题）。
 * **本地计算后端（Sidecar）**：**Python 3.12+**（`uv` 管理）+ FastAPI + Uvicorn + `trimesh` + `cascadio`（OpenCASCADE `.step` 解析）+ `shapely` + `networkx` + `numpy` + `pillow`。
 * **架构演进预留**：后端必须通过抽象协议 `SlicerEngine` 隔离核心切片计算，V1 采用纯 Python 实现，仓库预留 `rust_core/`，便于 V2 使用 `PyO3 + maturin` 原地替换计算热路径而不改动上层代码。
@@ -26,19 +26,19 @@
 桌面端绝对禁止硬编码固定端口（防止端口冲突导致软件白屏），也禁止关闭窗口后遗留僵尸 Python 进程：
 
 1. **动态端口握手**：
-* Tauri 主进程启动时拉起 Python Sidecar，传入 `--port 0 --parent-pid {tauri_pid}`。
-* Python 绑定 `127.0.0.1` 随机空闲端口后，向 `stdout` 输出单行 JSON 握手信号 `{"ready": true, "port": 54321}`。
+* Tauri 主进程启动时拉起 Python Sidecar，传入 `--port 0 --parent-pid {tauri_pid}`（打包态冷启动握手超时 60 秒）。
+* Python 绑定 `127.0.0.1` 随机空闲端口后，向 `stdout` 输出单行 JSON 握手信号 `{"ready": true, "port": 54321}`（所有常规日志定向至 `stderr`）。
 * Tauri Rust 端解析该端口号并存入应用状态，通过 Tauri Command `get_backend_url()` 暴露给 Vue 前端。
 
 
 2. **防僵尸进程看门狗（Watchdog）**：
-* 正常退出时，Tauri 在窗口关闭事件中主动终止 Sidecar 子进程并清理临时缓存。
-* 异常崩溃兜底：Python 端启动独立后台守护线程，每 2 秒检查 `--parent-pid` 是否存活；一旦父进程消失，Python 立即主动退出。
+* 正常退出时，Tauri 在 `RunEvent::Exit` 中主动终止 Sidecar 子进程，并清理 `.cache/jobs` 与 `.cache/tmp` 临时目录（**保留 `.cache/models` 永久模型缓存**）。
+* 异常崩溃兜底：Python 端启动独立后台守护线程，每 2 秒检查 `--parent-pid` 是否存活；一旦父进程消失，Python 清理 `jobs`/`tmp` 临时目录并主动退出。
 
 
 3. **开发态与打包态一致**：
-* 开发态（Linux）：`bun run dev` 可直接连接本地 `uv run` 启动的 FastAPI 服务（通过环境变量指定端口），无需每次重打 Sidecar，保证秒级热更新。
-* 打包态（Windows 绿色版）：Python 后端经 `PyInstaller --onefile` 打包为单个可执行文件作为 Tauri `externalBin` Sidecar，随主程序绿色打包，无需用户安装 Python 环境。
+* 开发态（Linux）：`bun run dev` 可直接连接本地 `uv run` 启动的 FastAPI 服务（通过 Vite 代理或 `BJAM_BACKEND_URL` 环境变量指定端口），无需每次重打 Sidecar，保证秒级热更新；纯浏览器调试态支持通过 `POST /api/models/upload` 回退上传打开。
+* 打包态（Windows 绿色版）：Python 后端经 `PyInstaller --onefile` 打包为单个可执行文件作为 Tauri `externalBin` Sidecar，随主程序绿色打包，无需用户安装 Python 环境，默认将 `.cache` 落盘在可执行文件同级目录。
 
 
 
@@ -151,7 +151,7 @@ $$\text{1. 统一缩放 } (u) \rightarrow \text{2. 绕原点旋转 } (R_x, R_y, 
 * 画布覆盖完整打印盘：$W = \lceil \text{bed}_X / \text{mm\_per\_px} \rceil$，$H = \lceil \text{bed}_Y / \text{mm\_per\_px} \rceil$。
 * 第 $i$ 层优先使用标准中点 $z_i = (i + 0.5) \times h_{\text{layer}}$。仅当标准中点高于 $Z_{\max}$ 时，取该层截断区间 $[i \times h_{\text{layer}}, Z_{\max}]$ 的中点。
 * **允许非零 $\min.z$（显式悬空）**：补偿后世界 AABB 的 $\min.z > 0$ 是合法排版；切片层仍从 $z = 0$ 起算，`total_layers` 仅由 $Z_{\max}$ 决定，**不得在切片前把 $z_{\min}$ 归零**；模型底部以下的层按空层生成。
-* 后端基准 PNG 统一约定：`1`（白）= 喷射，`0`（黑）= 不喷；行索引 `row = 0` 对应 $Y = \text{bed}_Y$（俯视上方），`row = H - 1` 对应 $Y = 0$（俯视下方）。
+* 后端基准 PNG 统一约定：`1`（白）= 喷射，`0`（黑）= 不喷；由于 $H = \lceil \text{bed}_Y / \text{mm\_per\_px} \rceil$ 可能存在像素向上取整余量，行索引按 `ceil` 后的物理栅格映射到世界 Y：`row = 0` 对应物理栅格顶边 $Y = H \times \text{mm\_per\_px}$（$\ge \text{bed}_Y$），`row = H - 1` 对应 $Y = 0$（俯视下方），前后端均按物理栅格尺寸 `W × mm_per_px`、`H × mm_per_px` 对齐贴图。
 
 
 
@@ -231,7 +231,7 @@ $$\text{1. 统一缩放 } (u) \rightarrow \text{2. 绕原点旋转 } (R_x, R_y, 
 在 `Preview` 模式下，右侧配备一根仿 OrcaSlicer 的垂直切层滑块（同时支持键盘 `↑`/`↓`、±1 步进按钮、输入框直接跳转；**不提供切片自动播放功能**），同时驱动以下两个视图：
 
 * **1. 3D 实时剖切贴图视口（`SliceClipPreview.ts`）**：
-* 开启 WebGL `renderer.localClippingEnabled = true`，设置水平剖切面 `THREE.Plane(new THREE.Vector3(0, 0, -1), currentZ)`，实时裁掉模型在当前层高度 `currentZ` 以上的所有实体几何，清晰露出内部孔洞与悬垂腔体。
+* 开启 WebGL `renderer.localClippingEnabled = true`，以当前层中点高度 `currentZ`（即后端返回的 `layers_meta[index].z_mm`）设置水平剖切面 `THREE.Plane(new THREE.Vector3(0, 0, -1), currentZ)`，实时裁掉模型在 `currentZ` 以上的所有实体几何，清晰露出内部孔洞与悬垂腔体。
 * **顶部幽灵轮廓开关（默认开启）**：可选在 `currentZ` 上方以极低透明度（如 10% 浅灰线框或透明体）保留被切掉的上半部分轮廓，帮助直观判断当前截面在整件里的空间位置。
 * **真实 1-bit 切片图贴面**：在 `z = currentZ + 0.01 mm` 处放置一块覆盖打印盘 `[0, bedX] × [0, bedY]` 的水平 `PlaneGeometry`，将当前层的真实 1-bit PNG 作为纹理通过自定义 `THREE.ShaderMaterial` 渲染：
 * 采样过滤强制设为 `THREE.NearestFilter`（近邻插值），近距离放大 3D 切面也能看清真实像素锯齿；
@@ -259,6 +259,7 @@ Sidecar 仅监听 `127.0.0.1:{dynamic_port}`。
 | --- | --- | --- | --- |
 | `/api/health` | `GET` | 无 | `{"status": "ok"}` |
 | `/api/models/open` | `POST` | JSON: `{"file_path": "C:\\...\\part.step"}`（本地直读） | `model_id`, `filename`, `preview_mesh_url`, `raw_extents_mm`, `triangle_count`, `candidate_faces`（供选择底面） |
+| `/api/models/upload` | `POST` | Multipart `file`（纯浏览器开发态回退接口） | 同 `/api/models/open` |
 | `/api/models/{model_id}/mesh.glb` | `GET` | 无 | 缓存的归零二进制 `.glb` 文件流 |
 | `/api/slice/jobs` | `POST` | JSON: `model_id`, `bed_size_mm`, `transform`（4 步参数）, `slice_params`（`layer_height_um`, `dpi`） | 服务端二次越界校验；返回 `202` + `job_id`, `status: "queued"` |
 | `/api/slice/jobs/{job_id}` | `GET` | 无 | `status`, `completed_layers`, `total_layers`, `image_width_px`, `image_height_px`, `mm_per_px`, `layers_meta`（完成时含每层 `z_mm` 与 `coverage_pct`） |
