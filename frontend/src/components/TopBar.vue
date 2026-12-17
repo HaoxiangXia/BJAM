@@ -165,13 +165,6 @@ function closeWindow() {
   void closeCurrentWindow()
 }
 
-function onTitlebarDoubleClick(e: MouseEvent) {
-  if (!isTauri) return
-  const target = e.target as HTMLElement | null
-  if (target?.closest?.('button, input, select, textarea, form, [role="menu"]')) return
-  void toggleWindowMaximize()
-}
-
 function onDocumentPointerDown(e: PointerEvent) {
   const target = e.target as Node | null
   if (!target) return
@@ -213,11 +206,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <header
-    class="top-bar"
-    data-tauri-drag-region
-    @dblclick="onTitlebarDoubleClick"
-  >
+  <header class="top-bar" data-tauri-drag-region>
     <input
       ref="fileInputRef"
       type="file"
@@ -227,7 +216,7 @@ onBeforeUnmount(() => {
     />
 
     <div class="bar-left">
-      <div class="brand" aria-label="BJAM // OS">
+      <div class="brand" aria-label="BJAM // OS" data-tauri-drag-region>
         <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
           <path d="M4 7.5 12 3l8 4.5-8 4.5-8-4.5Z" />
           <path d="m4 12 8 4.5 8-4.5" />
@@ -437,6 +426,7 @@ onBeforeUnmount(() => {
 }
 
 .brand-mark {
+  pointer-events: none;
   width: 20px;
   height: 20px;
   fill: none;
@@ -447,6 +437,7 @@ onBeforeUnmount(() => {
 }
 
 .brand-name {
+  pointer-events: none;
   color: var(--text-primary);
   font-size: var(--font-size-section);
   font-weight: 600;
@@ -455,6 +446,7 @@ onBeforeUnmount(() => {
 }
 
 .brand-version {
+  pointer-events: none;
   color: var(--text-muted);
   font-size: 10px;
   transform: translateY(1px);

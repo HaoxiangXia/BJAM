@@ -9,7 +9,7 @@ withDefaults(
     title?: string
   }>(),
   {
-    active: false,
+    active: undefined,
     disabled: false,
   },
 )
@@ -19,10 +19,10 @@ withDefaults(
   <button
     type="button"
     class="ui-button"
-    :class="[`variant-${variant}`, { active: active && (variant === 'toggle' || variant === 'icon') }]"
+    :class="[`variant-${variant}`, { active: Boolean(active) && (variant === 'toggle' || variant === 'icon') }]"
     :disabled="disabled"
     :title="title"
-    :aria-pressed="variant === 'toggle' || variant === 'icon' ? Boolean(active) : undefined"
+    :aria-pressed="variant === 'toggle' ? Boolean(active) : variant === 'icon' && active !== undefined ? active : undefined"
   >
     <slot />
   </button>

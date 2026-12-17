@@ -231,7 +231,12 @@ describe('UI foundation atoms', () => {
       'onUpdate:modelValue': onUpdate,
     })
     try {
+      const group = nodesOf(host).find((node) => node.props.role === 'radiogroup')
+      expect(group).toBeDefined()
       const buttons = nodesOf(host).filter((node) => node.tag === 'button')
+      expect(buttons[0].props.role).toBe('radio')
+      expect(buttons[1].props['aria-checked']).toBe(true)
+      expect(buttons[0].props['aria-checked']).toBe(false)
       expect(String(buttons[1].props.class)).toContain('active')
       buttons[0].dispatch('onClick', new Event('click'))
       expect(onUpdate).toHaveBeenCalledWith(300)
@@ -255,6 +260,28 @@ describe('UI foundation atoms', () => {
       expect(textOf(host)).toContain('开始切片')
     } finally {
       app.unmount()
+    }
+
+    const commandIcon = mount({
+      render: () =>
+        h(UiButton, { variant: 'icon', title: '关闭' }, { default: () => '×' }),
+    })
+    try {
+      const button = nodesOf(commandIcon.host).find((node) => node.tag === 'button')!
+      expect(button.props['aria-pressed']).toBeUndefined()
+    } finally {
+      commandIcon.app.unmount()
+    }
+
+    const toggleIcon = mount({
+      render: () =>
+        h(UiButton, { variant: 'icon', active: false, title: '移动' }, { default: () => 'G' }),
+    })
+    try {
+      const button = nodesOf(toggleIcon.host).find((node) => node.tag === 'button')!
+      expect(button.props['aria-pressed']).toBe(false)
+    } finally {
+      toggleIcon.app.unmount()
     }
 
     const toggle = mount({

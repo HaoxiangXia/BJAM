@@ -23,15 +23,16 @@ function select(option: UiSegmentedOption) {
 </script>
 
 <template>
-  <div class="ui-segmented" :class="{ disabled }" role="group">
+  <div class="ui-segmented" :class="{ disabled }" role="radiogroup">
     <button
       v-for="option in options"
       :key="String(option.value)"
       type="button"
       class="ui-segment"
+      role="radio"
       :class="{ active: option.value === modelValue }"
       :disabled="disabled || option.disabled"
-      :aria-pressed="option.value === modelValue"
+      :aria-checked="option.value === modelValue"
       @click="select(option)"
     >
       {{ option.label }}

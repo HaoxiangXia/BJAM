@@ -206,6 +206,8 @@ it('mounts a single 3D workbench and reveals the layer HUD only during clip prev
   const app = renderer.createApp(App).use(pinia)
   app.mount(host)
   try {
+    await vi.dynamicImportSettled()
+    await nextTick()
     const nodes = [...host.nodes()]
     expect(nodes.filter((node) => node.props.class === 'viewport-3d')).toHaveLength(1)
     expect(nodes.some((node) => node.props.class === 'layer-slider')).toBe(false)
@@ -232,6 +234,8 @@ it('renders only the foundation showcase when showcase=1 is present', async () =
   const app = renderer.createApp(App).use(pinia)
   app.mount(host)
   try {
+    await vi.dynamicImportSettled()
+    await nextTick()
     const nodes = [...host.nodes()]
     expect(nodes.some((node) => String(node.props.class).includes('showcase-page'))).toBe(true)
     expect(nodes.some((node) => node.props.class === 'viewport-3d')).toBe(false)

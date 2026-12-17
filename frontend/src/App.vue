@@ -1,18 +1,19 @@
 <script setup lang="ts">
 import { AlertTriangle, X } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted } from 'vue'
 import LayerSlider from './components/LayerSlider.vue'
 import ParamPanel from './components/ParamPanel.vue'
 import StatusBar from './components/StatusBar.vue'
 import TopBar from './components/TopBar.vue'
 import Viewport3D from './components/Viewport3D.vue'
-import UiShowcase from './components/ui/UiShowcase.vue'
 import { useSlicerStore } from './stores/slicerStore'
 import {
   isTauriRuntime,
   onCurrentWebviewDragDrop,
   showCurrentWindow,
 } from './utils/tauriRuntime'
+
+const UiShowcase = defineAsyncComponent(() => import('./components/ui/UiShowcase.vue'))
 
 const showcaseMode =
   import.meta.env.DEV &&
@@ -167,10 +168,16 @@ if (!showcaseMode) {
     window.addEventListener('keydown', onGlobalKeyDown)
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => {
-        if (!disposed) void showCurrentWindow()
+        if (!disposed) {
+          showCurrentWindow().catch((err) => {
+            console.error('[bjam] failed to show main window:', err)
+          })
+        }
       })
     } else {
-      void showCurrentWindow()
+      showCurrentWindow().catch((err) => {
+        console.error('[bjam] failed to show main window:', err)
+      })
     }
     if (isTauriRuntime()) {
       setupNativeDragDrop()

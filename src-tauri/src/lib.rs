@@ -358,6 +358,16 @@ pub fn run() {
 
             let handle = app.handle().clone();
             std::thread::spawn(move || start_backend(handle));
+
+            let show_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                if let Some(window) = show_handle.get_webview_window("main") {
+                    if !window.is_visible().unwrap_or(false) {
+                        let _ = window.show();
+                    }
+                }
+            });
             Ok(())
         })
         .build(tauri::generate_context!())

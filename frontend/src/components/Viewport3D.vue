@@ -302,6 +302,7 @@ function handleKeyDown(e: KeyboardEvent) {
   ) {
     return
   }
+  if (e.ctrlKey || e.metaKey || e.altKey) return
   if (!store.uploadedModel) return
 
   if (e.key === 'Escape') {
@@ -318,13 +319,17 @@ function handleKeyDown(e: KeyboardEvent) {
       store.setGizmoMode('view')
     }
   } else if (e.key === 'f' || e.key === 'F') {
+    if (store.slicingInProgress) return
     e.preventDefault()
     store.toggleLayOnFace()
   } else if (e.key === 'g' || e.key === 'G') {
+    if (store.slicingInProgress) return
     store.setGizmoMode('translate')
   } else if (e.key === 'r' || e.key === 'R') {
+    if (store.slicingInProgress) return
     store.setGizmoMode('rotate')
   } else if (e.key === 'p' || e.key === 'P') {
+    if (store.slicingInProgress) return
     if (store.hasCompletedSlice) {
       e.preventDefault()
       store.toggleClipPreview()
