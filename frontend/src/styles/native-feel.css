@@ -1,0 +1,53 @@
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-body);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+  overscroll-behavior: none;
+  overflow: hidden;
+  cursor: default;
+}
+
+img,
+svg {
+  -webkit-user-drag: none;
+}
+
+input,
+textarea,
+[contenteditable='true'] {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+button,
+[role='button'],
+summary,
+select,
+label,
+input[type='range'] {
+  cursor: default !important;
+}
+
+button:disabled {
+  cursor: default !important;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+
+.param-panel {
+  transition: none !important;
+}

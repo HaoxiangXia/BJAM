@@ -1,0 +1,74 @@
+:root {
+  /* Three-layer charcoal surface system */
+  --bg-canvas: #0D0F12;
+  --bg-shell: #14171C;
+  --bg-card: #1B1F26;
+  --bg-hud: rgba(20, 23, 28, 0.78);
+  --bg-input: #111419;
+  --bg-hover: #232832;
+
+  /* Borders and focus */
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-divider: rgba(255, 255, 255, 0.06);
+  --border-control: rgba(255, 255, 255, 0.11);
+  --border-focus: #3B82F6;
+  --border-danger: rgba(239, 68, 68, 0.42);
+  --border-warning: rgba(245, 158, 11, 0.38);
+
+  /* Single saturated accent */
+  --accent-primary: #3B82F6;
+  --accent-primary-light: #60A5FA;
+  --accent-hover: #2563EB;
+  --accent-soft: rgba(59, 130, 246, 0.14);
+  --accent-soft-strong: rgba(59, 130, 246, 0.22);
+  --accent-ring: rgba(59, 130, 246, 0.2);
+
+  /* Text */
+  --text-primary: #E6EDF3;
+  --text-secondary: #8B949E;
+  --text-muted: #6E7681;
+  --text-regular: #C9D1D9;
+  --text-on-accent: #FFFFFF;
+
+  /* Restrained semantic status colors */
+  --status-ready: #22C55E;
+  --status-warning: #F59E0B;
+  --status-danger: #EF4444;
+  --status-ready-soft: rgba(34, 197, 94, 0.12);
+  --status-warning-soft: rgba(245, 158, 11, 0.12);
+  --status-danger-soft: rgba(239, 68, 68, 0.12);
+  --status-danger-hover: rgba(239, 68, 68, 0.18);
+  --status-window-close-hover: #c42b1c;
+
+  /* Depth, overlays and canvas helpers */
+  --overlay-backdrop: rgba(13, 15, 18, 0.72);
+  --shadow-panel: 0 10px 28px rgba(0, 0, 0, 0.34);
+  --shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.3);
+  --shadow-card: 0 4px 14px rgba(0, 0, 0, 0.2);
+  --shadow-cube: 0 6px 12px rgba(0, 0, 0, 0.28);
+  --chart-grid: rgba(255, 255, 255, 0.06);
+  --chart-fill: rgba(59, 130, 246, 0.12);
+  --canvas-grid: #66717f;
+  --canvas-grid-major: #8b96a5;
+
+  /* Typography */
+  --font-sans: 'Inter', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Consolas', monospace;
+  --font-size-title: 14px;
+  --font-size-section: 13px;
+  --font-size-body: 12px;
+  --font-size-caption: 11px;
+
+  /* Radius ladder (no pill/circle controls) */
+  --radius-none: 0px;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-status-dot: 6px;
+
+  /* Standard dimensions */
+  --topbar-height: 40px;
+  --statusbar-height: 24px;
+  --sidebar-width: 280px;
+  --control-height: 26px;
+}

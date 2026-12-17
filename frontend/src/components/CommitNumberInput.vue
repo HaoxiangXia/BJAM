@@ -13,16 +13,21 @@ const props = withDefaults(
     controls?: boolean
     disabled?: boolean
     ariaLabel?: string
+    unit?: string
+    bare?: boolean
   }>(),
   {
     step: 1,
     controls: false,
     disabled: false,
+    bare: false,
   },
 )
 
 const emit = defineEmits<{
   (e: 'commit', value: number): void
+  (e: 'cancel'): void
+  (e: 'blur'): void
 }>()
 
 const inputRef = ref<HTMLInputElement | null>(null)
@@ -86,11 +91,22 @@ function onEscapeKey(e: KeyboardEvent) {
   e.stopPropagation()
   isEditing.value = false
   draftText.value = formatNumberInput(props.modelValue, props.precision)
+  emit('cancel')
   inputRef.value?.blur()
 }
 
 function onBlur() {
   finishCommit()
+  emit('blur')
+}
+
+function onRootMouseDown(e: MouseEvent) {
+  if (props.disabled) return
+  const target = e.target as HTMLElement | null
+  if (!target || target === inputRef.value || target.closest('button')) return
+  // Bare joined cells keep the field content-sized, so clicking the cell focuses the field.
+  e.preventDefault()
+  inputRef.value?.focus()
 }
 
 function stepBy(direction: -1 | 1) {
@@ -117,7 +133,11 @@ function stepBy(direction: -1 | 1) {
 </script>
 
 <template>
-  <div class="commit-number-input" :class="{ disabled, 'has-controls': controls }">
+  <div
+    class="commit-number-input"
+    :class="{ disabled, 'has-controls': controls, bare }"
+    @mousedown="onRootMouseDown"
+  >
     <button
       v-if="controls"
       type="button"
@@ -131,20 +151,25 @@ function stepBy(direction: -1 | 1) {
       <Minus :size="11" />
     </button>
 
-    <input
-      ref="inputRef"
-      type="text"
-      inputmode="decimal"
-      class="num-field mono"
-      :value="draftText"
-      :disabled="disabled"
-      :aria-label="ariaLabel"
-      @focus="onFocus"
-      @input="onInput"
-      @blur="onBlur"
-      @keydown.enter="onEnterKey"
-      @keydown.escape="onEscapeKey"
-    />
+    <span class="num-shell">
+      <span class="num-mirror mono" aria-hidden="true">{{ draftText }}</span>
+      <input
+        ref="inputRef"
+        type="text"
+        inputmode="decimal"
+        class="num-field mono"
+        :value="draftText"
+        :disabled="disabled"
+        :aria-label="ariaLabel"
+        @focus="onFocus"
+        @input="onInput"
+        @blur="onBlur"
+        @keydown.enter="onEnterKey"
+        @keydown.escape="onEscapeKey"
+      />
+    </span>
+
+    <span v-if="unit" class="unit">{{ unit }}</span>
 
     <button
       v-if="controls"
@@ -166,65 +191,130 @@ function stepBy(direction: -1 | 1) {
   display: inline-flex;
   align-items: center;
   width: 100%;
-  height: 24px;
-  border-radius: 4px;
-  background: var(--bg-well);
-  border: 1px solid var(--border-machined);
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-control);
   overflow: hidden;
-  transition: border-color 0.15s;
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
 
 .commit-number-input:focus-within:not(.disabled) {
-  border-color: var(--accent-primary);
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.commit-number-input.bare {
+  height: 100%;
+  border: none;
+  border-radius: var(--radius-none);
+  background: transparent;
+  box-shadow: none;
+}
+
+.commit-number-input.bare:focus-within:not(.disabled) {
+  border-color: transparent;
+  box-shadow: inset 0 0 0 1px var(--border-focus);
 }
 
 .commit-number-input.disabled {
-  opacity: 0.48;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
-.num-field {
+.num-shell {
+  position: relative;
   flex: 1;
+  min-width: 0;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+}
+
+.num-mirror {
+  display: none;
+}
+
+.num-field {
+  position: absolute;
+  inset: 0;
   min-width: 0;
   width: 100%;
   height: 100%;
-  padding: 0 6px;
+  padding: 0 8px;
   border: none;
   outline: none;
   background: transparent;
   color: var(--text-primary);
   font-size: 12px;
-  text-align: center;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.commit-number-input.bare .num-shell {
+  flex: 0 1 auto;
+}
+
+.commit-number-input.bare .num-mirror {
+  display: block;
+  visibility: hidden;
+  min-width: 16px;
+  padding: 0 4px 0 2px;
+  overflow: hidden;
+  white-space: pre;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.commit-number-input.bare .num-field {
+  padding: 0 4px 0 2px;
+  text-align: left;
 }
 
 .num-field:disabled {
   cursor: not-allowed;
 }
 
+.unit {
+  flex-shrink: 0;
+  padding-right: 8px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.commit-number-input.bare .unit {
+  padding-right: 5px;
+  font-size: 10px;
+}
+
 .step-btn {
-  width: 22px;
+  width: 24px;
   height: 100%;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: none;
-  background: var(--bg-chassis);
+  background: var(--bg-shell);
   color: var(--text-secondary);
-  cursor: pointer;
 }
 
 .step-btn.minus {
-  border-right: 1px solid var(--border-machined);
+  border-right: 1px solid var(--border-subtle);
 }
 
 .step-btn.plus {
-  border-left: 1px solid var(--border-machined);
+  border-left: 1px solid var(--border-subtle);
 }
 
 .step-btn:hover:not(:disabled) {
   color: var(--accent-primary);
-  background: rgba(34, 184, 207, 0.12);
+  background: var(--accent-soft);
 }
 
 .step-btn:disabled {
