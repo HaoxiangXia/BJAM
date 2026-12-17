@@ -10,7 +10,7 @@ def test_health_contract(client):
     payload = response.json()
     assert payload == {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "cascadio_available": True,
         "ocp_available": False,
     }
