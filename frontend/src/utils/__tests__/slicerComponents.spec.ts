@@ -274,3 +274,64 @@ it('consumes the viewport drop before the application window can upload it again
     app.unmount()
   }
 })
+
+it('ignores Viewport3D shortcuts when modifiers are held or while slicing is in progress', () => {
+  const windowTarget = new EventTarget()
+  vi.stubGlobal('window', windowTarget)
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const store = useSlicerStore()
+  vi.spyOn(store, 'checkHealth').mockResolvedValue()
+  const host = new HostNode('root')
+  const app = renderer.createApp(App).use(pinia)
+  app.mount(host)
+  try {
+    store.uploadedModel = {
+      model_id: 'model_ui',
+      filename: 'part.step',
+      format: 'step',
+      preview_mesh_url: '',
+      raw_extents_mm: [10, 10, 10],
+      triangle_count: 12,
+      is_watertight: true,
+      cached: false,
+      candidate_faces: [],
+      warnings: [],
+    }
+    store.sliceJob = completedJob
+
+    const dispatchKey = (key: string, extra: Record<string, boolean> = {}) => {
+      windowTarget.dispatchEvent(
+        Object.assign(new Event('keydown', { cancelable: true }), {
+          key,
+          ctrlKey: false,
+          metaKey: false,
+          altKey: false,
+          ...extra,
+        }),
+      )
+    }
+
+    dispatchKey('r', { ctrlKey: true })
+    dispatchKey('f', { ctrlKey: true })
+    dispatchKey('p', { ctrlKey: true })
+    expect(store.gizmoMode).toBe('view')
+    expect(store.layOnFaceActive).toBe(false)
+    expect(store.clipPreviewEnabled).toBe(false)
+
+    store.sliceJob = { ...completedJob, status: 'running', progress: 0.4 }
+    dispatchKey('f')
+    dispatchKey('g')
+    dispatchKey('r')
+    dispatchKey('p')
+    expect(store.gizmoMode).toBe('view')
+    expect(store.layOnFaceActive).toBe(false)
+    expect(store.clipPreviewEnabled).toBe(false)
+
+    store.sliceJob = completedJob
+    dispatchKey('r')
+    expect(store.gizmoMode).toBe('rotate')
+  } finally {
+    app.unmount()
+  }
+})

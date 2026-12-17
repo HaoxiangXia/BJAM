@@ -219,10 +219,11 @@ describe('UI foundation atoms', () => {
     }
   })
 
-  it('UiSegmented emits selections and marks the active option', () => {
+  it('UiSegmented emits selections, marks active option, and supports radio keyboard navigation', () => {
     const onUpdate = vi.fn()
     const { host, app } = mount(UiSegmented, {
       modelValue: 600,
+      ariaLabel: '分辨率 (DPI)',
       options: [
         { label: '300', value: 300 },
         { label: '600', value: 600 },
@@ -233,11 +234,24 @@ describe('UI foundation atoms', () => {
     try {
       const group = nodesOf(host).find((node) => node.props.role === 'radiogroup')
       expect(group).toBeDefined()
+      expect(group?.props['aria-label']).toBe('分辨率 (DPI)')
       const buttons = nodesOf(host).filter((node) => node.tag === 'button')
       expect(buttons[0].props.role).toBe('radio')
+      expect(buttons[0].props.tabindex).toBe(-1)
+      expect(buttons[1].props.tabindex).toBe(0)
+      expect(buttons[2].props.tabindex).toBe(-1)
       expect(buttons[1].props['aria-checked']).toBe(true)
       expect(buttons[0].props['aria-checked']).toBe(false)
       expect(String(buttons[1].props.class)).toContain('active')
+
+      buttons[1].dispatch('onKeydown', Object.assign(new Event('keydown', { cancelable: true }), { key: 'ArrowRight' }))
+      expect(onUpdate).toHaveBeenCalledWith(300)
+      onUpdate.mockClear()
+
+      buttons[0].dispatch('onKeydown', Object.assign(new Event('keydown', { cancelable: true }), { key: 'ArrowLeft' }))
+      expect(onUpdate).toHaveBeenCalledWith(600)
+      onUpdate.mockClear()
+
       buttons[0].dispatch('onClick', new Event('click'))
       expect(onUpdate).toHaveBeenCalledWith(300)
       onUpdate.mockClear()

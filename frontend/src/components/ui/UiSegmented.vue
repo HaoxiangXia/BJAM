@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue'
 import type { UiSegmentedOption } from './types'
 
 const props = withDefaults(
@@ -6,6 +7,7 @@ const props = withDefaults(
     modelValue: string | number
     options: UiSegmentedOption[]
     disabled?: boolean
+    ariaLabel?: string
   }>(),
   {
     disabled: false,
@@ -16,24 +18,69 @@ const emit = defineEmits<{
   (e: 'update:modelValue', value: string | number): void
 }>()
 
+const buttonRefs = ref<Array<{ focus?: () => void } | null>>([])
+
+const focusableIndex = computed(() => {
+  if (props.disabled) return -1
+  const selectedIdx = props.options.findIndex(
+    (option) => !option.disabled && option.value === props.modelValue,
+  )
+  if (selectedIdx >= 0) return selectedIdx
+  return props.options.findIndex((option) => !option.disabled)
+})
+
+function setButtonRef(el: unknown, index: number) {
+  buttonRefs.value[index] =
+    el && typeof (el as { focus?: unknown }).focus === 'function'
+      ? (el as { focus?: () => void })
+      : null
+}
+
 function select(option: UiSegmentedOption) {
   if (props.disabled || option.disabled) return
   emit('update:modelValue', option.value)
 }
+
+function onKeyDown(e: KeyboardEvent, index: number) {
+  if (props.disabled || !props.options.length) return
+  let step = 0
+  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+    step = 1
+  } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+    step = -1
+  } else {
+    return
+  }
+
+  e.preventDefault()
+  const total = props.options.length
+  for (let offset = 1; offset <= total; offset += 1) {
+    const nextIdx = (index + step * offset + total * 2) % total
+    const candidate = props.options[nextIdx]
+    if (!candidate.disabled) {
+      emit('update:modelValue', candidate.value)
+      buttonRefs.value[nextIdx]?.focus?.()
+      return
+    }
+  }
+}
 </script>
 
 <template>
-  <div class="ui-segmented" :class="{ disabled }" role="radiogroup">
+  <div class="ui-segmented" :class="{ disabled }" role="radiogroup" :aria-label="ariaLabel">
     <button
-      v-for="option in options"
+      v-for="(option, index) in options"
       :key="String(option.value)"
+      :ref="(el) => setButtonRef(el, index)"
       type="button"
       class="ui-segment"
       role="radio"
       :class="{ active: option.value === modelValue }"
       :disabled="disabled || option.disabled"
+      :tabindex="index === focusableIndex ? 0 : -1"
       :aria-checked="option.value === modelValue"
       @click="select(option)"
+      @keydown="onKeyDown($event, index)"
     >
       {{ option.label }}
     </button>

@@ -361,7 +361,7 @@ pub fn run() {
 
             let show_handle = app.handle().clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(3));
+                std::thread::sleep(Duration::from_secs(8));
                 if let Some(window) = show_handle.get_webview_window("main") {
                     if !window.is_visible().unwrap_or(false) {
                         let _ = window.show();

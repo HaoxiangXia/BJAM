@@ -82,8 +82,8 @@ const renderer = createRenderer<HostNode, HostNode>({
     }
   },
   insert: insertNode,
-  insertStaticContent: (_content, parent, anchor) => {
-    const node = new HostNode('#static')
+  insertStaticContent: (content, parent, anchor) => {
+    const node = new HostNode('#static', content)
     insertNode(node, parent, anchor)
     return [node, node]
   },
@@ -291,6 +291,14 @@ describe('Phase 4 business assembly', () => {
     try {
       await nextTick()
       await Promise.resolve()
+
+      const header = nodesOf(host).find((node) => node.tag === 'header')!
+      expect('data-tauri-drag-region' in header.props).toBe(true)
+      expect(header.props.onDblclick).toBeUndefined()
+      const brandStatic = nodesOf(host).find(
+        (node) => node.tag === '#static' && node.text.includes('class="brand"'),
+      )
+      expect(brandStatic?.text).toContain('data-tauri-drag-region')
 
       expect(
         nodesOf(host).some((node) => String(node.props.class).includes('ui-telemetry')),

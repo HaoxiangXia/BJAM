@@ -333,6 +333,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
               :model-value="store.sliceParams.dpi"
               :options="dpiOptions"
               :disabled="locked"
+              aria-label="分辨率 (DPI)"
               @update:model-value="setDpi"
             />
           </div>
@@ -367,6 +368,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
               :model-value="store.displayOptions.polarity"
               :options="polarityOptions"
               :disabled="locked"
+              aria-label="喷射极性"
               @update:model-value="setPolarity"
             />
           </div>
