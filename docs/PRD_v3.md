@@ -1,6 +1,6 @@
 # PRD：BJAM 金属粘结剂喷射 3D 排版与切片预览系统（V3.0 桌面版）
 
-> **版本演进说明**：本文档在 [PRD_v2.md](file:///home/xiang/BJAM/docs/PRD_v2.md) 完成桌面化闭环（Tauri v2 + Python Sidecar + Windows 绿色便携版）的基础上，正式定型 **V3.0（`3.0.0`）** 产品与界面规格。UI 设计系统与原子组件契约详见 [UI_Design_System.md](file:///home/xiang/BJAM/docs/UI_Design_System.md)，Windows 真机回归标准详见 [windows_acceptance_checklist.md](file:///home/xiang/BJAM/docs/windows_acceptance_checklist.md)。
+> **版本演进说明**：本文档在 [PRD_v2.md](./PRD_v2.md) 完成桌面化闭环（Tauri v2 + Python Sidecar + Windows 绿色便携版）的基础上，正式定型 **V3.0（`3.0.0`）** 产品与界面规格。UI 设计系统与原子组件契约详见 [UI_Design_System.md](./UI_Design_System.md)，Windows 真机回归标准详见 [windows_acceptance_checklist.md](./windows_acceptance_checklist.md)。
 
 ---
 
@@ -16,7 +16,7 @@
 | 维度 | V2.0 | V3.0（本版正式规格） |
 | :--- | :--- | :--- |
 | **工作台模式** | `准备 / 预览` 双模式切换 + 2D 像素视图 / 双屏联动 | **单一沉浸式 3D 工作台**（移除 2D 视图与模式切换分页，通过 `clipPreviewEnabled` 自动/手动开合 3D 剖切） |
-| **视觉与组件体系** | 卡片嵌套表单 + Element Plus 默认混合样式 | **Blender 扁平高密度侧栏 + 6 个原子基础组件（`components/ui/`）+ 三层深炭灰（`#0D0F12`/`#14171C`/`#1B1F26`）+ 唯一电光蓝（`#3B82F6`）** |
+| **视觉与组件体系** | 卡片嵌套表单 + Element Plus 默认混合样式 | **Blender 扁平高密度侧栏 + 6 个原子基础组件（`components/ui/`）+ 纯自定义暗色样式契约（`tokens.css` + `native-feel.css`，已移除 Element Plus）** |
 | **窗口与原生质感** | 系统默认标题栏（46px 顶栏）+ 视口底中悬浮条 | **40px 无边框一体化原生标题栏（`decorations: false` + 窗控按钮）+ 24px 窗口最底缘原生状态栏 + 全套 Native-Feel（禁小手光标、禁误选、首帧显窗防白屏）** |
 | **3D 打印盘与质感** | 基础渐隐网格 + 浅灰模型 | **清晰网格 + 高亮十字中线 + 贴地透视刻度数 + 偏置带箭头三轴 + 贴地尺寸标注 + 深枪灰哑光金属模型** |
 | **版本号口径** | 2.0.0 | **全仓统一 `3.0.0`（界面展示 `v3.0`）** |
@@ -26,7 +26,7 @@
 ## 2. 桌面端架构与 Sidecar 规范
 
 - **桌面外壳**：**Tauri v2**（Rust、`@tauri-apps/plugin-dialog` 原生文件框、Webview 原生拖拽、`std::process::Command` 自管 Sidecar 子进程生命周期与 Windows `CREATE_NO_WINDOW` 静默启动）。
-- **前端**：Vue 3（Composition API + TypeScript，Bun 管理）+ Vite + Pinia + Three.js + Element Plus 暗色主题覆写。
+- **前端**：Vue 3（Composition API + TypeScript，Bun 管理）+ Vite + Pinia + Three.js + 自定义样式契约层（`tokens.css` / `native-feel.css`）。
 - **本地计算后端（Sidecar）**：Python 3.12+（`uv` 管理）+ FastAPI + Uvicorn + `trimesh` + `cascadio` + `shapely` + `networkx` + `numpy` + `pillow`，经 `PyInstaller --onefile` 打包为 `bjam-backend-<target-triple>`。
 - **动态端口与防僵尸看门狗**：
   - Tauri 启动 Sidecar 传入 `--port 0 --parent-pid {tauri_pid} --cache-dir <exe同级/.cache>`，冷启动握手超时 **60 秒**；
@@ -91,6 +91,6 @@ Sidecar 仅监听 `127.0.0.1:{dynamic_port}`，CORS 放行开发态 Vite 源与 
 
 ## 6. V3.0 验收清单
 
-- [ ] **设计系统与桌面质感**：`tokens.css` / `element-override.css` / `native-feel.css` + 6 个原子组件完整复用；零硬编码色值、零 `cursor: pointer`、零 `9999px` 胶囊、右下角卡片无左蓝线、无顶部越界红条。
+- [ ] **设计系统与桌面质感**：`tokens.css` / `native-feel.css` + 6 个原子组件完整复用；零硬编码色值、零 `cursor: pointer`、零 `9999px` 胶囊、右下角卡片无左蓝线、无顶部越界红条。
 - [ ] **布局与视觉复刻**：`40px` 无边框标题栏（含窗控按钮与 `v3.0`）+ `280px` 5 组扁平侧栏（1080p 一屏无滚动）+ `24px` 底部状态栏；3D 打印盘清晰呈现十字中线、贴地透视刻度数、偏置带箭头 `X/Y/Z` 三轴与深枪灰金属模型质感。
 - [ ] **端到端闭环与回归**：后端 `pytest -q`（`version == "3.0.0"`）通过；前端 `bun run typecheck && bun run test && bun run build` 通过；Windows CI 成功产出 V3.0 绿色便携包并在真机复核 T1–T7（含原生拖入遮罩）。

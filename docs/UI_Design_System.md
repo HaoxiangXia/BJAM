@@ -22,7 +22,7 @@
 
 Agent 必须严格按以下 4 个阶段顺序执行，**禁止跳过 Phase 1–2 直接改写业务页面**：
 
-- **Phase 1 — 建立样式契约层**：创建 `tokens.css`、`native-feel.css`、`element-override.css` 并在 `main.ts` 按顺序引入。
+- **Phase 1 — 建立样式契约层**：创建 `tokens.css`、`native-feel.css` 并在 `main.ts` 按顺序引入。
 - **Phase 2 — 封装 6 个原子基础组件**：在 `frontend/src/components/ui/` 下实现 6 个组件并统一通过 `index.ts` 导出。
 - **Phase 3 — 搭建开发期活体基准页**：创建 `UiShowcase.vue`（通过 `?showcase=1` 访问），集中渲染全部 6 个组件的所有状态供视觉验收。
 - **Phase 4 — 拼装重构业务层 & 固化 `AGENTS.md`**：用基础组件替换 `ParamPanel.vue`、`TopBar.vue`、`StatusBar.vue` 中的旧 DOM 结构，并将第 7 节约束写入仓库根目录 `AGENTS.md`。
@@ -31,11 +31,10 @@ Agent 必须严格按以下 4 个阶段顺序执行，**禁止跳过 Phase 1–2
 
 ## 3. Phase 1：样式契约层规格（`frontend/src/styles/`）
 
-在 `frontend/src/main.ts` 中按以下固定顺序引入：
-1. `element-plus/theme-chalk/dark/css-vars.css`（并在 `index.html` 的 `<html>` 标签加 `class="dark"`）
+在 `frontend/src/main.ts` 中按以下固定顺序引入（V3.0 已彻底移除 Element Plus 依赖与旧覆写文件）：
+1. `./style.css`
 2. `./styles/tokens.css`
-3. `./styles/element-override.css`
-4. `./styles/native-feel.css`
+3. `./styles/native-feel.css`
 
 ### 3.1 `tokens.css`（唯一视觉变量源）
 
@@ -119,9 +118,9 @@ button, [role='button'], summary, select, label {
 }
 ```
 
-### 3.3 `element-override.css`
+### 3.3 原生样式去库化说明
 
-仅用于兜底低频 Element Plus 组件（Dropdown、Tooltip、Slider 轨道），将 `--el-color-primary`、`--el-bg-color`、`--el-fill-color-blank`、`--el-border-color`、`--el-border-radius-base` 全部映射到 `tokens.css` 变量。
+V3.0 业务界面已全部收敛为 6 个原子组件与原生 HTML 控件，不再依赖 `element-plus` 或 `element-override.css`，所有视觉变量仅由 `tokens.css` 与 `native-feel.css` 维护。
 
 ---
 

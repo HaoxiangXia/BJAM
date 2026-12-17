@@ -7,7 +7,7 @@
 - **产品定位**：面向金属粘结剂喷射（BJAM）工艺的离线 3D 排版与 1-bit 黑白位图切片预览桌面软件（V3.0，无支撑、支持三轴独立烧结收缩补偿）。
 - **当前状态**：
   - **V1–V2 内核与桌面化交付**：`.stl`/`.step` 解析与 `.glb` 缓存、3D 排版与选择底面、4 步矩阵变换、异步流式 1-bit PNG 切片、3D 实时剖切贴图、Tauri v2 Rust 外壳（`src-tauri/`）、Sidecar（`backend/app/cli.py`）与 Windows 绿色便携版 CI（`.github/workflows/build-windows.yml`）已落地并验证。
-  - **V3.0 前端重构与视觉精修**：已收敛为单一 3D 沉浸工作台（移除 2D 视图）、建立 `styles/` 契约层与 `components/ui/` 6 个原子组件、实现 40px 无边框原生标题栏 + 24px 原生底栏 + Blender 扁平侧栏 + 全套 Native-Feel 质感，并统一版本号至 `3.0.0`。
+  - **V3.0 前端重构与视觉精修**：已收敛为单一 3D 沉浸工作台（移除 2D 视图与 Element Plus 依赖）、建立 `styles/` 契约层与 `components/ui/` 6 个原子组件、实现 40px 无边框原生标题栏 + 24px 原生底栏 + Blender 扁平侧栏 + 全套 Native-Feel 质感，并统一版本号至 `3.0.0`。
 
 ## 2. 技术栈与目录结构
 
@@ -22,8 +22,8 @@
   - `app/core/job_manager.py`：异步任务队列、进度、取消与目录清理
   - `app/engine/base.py` / `python_slicer.py`：`SlicerEngine` 协议与 Python 切片实现
   - `rust_core/README.md`：PyO3 替换边界说明（当前不实现 Rust 计算核）
-- **前端（`frontend/`）**：Vue 3（Composition API + TypeScript）、Vite、Pinia、Three.js、Element Plus（`bun` 优先，亦支持 `npm`）。
-  - `src/styles/`：`tokens.css`（唯一视觉变量源）、`element-override.css`、`native-feel.css`
+- **前端（`frontend/`）**：Vue 3（Composition API + TypeScript）、Vite、Pinia、Three.js（`bun` 优先，亦支持 `npm`）。
+  - `src/styles/`：`tokens.css`（唯一视觉变量源）、`native-feel.css`
   - `src/api/client.ts`：HTTP 请求封装（Tauri 动态端口解析与浏览器 `/api` 代理兼容）
   - `src/stores/slicerStore.ts`：全局排版、切片任务快照、图层原子发布与共享 LRU 缓存调度
   - `src/three/`：`SceneManager.ts`（按需渲染与打印盘舞台）、`ModelRig.ts`、`LayOnFaceOverlay.ts`、`SliceClipPreview.ts`
