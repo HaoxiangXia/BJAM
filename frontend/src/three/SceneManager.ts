@@ -8,6 +8,9 @@ THREE.Object3D.DEFAULT_UP.set(0, 0, 1)
 
 const DAMPING_CONVERGENCE_EPS = 1e-4
 
+/** Default isometric offset (target -> camera); also orients the upright bed axis tags. */
+const ISO_CAMERA_OFFSET = new THREE.Vector3(0.95, -1.05, 0.85)
+
 export interface RenderLoopHost {
   isDocumentHidden?: () => boolean
   scheduleFrame?: (cb: () => void) => number
@@ -98,11 +101,94 @@ export function disposeObjectHierarchy(root: THREE.Object3D): void {
     }
     const mat = mesh.material
     if (Array.isArray(mat)) {
-      for (const m of mat) m.dispose()
+      for (const m of mat) disposeMaterial(m)
     } else if (mat) {
-      mat.dispose()
+      disposeMaterial(mat)
     }
   })
+}
+
+function disposeMaterial(material: THREE.Material): void {
+  const textured = material as THREE.Material & { map?: THREE.Texture | null }
+  textured.map?.dispose()
+  material.dispose()
+}
+
+function formatDimensionValue(value: number): string {
+  const rounded = Math.round(value * 10) / 10
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+}
+
+export function chooseScaleLabelStep(lengthMm: number): number {
+  const preferredSteps = [50, 100, 200, 250, 500, 1000]
+  for (const step of preferredSteps) {
+    if (lengthMm / step <= 6) return step
+  }
+  return 1000
+}
+
+interface FlatLabelOptions {
+  opacity?: number
+  rotationX?: number
+  rotationZ?: number
+}
+
+function createFlatLabelMesh(
+  text: string,
+  color: string,
+  worldHeight: number,
+  options: FlatLabelOptions = {},
+): THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial> {
+  const fontSize = 48
+  const paddingX = 10
+  const paddingY = 8
+  const canvas = document.createElement('canvas')
+  const measureContext = canvas.getContext('2d')
+  const font = `600 ${fontSize}px "Inter", "PingFang SC", sans-serif`
+  const textWidth = measureContext
+    ? Math.ceil((measureContext.font = font, measureContext.measureText(text).width))
+    : text.length * fontSize * 0.62
+  const logicalWidth = Math.max(36, textWidth + paddingX * 2)
+  const logicalHeight = fontSize + paddingY * 2
+  const pixelRatio = 2
+  canvas.width = Math.ceil(logicalWidth * pixelRatio)
+  canvas.height = Math.ceil(logicalHeight * pixelRatio)
+
+  const scaledContext = canvas.getContext('2d')
+  if (scaledContext) {
+    scaledContext.scale(pixelRatio, pixelRatio)
+    scaledContext.clearRect(0, 0, logicalWidth, logicalHeight)
+    scaledContext.font = font
+    scaledContext.textAlign = 'center'
+    scaledContext.textBaseline = 'middle'
+    scaledContext.fillStyle = color
+    scaledContext.fillText(text, logicalWidth / 2, logicalHeight / 2)
+  }
+
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.colorSpace = THREE.SRGBColorSpace
+  texture.minFilter = THREE.LinearFilter
+  texture.magFilter = THREE.LinearFilter
+  texture.generateMipmaps = false
+
+  const material = new THREE.MeshBasicMaterial({
+    map: texture,
+    transparent: true,
+    opacity: options.opacity ?? 1,
+    depthWrite: false,
+    depthTest: true,
+    toneMapped: false,
+    side: THREE.DoubleSide,
+  })
+  const geometry = new THREE.PlaneGeometry(
+    worldHeight * (logicalWidth / logicalHeight),
+    worldHeight,
+  )
+  const mesh = new THREE.Mesh(geometry, material)
+  if (options.rotationX) mesh.rotation.x = options.rotationX
+  if (options.rotationZ) mesh.rotation.z = options.rotationZ
+  mesh.renderOrder = 3
+  return mesh
 }
 
 /**
@@ -132,21 +218,29 @@ export function restrictRotateGizmoToSingleAxes(transformControls: TransformCont
 
 export class SceneManager {
   readonly scene: THREE.Scene
-  readonly camera: THREE.PerspectiveCamera
+  readonly perspectiveCamera: THREE.PerspectiveCamera
+  readonly orthographicCamera: THREE.OrthographicCamera
+  camera: THREE.PerspectiveCamera | THREE.OrthographicCamera
   readonly renderer: THREE.WebGLRenderer
   readonly orbitControls: OrbitControls
   readonly transformControls: TransformControls
   readonly bedGroup: THREE.Group
 
   private readonly container: HTMLElement
+  private readonly keyLight: THREE.DirectionalLight
+  private readonly keyLightTarget: THREE.Object3D
+  private readonly rimLight: THREE.DirectionalLight
+  private readonly fillLight: THREE.DirectionalLight
   private readonly resizeObserver: ResizeObserver
   private readonly renderLoop: OnDemandRenderLoop
   private readonly prevCamPos = new THREE.Vector3()
   private readonly prevCamQuat = new THREE.Quaternion()
   private readonly prevTarget = new THREE.Vector3()
+  private prevZoom = 1
 
   private isDraggingOrbit = false
   private isUpdatingControls = false
+  private projectionMode: 'perspective' | 'orthographic' = 'perspective'
 
   private readonly onContextMenu = (e: MouseEvent) => e.preventDefault()
   private readonly onMiddleMouseDown = (e: MouseEvent) => {
@@ -191,12 +285,22 @@ export class SceneManager {
     this.container = container
 
     this.scene = new THREE.Scene()
-    this.scene.background = new THREE.Color(0x0c0e12)
+    this.scene.background = new THREE.Color(0x0d0f12)
 
     const width = Math.max(1, container.clientWidth)
     const height = Math.max(1, container.clientHeight)
-    this.camera = new THREE.PerspectiveCamera(40, width / height, 0.5, 10000)
+    this.perspectiveCamera = new THREE.PerspectiveCamera(40, width / height, 0.5, 10000)
+    this.orthographicCamera = new THREE.OrthographicCamera(
+      -width / 2,
+      width / 2,
+      height / 2,
+      -height / 2,
+      0.1,
+      10000,
+    )
+    this.camera = this.perspectiveCamera
     this.camera.up.set(0, 0, 1)
+    this.orthographicCamera.up.set(0, 0, 1)
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -205,26 +309,36 @@ export class SceneManager {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     this.renderer.setSize(width, height)
     this.renderer.localClippingEnabled = true
+    this.renderer.shadowMap.enabled = true
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 1.05
     container.appendChild(this.renderer.domElement)
 
-    // Industrial multi-angle CAD lighting so surfaces & edges read clearly from every preset view
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.35)
+    // Restrained three-point metal lighting with a soft contact shadow.
+    const ambientLight = new THREE.AmbientLight(0x8e99a8, 0.2)
     this.scene.add(ambientLight)
 
-    const hemiLight = new THREE.HemisphereLight(0xe6effa, 0x3a4352, 1.1)
+    const hemiLight = new THREE.HemisphereLight(0xdce5ef, 0x101318, 0.48)
     this.scene.add(hemiLight)
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.55)
-    keyLight.position.set(240, -180, 360)
-    this.scene.add(keyLight)
+    this.keyLight = new THREE.DirectionalLight(0xf4f7fb, 2.0)
+    this.keyLight.castShadow = true
+    this.keyLight.shadow.mapSize.set(1024, 1024)
+    this.keyLight.shadow.bias = -0.00035
+    this.keyLight.shadow.normalBias = 0.28
+    this.keyLightTarget = new THREE.Object3D()
+    this.keyLight.target = this.keyLightTarget
+    this.scene.add(this.keyLight)
+    this.scene.add(this.keyLightTarget)
 
-    const rimLight = new THREE.DirectionalLight(0x8ecae6, 0.85)
-    rimLight.position.set(-220, 260, 180)
-    this.scene.add(rimLight)
+    this.rimLight = new THREE.DirectionalLight(0x7890ac, 0.7)
+    this.rimLight.position.set(-220, 260, 180)
+    this.scene.add(this.rimLight)
 
-    const fillLight = new THREE.DirectionalLight(0xd0ddec, 0.55)
-    fillLight.position.set(-180, -220, 120)
-    this.scene.add(fillLight)
+    this.fillLight = new THREE.DirectionalLight(0xa6b5c7, 0.3)
+    this.fillLight.position.set(-180, -220, 120)
+    this.scene.add(this.fillLight)
 
     this.bedGroup = new THREE.Group()
     this.scene.add(this.bedGroup)
@@ -319,6 +433,7 @@ export class SceneManager {
     this.prevCamPos.copy(this.camera.position)
     this.prevCamQuat.copy(this.camera.quaternion)
     this.prevTarget.copy(this.orbitControls.target)
+    this.prevZoom = this.camera.zoom
 
     this.isUpdatingControls = true
     try {
@@ -332,7 +447,8 @@ export class SceneManager {
     const moved =
       this.prevCamPos.distanceToSquared(this.camera.position) > DAMPING_CONVERGENCE_EPS ||
       8 * (1 - Math.abs(this.prevCamQuat.dot(this.camera.quaternion))) > DAMPING_CONVERGENCE_EPS ||
-      this.prevTarget.distanceToSquared(this.orbitControls.target) > DAMPING_CONVERGENCE_EPS
+      this.prevTarget.distanceToSquared(this.orbitControls.target) > DAMPING_CONVERGENCE_EPS ||
+      Math.abs(this.prevZoom - this.camera.zoom) > 1e-4
 
     return this.isDraggingOrbit || moved
   }
@@ -341,10 +457,71 @@ export class SceneManager {
     const width = this.container.clientWidth
     const height = this.container.clientHeight
     if (width <= 0 || height <= 0) return
-    this.camera.aspect = width / height
-    this.camera.updateProjectionMatrix()
+    const aspect = width / height
+    this.perspectiveCamera.aspect = aspect
+    this.perspectiveCamera.updateProjectionMatrix()
+    this.updateOrthoFrustum(aspect)
     this.renderer.setSize(width, height)
     this.requestRender()
+  }
+
+  private updateOrthoFrustum(aspect: number): void {
+    const distance = Math.max(
+      1,
+      this.camera.position.distanceTo(this.orbitControls.target),
+    )
+    const halfHeight = Math.max(
+      1,
+      distance * Math.tan(THREE.MathUtils.degToRad(this.perspectiveCamera.fov / 2)),
+    )
+    this.orthographicCamera.left = -halfHeight * aspect
+    this.orthographicCamera.right = halfHeight * aspect
+    this.orthographicCamera.top = halfHeight
+    this.orthographicCamera.bottom = -halfHeight
+    this.orthographicCamera.updateProjectionMatrix()
+  }
+
+  setProjectionMode(mode: 'perspective' | 'orthographic'): 'perspective' | 'orthographic' {
+    if (this.projectionMode === mode) return mode
+
+    const previous = this.camera
+    const next = mode === 'orthographic' ? this.orthographicCamera : this.perspectiveCamera
+    next.position.copy(previous.position)
+    next.quaternion.copy(previous.quaternion)
+    next.up.copy(previous.up)
+    next.zoom = 1
+    next.lookAt(this.orbitControls.target)
+    next.updateMatrixWorld(true)
+
+    this.camera = next
+    this.projectionMode = mode
+    this.orbitControls.object = next
+    this.transformControls.camera = next
+
+    const width = Math.max(1, this.container.clientWidth)
+    const height = Math.max(1, this.container.clientHeight)
+    const aspect = width / height
+    if (next instanceof THREE.PerspectiveCamera) {
+      next.aspect = aspect
+      next.updateProjectionMatrix()
+    } else {
+      this.updateOrthoFrustum(aspect)
+    }
+
+    this.isUpdatingControls = true
+    try {
+      this.orbitControls.update()
+    } finally {
+      this.isUpdatingControls = false
+    }
+    this.requestRender()
+    return mode
+  }
+
+  toggleProjectionMode(): 'perspective' | 'orthographic' {
+    return this.setProjectionMode(
+      this.projectionMode === 'perspective' ? 'orthographic' : 'perspective',
+    )
   }
 
   rebuildBuildChamber(bedSize: Vec3): void {
@@ -355,54 +532,108 @@ export class SceneManager {
     }
 
     const { x: bx, y: by, z: bz } = bedSize
+    const maxDim = Math.max(bx, by, bz)
+    const triadOffset = THREE.MathUtils.clamp(maxDim * 0.06, 10, 14)
+
+    this.keyLightTarget.position.set(bx / 2, by / 2, 0)
+    this.keyLightTarget.updateMatrixWorld(true)
+    this.keyLight.position.set(
+      bx / 2 + maxDim * 0.7,
+      by / 2 - maxDim * 0.65,
+      maxDim * 1.15,
+    )
+    this.keyLight.shadow.camera.left = -maxDim * 0.78
+    this.keyLight.shadow.camera.right = maxDim * 0.78
+    this.keyLight.shadow.camera.top = maxDim * 0.78
+    this.keyLight.shadow.camera.bottom = -maxDim * 0.78
+    this.keyLight.shadow.camera.near = 1
+    this.keyLight.shadow.camera.far = maxDim * 4
+    this.keyLight.shadow.camera.updateProjectionMatrix()
+    this.rimLight.position.set(
+      bx / 2 - maxDim * 1.05,
+      by / 2 + maxDim * 1.15,
+      maxDim * 0.85,
+    )
+    this.fillLight.position.set(
+      bx / 2 - maxDim * 0.85,
+      by / 2 - maxDim * 1.0,
+      maxDim * 0.58,
+    )
 
     // Powder bed plate at z = -0.05
     const plateGeo = new THREE.PlaneGeometry(bx, by)
     const plateMat = new THREE.MeshStandardMaterial({
-      color: 0x141820,
-      roughness: 0.9,
-      metalness: 0.1,
+      color: 0x111419,
+      roughness: 0.96,
+      metalness: 0.04,
       side: THREE.DoubleSide,
     })
     const plate = new THREE.Mesh(plateGeo, plateMat)
     plate.position.set(bx / 2, by / 2, -0.05)
+    plate.receiveShadow = true
     this.bedGroup.add(plate)
 
-    // 10 mm minor & 50 mm major grid lines on z = 0.02
-    const minorPoints: number[] = []
-    const majorPoints: number[] = []
-    for (let x = 0; x <= bx + 1e-4; x += 10) {
-      const cx = Math.min(x, bx)
-      const target = Math.round(x) % 50 === 0 ? majorPoints : minorPoints
-      target.push(cx, 0, 0.02, cx, by, 0.02)
-    }
-    for (let y = 0; y <= by + 1e-4; y += 10) {
-      const cy = Math.min(y, by)
-      const target = Math.round(y) % 50 === 0 ? majorPoints : minorPoints
-      target.push(0, cy, 0.02, bx, cy, 0.02)
-    }
+    // Precision grid: 10 mm minor, 50 mm major, and a crisp bed-center crosshair.
+    const gridGeo = new THREE.PlaneGeometry(bx, by)
+    const gridMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uBed: { value: new THREE.Vector2(bx, by) },
+        uBase: { value: new THREE.Color(0x181c22) },
+        uMinorLine: { value: new THREE.Color(0x657181) },
+        uMajorLine: { value: new THREE.Color(0x929eac) },
+        uCenterLine: { value: new THREE.Color(0xb4bfcc) },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec2 uBed;
+        uniform vec3 uBase;
+        uniform vec3 uMinorLine;
+        uniform vec3 uMajorLine;
+        uniform vec3 uCenterLine;
+        varying vec2 vUv;
 
-    if (minorPoints.length > 0) {
-      const minorGeo = new THREE.BufferGeometry()
-      minorGeo.setAttribute('position', new THREE.Float32BufferAttribute(minorPoints, 3))
-      this.bedGroup.add(
-        new THREE.LineSegments(
-          minorGeo,
-          new THREE.LineBasicMaterial({ color: 0x222934, transparent: true, opacity: 0.85 }),
-        ),
-      )
-    }
+        float gridLine(float coordinate, float spacing, float halfWidth) {
+          float distanceMm = abs(fract(coordinate / spacing + 0.5) - 0.5) * spacing;
+          float aa = max(fwidth(coordinate) * 0.9, 0.015);
+          return 1.0 - smoothstep(halfWidth, halfWidth + aa, distanceMm);
+        }
 
-    if (majorPoints.length > 0) {
-      const majorGeo = new THREE.BufferGeometry()
-      majorGeo.setAttribute('position', new THREE.Float32BufferAttribute(majorPoints, 3))
-      this.bedGroup.add(
-        new THREE.LineSegments(
-          majorGeo,
-          new THREE.LineBasicMaterial({ color: 0x344050, transparent: true, opacity: 0.95 }),
-        ),
-      )
-    }
+        float axisLine(float coordinate, float center, float halfWidth) {
+          float distanceMm = abs(coordinate - center);
+          float aa = max(fwidth(coordinate) * 0.9, 0.015);
+          return 1.0 - smoothstep(halfWidth, halfWidth + aa, distanceMm);
+        }
+
+        void main() {
+          vec2 p = vUv * uBed;
+          float minor = max(gridLine(p.x, 10.0, 0.08), gridLine(p.y, 10.0, 0.08));
+          float major = max(gridLine(p.x, 50.0, 0.14), gridLine(p.y, 50.0, 0.14));
+          float center = max(
+            axisLine(p.x, uBed.x * 0.5, 0.24),
+            axisLine(p.y, uBed.y * 0.5, 0.24)
+          );
+          vec3 color = mix(uBase, uMinorLine, minor * 0.44);
+          color = mix(color, uMajorLine, major * 0.74);
+          color = mix(color, uCenterLine, center * 0.88);
+          float alpha = max(0.76, max(minor * 0.62, major * 0.84));
+          alpha = max(alpha, center * 0.9);
+          gl_FragColor = vec4(color, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+    const grid = new THREE.Mesh(gridGeo, gridMat)
+    grid.position.set(bx / 2, by / 2, 0.02)
+    grid.renderOrder = 0
+    this.bedGroup.add(grid)
 
     // Build chamber wireframe [0, bx] x [0, by] x [0, bz]
     const boxGeo = new THREE.BoxGeometry(bx, by, bz)
@@ -410,39 +641,277 @@ export class SceneManager {
     boxGeo.dispose()
     const chamberWire = new THREE.LineSegments(
       edgesGeo,
-      new THREE.LineBasicMaterial({ color: 0x45566c, transparent: true, opacity: 0.85 }),
+      new THREE.LineBasicMaterial({
+        color: 0x343d49,
+        transparent: true,
+        opacity: 0.12,
+        depthWrite: false,
+      }),
     )
     chamberWire.position.set(bx / 2, by / 2, bz / 2)
     this.bedGroup.add(chamberWire)
 
     // Base perimeter highlight
     const basePts = [
-      new THREE.Vector3(0, 0, 0.05),
-      new THREE.Vector3(bx, 0, 0.05),
-      new THREE.Vector3(bx, by, 0.05),
-      new THREE.Vector3(0, by, 0.05),
+      new THREE.Vector3(0, 0, 0.045),
+      new THREE.Vector3(bx, 0, 0.045),
+      new THREE.Vector3(bx, by, 0.045),
+      new THREE.Vector3(0, by, 0.045),
     ]
     this.bedGroup.add(
       new THREE.LineLoop(
         new THREE.BufferGeometry().setFromPoints(basePts),
-        new THREE.LineBasicMaterial({ color: 0x5c728f }),
+        new THREE.LineBasicMaterial({ color: 0x4c5868, transparent: true, opacity: 0.46 }),
       ),
     )
 
-    // Origin triad at (0, 0, 0)
-    const triadLen = Math.max(18, Math.min(45, Math.min(bx, by, bz) * 0.2))
-    const addAxisLine = (end: [number, number, number], color: number) => {
-      const g = new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(0, 0, 0.08),
-        new THREE.Vector3(end[0], end[1], end[2]),
-      ])
-      this.bedGroup.add(new THREE.Line(g, new THREE.LineBasicMaterial({ color })))
+    // Fine edge ticks every 10 mm, accented every 50 mm, along the front and left edges.
+    const minorTickPoints: number[] = []
+    const majorTickPoints: number[] = []
+    for (let x = 0; x <= bx + 1e-4; x += 10) {
+      const cx = Math.min(x, bx)
+      const isMajor = Math.round(cx) % 50 === 0
+      const length = isMajor ? 5.2 : 2.4
+      const points = isMajor ? majorTickPoints : minorTickPoints
+      points.push(cx, 0, 0.052, cx, -length, 0.052)
     }
-    addAxisLine([triadLen, 0, 0.08], 0xfa5252)
-    addAxisLine([0, triadLen, 0.08], 0x40c057)
-    addAxisLine([0, 0, triadLen], 0x339af0)
+    for (let y = 0; y <= by + 1e-4; y += 10) {
+      const cy = Math.min(y, by)
+      const isMajor = Math.round(cy) % 50 === 0
+      const length = isMajor ? 5.2 : 2.4
+      const points = isMajor ? majorTickPoints : minorTickPoints
+      points.push(0, cy, 0.052, -length, cy, 0.052)
+    }
+
+    const minorTickGeo = new THREE.BufferGeometry()
+    minorTickGeo.setAttribute('position', new THREE.Float32BufferAttribute(minorTickPoints, 3))
+    this.bedGroup.add(
+      new THREE.LineSegments(
+        minorTickGeo,
+        new THREE.LineBasicMaterial({ color: 0x657181, transparent: true, opacity: 0.38 }),
+      ),
+    )
+
+    const majorTickGeo = new THREE.BufferGeometry()
+    majorTickGeo.setAttribute('position', new THREE.Float32BufferAttribute(majorTickPoints, 3))
+    this.bedGroup.add(
+      new THREE.LineSegments(
+        majorTickGeo,
+        new THREE.LineBasicMaterial({ color: 0x98a4b3, transparent: true, opacity: 0.72 }),
+      ),
+    )
+
+    // Perspective scale numbers lie flat on the bed plane instead of billboarding.
+    const scaleLabelHeight = THREE.MathUtils.clamp(maxDim * 0.028, 4.2, 7)
+    const scaleLabelOffset = 5.2 + scaleLabelHeight * 0.72 + 1.2
+    const addScaleLabels = (
+      lengthMm: number,
+      axis: 'x' | 'y',
+    ) => {
+      const step = chooseScaleLabelStep(lengthMm)
+      for (let value = step; value < lengthMm - 1e-4; value += step) {
+        const label = createFlatLabelMesh(
+          String(Math.round(value)),
+          '#8793a2',
+          scaleLabelHeight,
+          { opacity: 0.9 },
+        )
+        if (axis === 'x') {
+          label.position.set(value, -scaleLabelOffset, 0.03)
+        } else {
+          label.position.set(-scaleLabelOffset, value, 0.03)
+          label.rotation.z = Math.PI / 2
+        }
+        this.bedGroup.add(label)
+      }
+    }
+    addScaleLabels(bx, 'x')
+    addScaleLabels(by, 'y')
+
+    // Offset origin triad outside the front-left corner, with sharp arrowheads.
+    const triadOrigin = new THREE.Vector3(-triadOffset, -triadOffset, 0.06)
+    const triadLen = THREE.MathUtils.clamp(Math.min(bx, by, bz) * 0.22, 20, 40)
+    const arrowHeadLength = THREE.MathUtils.clamp(triadLen * 0.26, 4.6, 7.6)
+    const arrowHeadRadius = arrowHeadLength * 0.34
+    const addAxis = (
+      direction: THREE.Vector3,
+      color: number,
+      coneRotation: THREE.Euler,
+    ) => {
+      const end = triadOrigin.clone().addScaledVector(direction, triadLen)
+      const lineEnd = end.clone().addScaledVector(direction, -arrowHeadLength * 0.82)
+      const lineGeo = new THREE.BufferGeometry().setFromPoints([triadOrigin, lineEnd])
+      this.bedGroup.add(
+        new THREE.Line(
+          lineGeo,
+          new THREE.LineBasicMaterial({
+            color,
+            transparent: true,
+            opacity: 0.92,
+            depthWrite: false,
+          }),
+        ),
+      )
+      const cone = new THREE.Mesh(
+        new THREE.ConeGeometry(arrowHeadRadius, arrowHeadLength, 14),
+        new THREE.MeshStandardMaterial({
+          color,
+          metalness: 0.18,
+          roughness: 0.6,
+        }),
+      )
+      cone.position.copy(end).addScaledVector(direction, -arrowHeadLength * 0.5)
+      cone.rotation.copy(coneRotation)
+      cone.renderOrder = 2
+      this.bedGroup.add(cone)
+    }
+    addAxis(
+      new THREE.Vector3(1, 0, 0),
+      0xb6c0cc,
+      new THREE.Euler(0, 0, -Math.PI / 2),
+    )
+    addAxis(
+      new THREE.Vector3(0, 1, 0),
+      0xa3afbd,
+      new THREE.Euler(0, 0, 0),
+    )
+    addAxis(
+      new THREE.Vector3(0, 0, 1),
+      0xd5dce5,
+      new THREE.Euler(Math.PI / 2, 0, 0),
+    )
+
+    // Axis tags stand upright and face the default isometric view direction so they stay legible.
+    const axisLabelHeight = THREE.MathUtils.clamp(triadLen * 0.3, 6.5, 11)
+    const axisLabelGap = axisLabelHeight * 0.8
+    const standQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0))
+    const yawQuat = new THREE.Quaternion().setFromAxisAngle(
+      new THREE.Vector3(0, 0, 1),
+      Math.atan2(ISO_CAMERA_OFFSET.x, -ISO_CAMERA_OFFSET.y),
+    )
+    const addAxisLabel = (text: string, color: string, position: THREE.Vector3) => {
+      const label = createFlatLabelMesh(text, color, axisLabelHeight)
+      label.quaternion.copy(yawQuat).multiply(standQuat)
+      label.position.copy(position)
+      this.bedGroup.add(label)
+    }
+    const labelLift = axisLabelHeight * 0.5 + 0.1
+    addAxisLabel(
+      'X',
+      '#b6c0cc',
+      new THREE.Vector3(
+        triadOrigin.x + triadLen + axisLabelGap,
+        triadOrigin.y,
+        triadOrigin.z + labelLift,
+      ),
+    )
+    addAxisLabel(
+      'Y',
+      '#a3afbd',
+      new THREE.Vector3(
+        triadOrigin.x,
+        triadOrigin.y + triadLen + axisLabelGap,
+        triadOrigin.z + labelLift,
+      ),
+    )
+    addAxisLabel(
+      'Z',
+      '#d5dce5',
+      new THREE.Vector3(
+        triadOrigin.x,
+        triadOrigin.y,
+        triadOrigin.z + triadLen + axisLabelGap + labelLift,
+      ),
+    )
+    const dimensions = `${formatDimensionValue(bx)} × ${formatDimensionValue(by)} × ${formatDimensionValue(bz)} mm`
+    const dimensionHeight = THREE.MathUtils.clamp(maxDim * 0.03, 4.8, 7.2)
+    const dimensionLabel = createFlatLabelMesh(
+      dimensions,
+      '#7f8b99',
+      dimensionHeight,
+      { opacity: 0.9 },
+    )
+    dimensionLabel.position.set(
+      Math.max(46, bx * 0.3),
+      -(triadOffset + dimensionHeight * 1.45 + 4.5),
+      0.03,
+    )
+    this.bedGroup.add(dimensionLabel)
 
     this.requestRender()
+  }
+
+  /**
+   * Fits the whole bed plate (plus the offset triad / dimension caption margin and most of
+   * the chamber height) into the perspective frustum, recentering the orbit target so the
+   * default isometric view shows the complete build plate instead of cropping its near corner.
+   */
+  private computeIsoFit(
+    target: THREE.Vector3,
+    direction: THREE.Vector3,
+    aspect: number,
+    bedSize: Vec3,
+  ): { distance: number; target: THREE.Vector3 } {
+    const { x: bx, y: by, z: bz } = bedSize
+    const maxDim = Math.max(bx, by, bz)
+    const margin = THREE.MathUtils.clamp(maxDim * 0.07, 10, 22)
+    const zTop = bz * 0.85
+    const tanV = Math.tan(THREE.MathUtils.degToRad(this.perspectiveCamera.fov / 2))
+    const tanH = tanV * aspect
+    const viewDir = direction.clone().negate()
+    const right = new THREE.Vector3().crossVectors(viewDir, new THREE.Vector3(0, 0, 1)).normalize()
+    const up = new THREE.Vector3().crossVectors(right, viewDir).normalize()
+    const fill = 0.96
+
+    const corners: THREE.Vector3[] = []
+    for (const x of [-margin, bx + margin]) {
+      for (const y of [-margin, by + margin]) {
+        for (const z of [0, zTop]) {
+          corners.push(new THREE.Vector3(x, y, z))
+        }
+      }
+    }
+
+    const fitted = target.clone()
+    const offset = new THREE.Vector3()
+    const requiredDistance = () => {
+      let required = maxDim * 0.6
+      for (const corner of corners) {
+        offset.copy(corner).sub(fitted)
+        const toward = offset.dot(direction)
+        const lateralX = Math.abs(offset.dot(right))
+        const lateralY = Math.abs(offset.dot(up))
+        required = Math.max(
+          required,
+          toward + lateralX / (tanH * fill),
+          toward + lateralY / (tanV * fill),
+        )
+      }
+      return required
+    }
+
+    let distance = requiredDistance()
+    for (let iteration = 0; iteration < 6; iteration += 1) {
+      let minX = Infinity
+      let maxX = -Infinity
+      let minY = Infinity
+      let maxY = -Infinity
+      for (const corner of corners) {
+        offset.copy(corner).sub(fitted)
+        const depth = Math.max(1e-3, distance - offset.dot(direction))
+        const ndcX = offset.dot(right) / (depth * tanH)
+        const ndcY = offset.dot(up) / (depth * tanV)
+        minX = Math.min(minX, ndcX)
+        maxX = Math.max(maxX, ndcX)
+        minY = Math.min(minY, ndcY)
+        maxY = Math.max(maxY, ndcY)
+      }
+      fitted.addScaledVector(right, ((minX + maxX) / 2) * distance * tanH)
+      fitted.addScaledVector(up, ((minY + maxY) / 2) * distance * tanV)
+      distance = requiredDistance()
+    }
+
+    return { distance, target: fitted }
   }
 
   setCameraView(preset: CameraViewPreset, bedSize: Vec3): void {
@@ -453,11 +922,17 @@ export class SceneManager {
     const maxDim = Math.max(bx, by, bz)
     const dist = maxDim * 1.45
 
+    const width = Math.max(1, this.container.clientWidth)
+    const height = Math.max(1, this.container.clientHeight)
+    const aspect = width / height
+
     this.camera.up.set(0, 0, 1)
 
     if (preset === 'iso') {
-      this.orbitControls.target.set(cx, cy, cz)
-      this.camera.position.set(cx + maxDim * 0.95, cy - maxDim * 1.05, cz + maxDim * 0.85)
+      const direction = ISO_CAMERA_OFFSET.clone().normalize()
+      const fitted = this.computeIsoFit(new THREE.Vector3(cx, cy, cz), direction, aspect, bedSize)
+      this.orbitControls.target.copy(fitted.target)
+      this.camera.position.copy(fitted.target).addScaledVector(direction, fitted.distance)
     } else if (preset === 'top') {
       this.orbitControls.target.set(cx, cy, 0)
       this.camera.position.set(cx, cy - 0.01, Math.max(bx, by) * 1.45)
@@ -467,6 +942,16 @@ export class SceneManager {
     } else if (preset === 'right') {
       this.orbitControls.target.set(cx, cy, bz / 2)
       this.camera.position.set(cx + dist, cy, bz / 2)
+    }
+
+    this.perspectiveCamera.aspect = aspect
+    this.perspectiveCamera.updateProjectionMatrix()
+    this.camera.zoom = 1
+    if (this.camera instanceof THREE.PerspectiveCamera) {
+      this.camera.aspect = aspect
+      this.camera.updateProjectionMatrix()
+    } else {
+      this.updateOrthoFrustum(aspect)
     }
 
     this.camera.lookAt(this.orbitControls.target)

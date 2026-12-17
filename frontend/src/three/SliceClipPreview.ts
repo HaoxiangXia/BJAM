@@ -31,8 +31,8 @@ const SLICE_FRAGMENT_SHADER = /* glsl */ `
   }
 `
 
-export const SLICE_COLOR_NORMAL = 0x22d3ee
-export const SLICE_COLOR_INVERTED = 0xfb923c
+export const SLICE_COLOR_NORMAL = 0x3b82f6
+export const SLICE_COLOR_INVERTED = 0x60a5fa
 
 export interface SliceClipState {
   enabled: boolean
@@ -93,7 +93,7 @@ export class SliceClipPreview {
   }
 
   update(state: SliceClipState): void {
-    // Both the shader's UV flips and the 2D canvas reflect around the padded
+    // Both the shader's UV flips and the placed model reflect around the padded
     // raster center. Its dimensions can differ from the physical bed size.
     this.rig.setPreviewMirror(
       state.rasterWidthMm,
@@ -189,7 +189,7 @@ export class SliceClipPreview {
     ]
     const borderGeo = new THREE.BufferGeometry().setFromPoints(borderPts)
     const borderMat = new THREE.LineDashedMaterial({
-      color: 0x64748b,
+      color: 0x566273,
       transparent: true,
       opacity: 0.35,
       dashSize: 5,

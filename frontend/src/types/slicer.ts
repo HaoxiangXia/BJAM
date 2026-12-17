@@ -108,8 +108,6 @@ export interface DeleteJobResponse {
   job_id: string
 }
 
-export type WorkbenchMode = 'prepare' | 'preview'
-export type PreviewSubMode = '3d' | '2d' | 'split'
 export type GizmoMode = 'view' | 'translate' | 'rotate'
 export type CameraViewPreset = 'iso' | 'top' | 'front' | 'right'
 

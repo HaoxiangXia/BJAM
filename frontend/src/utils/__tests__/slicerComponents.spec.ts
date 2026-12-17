@@ -4,7 +4,6 @@ import { createRenderer, nextTick } from 'vue'
 import App from '../../App.vue'
 import CommitNumberInput from '../../components/CommitNumberInput.vue'
 import LayerSlider from '../../components/LayerSlider.vue'
-import SliceViewer2D from '../../components/SliceViewer2D.vue'
 import { useSlicerStore } from '../../stores/slicerStore'
 import type { SliceJobStatusResponse } from '../../types/slicer'
 
@@ -17,10 +16,23 @@ vi.mock('../../three/SceneManager', async (original) => {
     SceneManager: class {
       scene = new Scene()
       renderer = { domElement: new EventTarget(), capabilities: { maxTextureSize: 4096 } }
-      transformControls = new EventTarget()
+      transformControls = Object.assign(new EventTarget(), {
+        detach: vi.fn(),
+        getHelper: () => ({ visible: true }),
+        enabled: false,
+        mode: 'view',
+        dragging: false,
+        showX: true,
+        showY: true,
+        showZ: true,
+      })
+      orbitControls = { enabled: true }
+      resetOrbitPointerState = vi.fn()
       rebuildBuildChamber = vi.fn()
       setCameraView = vi.fn()
+      toggleProjectionMode = vi.fn(() => 'orthographic')
       setActive = vi.fn()
+      requestRender = vi.fn()
       dispose = vi.fn()
     },
   }
@@ -118,7 +130,7 @@ it('commits an edited numeric field but ignores focus and blur on a rounded disp
   }
 })
 
-it('exposes the same one-based layer number as the jump input and zeros before the job is ready', async () => {
+it('exposes the same one-based layer number as the click-to-edit readout and zeros before ready', async () => {
   const pinia = createPinia()
   const store = useSlicerStore(pinia)
   store.sliceJob = { ...completedJob, status: 'running', progress: 0, completed_layers: 0 }
@@ -127,10 +139,9 @@ it('exposes the same one-based layer number as the jump input and zeros before t
   app.mount(host)
   try {
     const slider = [...host.nodes()].find((node) => node.props.role === 'slider')!
-    const jumpInput = [...host.nodes()].find((node) => node.props['aria-label'] === '层号跳转')!
+    const readoutButton = [...host.nodes()].find((node) => node.props.class === 'readout-btn')!
     const expectLayer = (min: number, max: number, now: number) => {
       expect(slider.props).toMatchObject({ 'aria-valuemin': min, 'aria-valuemax': max, 'aria-valuenow': now })
-      expect(jumpInput.props.value).toBe(String(now))
     }
     expectLayer(0, 0, 0)
 
@@ -138,6 +149,10 @@ it('exposes the same one-based layer number as the jump input and zeros before t
     await nextTick()
     expectLayer(1, 3, 1)
 
+    readoutButton.dispatch('onClick', new Event('click'))
+    await nextTick()
+    const jumpInput = [...host.nodes()].find((node) => node.props['aria-label'] === '层号跳转')!
+    expect(jumpInput.props.value).toBe('1')
     jumpInput.dispatch('onFocus', new Event('focus'))
     jumpInput.dispatch('onInput', { target: { value: '3' } })
     jumpInput.dispatch('onBlur', new Event('blur'))
@@ -149,22 +164,78 @@ it('exposes the same one-based layer number as the jump input and zeros before t
   }
 })
 
-it('keeps canvas info and the expanded Swath controls in the shared top HUD', async () => {
+it('renders the current layer telemetry card and hides the coverage chart without layer metadata', async () => {
   const pinia = createPinia()
-  useSlicerStore(pinia).sliceJob = completedJob
+  const store = useSlicerStore(pinia)
+  store.clipPreviewEnabled = true
+  store.sliceJob = completedJob
   const host = new HostNode('root')
-  const app = renderer.createApp(SliceViewer2D).use(pinia)
+  const app = renderer.createApp(LayerSlider).use(pinia)
   app.mount(host)
   try {
-    const hud = [...host.nodes()].find((node) => node.props.class === 'hud-top')!
-    const tools = hud.children.find((node) => node.props.class === 'hud-right')!
-    expect(hud.children.some((node) => node.props.class === 'hud-left mono')).toBe(true)
-    const swath = tools.children[1].children.filter((node) => node.tag === 'button')[1]
-    swath.dispatch('onClick', new Event('click'))
+    const telemetry = [...host.nodes()].find((node) => node.props.class === 'layer-telemetry')!
+    expect(telemetry).toBeTruthy()
+    expect([...telemetry.nodes()].some((node) => node.props.class === 'coverage-chart')).toBe(false)
+
+    store.sliceJob = {
+      ...completedJob,
+      layers_meta: [
+        { index: 0, z_mm: 0.05, coverage_pct: 12.5 },
+        { index: 1, z_mm: 0.15, coverage_pct: 38.4 },
+        { index: 2, z_mm: 0.25, coverage_pct: 22.1 },
+      ],
+    }
     await nextTick()
-    const nozzle = [...host.nodes()].find((node) => node.props['aria-label'] === 'Swath 喷嘴数')
-    expect(nozzle?.props.value).toBe('128')
-    expect([...tools.nodes()]).toContain(nozzle)
+    const chart = [...host.nodes()].find((node) => node.props.class === 'coverage-chart')!
+    expect(chart).toBeTruthy()
+    const line = [...chart.nodes()].find(
+      (node) => node.tag === 'path' && node.props.class === 'chart-line',
+    )
+    expect(String(line?.props.d)).toContain('C')
+  } finally {
+    app.unmount()
+  }
+})
+
+it('mounts a single 3D workbench and reveals the layer HUD only during clip preview', async () => {
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const store = useSlicerStore()
+  vi.spyOn(store, 'checkHealth').mockResolvedValue()
+  const host = new HostNode('root')
+  const app = renderer.createApp(App).use(pinia)
+  app.mount(host)
+  try {
+    const nodes = [...host.nodes()]
+    expect(nodes.filter((node) => node.props.class === 'viewport-3d')).toHaveLength(1)
+    expect(nodes.some((node) => node.props.class === 'layer-slider')).toBe(false)
+    expect(nodes.some((node) => String(node.props.class).includes('pane-2d'))).toBe(false)
+
+    store.sliceJob = completedJob
+    store.clipPreviewEnabled = true
+    await nextTick()
+    expect([...host.nodes()].filter((node) => node.props.class === 'layer-slider')).toHaveLength(1)
+  } finally {
+    app.unmount()
+  }
+})
+
+it('renders only the foundation showcase when showcase=1 is present', async () => {
+  const windowTarget = new EventTarget() as EventTarget & { location: { search: string } }
+  windowTarget.location = { search: '?showcase=1' }
+  vi.stubGlobal('window', windowTarget)
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const store = useSlicerStore()
+  const checkHealth = vi.spyOn(store, 'checkHealth').mockResolvedValue()
+  const host = new HostNode('root')
+  const app = renderer.createApp(App).use(pinia)
+  app.mount(host)
+  try {
+    const nodes = [...host.nodes()]
+    expect(nodes.some((node) => String(node.props.class).includes('showcase-page'))).toBe(true)
+    expect(nodes.some((node) => node.props.class === 'viewport-3d')).toBe(false)
+    expect(checkHealth).not.toHaveBeenCalled()
   } finally {
     app.unmount()
   }

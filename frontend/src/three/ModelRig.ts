@@ -1,7 +1,6 @@
 import * as THREE from 'three'
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import type { ModelTransform } from '../types/slicer'
-import { disposeObjectHierarchy } from './SceneManager'
 
 const CAD_CREASE_ANGLE_RAD = Math.PI / 6 // 30 deg: crisp mechanical edges, smooth fillets
 
@@ -60,16 +59,16 @@ export class ModelRig {
     scene.add(this.gizmoProxy)
 
     this.validMaterial = new THREE.MeshStandardMaterial({
-      color: 0xb4c2d0,
-      metalness: 0.18,
-      roughness: 0.45,
+      color: 0x565f6c,
+      metalness: 0.44,
+      roughness: 0.44,
       side: THREE.DoubleSide,
     })
 
     this.invalidMaterial = new THREE.MeshStandardMaterial({
-      color: 0xfa5252,
-      emissive: 0x5c1010,
-      emissiveIntensity: 0.45,
+      color: 0xef4444,
+      emissive: 0x3f0c0c,
+      emissiveIntensity: 0.42,
       transparent: true,
       opacity: 0.72,
       metalness: 0.15,
@@ -78,7 +77,7 @@ export class ModelRig {
     })
 
     this.ghostMaterial = new THREE.MeshStandardMaterial({
-      color: 0x9fb3c8,
+      color: 0x9aa7b5,
       transparent: true,
       opacity: 0.1,
       depthWrite: false,
@@ -97,6 +96,30 @@ export class ModelRig {
     return this.loadedObject
   }
 
+  private disposeLoadedObject(root: THREE.Object3D | null): void {
+    if (!root) return
+    root.traverse((child) => {
+      const mesh = child as THREE.Mesh
+      if (mesh.geometry) mesh.geometry.dispose()
+      const material = mesh.material
+      const disposeOne = (entry: THREE.Material) => {
+        if (
+          entry === this.validMaterial ||
+          entry === this.invalidMaterial ||
+          entry === this.ghostMaterial
+        ) {
+          return
+        }
+        entry.dispose()
+      }
+      if (Array.isArray(material)) {
+        material.forEach(disposeOne)
+      } else if (material) {
+        disposeOne(material)
+      }
+    })
+  }
+
   /**
    * Sets loaded GLB scene object, extracts flattened local vertex positions
    * for exact world AABB computation, and generates normals when missing.
@@ -104,12 +127,12 @@ export class ModelRig {
   setModelObject(object: THREE.Object3D | null): Float32Array | null {
     if (this.loadedObject) {
       this.modelNode.remove(this.loadedObject)
-      disposeObjectHierarchy(this.loadedObject)
+      this.disposeLoadedObject(this.loadedObject)
       this.loadedObject = null
     }
     if (this.ghostObject) {
       this.ghostNode.remove(this.ghostObject)
-      disposeObjectHierarchy(this.ghostObject)
+      this.disposeLoadedObject(this.ghostObject)
       this.ghostObject = null
     }
 
@@ -153,6 +176,8 @@ export class ModelRig {
         origMat.dispose()
       }
       mesh.material = this.outOfBounds ? this.invalidMaterial : this.validMaterial
+      mesh.castShadow = true
+      mesh.receiveShadow = true
     })
 
     const mergedVertices = new Float32Array(totalFloats)
@@ -171,6 +196,8 @@ export class ModelRig {
       if (mesh.isMesh) {
         mesh.material = this.ghostMaterial
         mesh.renderOrder = 1
+        mesh.castShadow = false
+        mesh.receiveShadow = false
       }
     })
     this.ghostObject = ghostClone
@@ -250,6 +277,19 @@ export class ModelRig {
         mesh.material = targetMat
       }
     })
+  }
+
+  setWireframe(enabled: boolean): void {
+    if (
+      this.validMaterial.wireframe === enabled &&
+      this.invalidMaterial.wireframe === enabled
+    ) {
+      return
+    }
+    this.validMaterial.wireframe = enabled
+    this.invalidMaterial.wireframe = enabled
+    this.validMaterial.needsUpdate = true
+    this.invalidMaterial.needsUpdate = true
   }
 
   setClipPlanes(planes: THREE.Plane[] | null): void {

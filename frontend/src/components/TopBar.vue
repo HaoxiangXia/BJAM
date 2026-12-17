@@ -1,34 +1,73 @@
 <script setup lang="ts">
-import {
-  AlignCenterHorizontal,
-  ArrowDownToLine,
-  Columns2,
-  FolderOpen,
-  Layers,
-  Link,
-  Play,
-  RefreshCw,
-  Square,
-  Box,
-  Grid2x2,
-  FlipVertical2,
-} from 'lucide-vue-next'
-import { computed, ref } from 'vue'
+import { ChevronDown, FolderOpen, Link, Play, RefreshCw, Square } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useSlicerStore } from '../stores/slicerStore'
-import type { PreviewSubMode, WorkbenchMode } from '../types/slicer'
-import { isTauriRuntime } from '../utils/tauriRuntime'
+import {
+  closeCurrentWindow,
+  isCurrentWindowMaximized,
+  isTauriRuntime,
+  minimizeCurrentWindow,
+  onCurrentWindowResized,
+  toggleMaximizeCurrentWindow,
+} from '../utils/tauriRuntime'
+import { UiButton, UiTelemetryStrip } from './ui'
+import type { UiTelemetryItem, UiTelemetryStatus } from './ui'
 
 const store = useSlicerStore()
 const isTauri = isTauriRuntime()
 const fileInputRef = ref<HTMLInputElement | null>(null)
-const localPathPopoverOpen = ref(false)
+const filePickerRef = ref<HTMLElement | null>(null)
+const localPathPanelRef = ref<HTMLElement | null>(null)
+const fileMenuOpen = ref(false)
+const localPathOpen = ref(false)
 const localPathInput = ref('')
+const windowMaximized = ref(false)
+let unlistenWindowResize: (() => void) | null = null
+let disposed = false
 
 const sliceProgressPct = computed(() => {
-  const job = store.sliceJob
-  if (!job) return 0
-  return Math.min(100, Math.max(0, Math.round(job.progress * 100)))
+  if (store.slicingInProgress) {
+    return Math.min(100, Math.max(0, Math.round((store.sliceJob?.progress ?? 0) * 100)))
+  }
+  return store.hasCompletedSlice && !store.sliceDirty ? 100 : 0
 })
+
+const statusInfo = computed<UiTelemetryStatus>(() => {
+  if (store.uploadState.uploading) {
+    return { tone: 'busy', text: `导入中 ${store.uploadState.progressPct}%` }
+  }
+  if (store.slicingInProgress) {
+    return { tone: 'busy', text: `切片中 ${sliceProgressPct.value}%` }
+  }
+  if (!store.uploadedModel) {
+    return { tone: 'warning', text: '待导入' }
+  }
+  if (store.boundsBlocked) {
+    return { tone: 'error', text: '越界' }
+  }
+  if (store.sliceError) {
+    return { tone: 'error', text: '切片失败' }
+  }
+  if (store.hasCompletedSlice && !store.sliceDirty) {
+    return { tone: 'ready', text: '就绪' }
+  }
+  return { tone: 'warning', text: '待切片' }
+})
+
+const totalLayersLabel = computed(() => {
+  if (!store.uploadedModel) return '—'
+  const total =
+    store.hasCompletedSlice && !store.sliceDirty
+      ? store.sliceJob?.total_layers ?? store.sliceEstimates.estimatedLayers
+      : store.sliceEstimates.estimatedLayers
+  return `${total} 层`
+})
+
+const telemetryItems = computed<UiTelemetryItem[]>(() => [
+  { value: totalLayersLabel.value },
+  { value: `${store.sliceParams.layer_height_um} μm` },
+  { value: `${store.sliceParams.dpi} DPI` },
+])
 
 const healthText = computed(() => {
   if (store.healthLoading) return '检测中'
@@ -36,13 +75,16 @@ const healthText = computed(() => {
   return store.health.cascadio_available ? '在线 · STEP 就绪' : '在线 · 仅 STL'
 })
 
-const healthClass = computed(() => {
-  if (store.healthLoading) return 'pending'
-  if (store.healthError || !store.health) return 'offline'
-  return 'online'
+const ctaTitle = computed(() => {
+  if (store.boundsBlocked) return '模型超出打印缸范围'
+  if (!store.uploadedModel) return '请先打开模型'
+  if (store.uploadState.uploading || !store.meshVertices?.length) return '模型正在准备中'
+  return store.canStartSlice ? '提交异步切片任务' : '当前无法开始切片'
 })
 
 function triggerFileOpen() {
+  fileMenuOpen.value = false
+  localPathOpen.value = false
   if (isTauri) {
     void store.pickAndOpenModel()
     return
@@ -59,23 +101,123 @@ function onFileChange(e: Event) {
   input.value = ''
 }
 
+function openLocalPathPanel() {
+  fileMenuOpen.value = false
+  localPathOpen.value = true
+}
+
 function submitLocalPath() {
-  if (!localPathInput.value.trim()) return
-  localPathPopoverOpen.value = false
-  void store.handleOpenLocalPath(localPathInput.value)
+  const path = localPathInput.value.trim()
+  if (!path) return
+  localPathOpen.value = false
+  void store.handleOpenLocalPath(path)
 }
 
-function onWorkbenchChange(mode: WorkbenchMode) {
-  store.setWorkbenchMode(mode)
+function refreshHealth() {
+  fileMenuOpen.value = false
+  void store.checkHealth()
 }
 
-function onPreviewSubModeChange(mode: PreviewSubMode) {
-  store.setPreviewSubMode(mode)
+function onOpenModelShortcut() {
+  triggerFileOpen()
 }
+
+async function syncWindowMaximized() {
+  try {
+    const maximized = await isCurrentWindowMaximized()
+    if (!disposed) windowMaximized.value = maximized
+  } catch {
+    // Window state is best-effort while the native window is closing.
+  }
+}
+
+async function setupWindowState() {
+  if (!isTauri) return
+  await syncWindowMaximized()
+  try {
+    const unlisten = await onCurrentWindowResized(() => {
+      void syncWindowMaximized()
+    })
+    if (disposed) {
+      unlisten()
+    } else {
+      unlistenWindowResize = unlisten
+    }
+  } catch {
+    // Keep the title bar usable even if resize events are unavailable.
+  }
+}
+
+function minimizeWindow() {
+  void minimizeCurrentWindow()
+}
+
+async function toggleWindowMaximize() {
+  try {
+    await toggleMaximizeCurrentWindow()
+    await syncWindowMaximized()
+  } catch {
+    // Ignore window control failures so the rest of the shell stays responsive.
+  }
+}
+
+function closeWindow() {
+  void closeCurrentWindow()
+}
+
+function onTitlebarDoubleClick(e: MouseEvent) {
+  if (!isTauri) return
+  const target = e.target as HTMLElement | null
+  if (target?.closest?.('button, input, select, textarea, form, [role="menu"]')) return
+  void toggleWindowMaximize()
+}
+
+function onDocumentPointerDown(e: PointerEvent) {
+  const target = e.target as Node | null
+  if (!target) return
+  if (fileMenuOpen.value && filePickerRef.value && !filePickerRef.value.contains(target)) {
+    fileMenuOpen.value = false
+  }
+  if (
+    localPathOpen.value &&
+    localPathPanelRef.value &&
+    !localPathPanelRef.value.contains(target) &&
+    !filePickerRef.value?.contains(target)
+  ) {
+    localPathOpen.value = false
+  }
+}
+
+function onWindowKeyDown(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return
+  if (fileMenuOpen.value || localPathOpen.value) {
+    fileMenuOpen.value = false
+    localPathOpen.value = false
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('pointerdown', onDocumentPointerDown)
+  window.addEventListener('keydown', onWindowKeyDown)
+  window.addEventListener('bjam:open-model', onOpenModelShortcut)
+  void setupWindowState()
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  unlistenWindowResize?.()
+  document.removeEventListener('pointerdown', onDocumentPointerDown)
+  window.removeEventListener('keydown', onWindowKeyDown)
+  window.removeEventListener('bjam:open-model', onOpenModelShortcut)
+})
 </script>
 
 <template>
-  <header class="top-bar">
+  <header
+    class="top-bar"
+    data-tauri-drag-region
+    @dblclick="onTitlebarDoubleClick"
+  >
     <input
       ref="fileInputRef"
       type="file"
@@ -84,416 +226,479 @@ function onPreviewSubModeChange(mode: PreviewSubMode) {
       @change="onFileChange"
     />
 
-    <!-- Brand & Workbench Mode -->
     <div class="bar-left">
-      <div class="brand">
-        <span class="brand-badge">BJAM</span>
-        <span class="brand-name">V2.0</span>
+      <div class="brand" aria-label="BJAM // OS">
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 7.5 12 3l8 4.5-8 4.5-8-4.5Z" />
+          <path d="m4 12 8 4.5 8-4.5" />
+          <path d="m4 16.5 8 4.5 8-4.5" />
+        </svg>
+        <span class="brand-name">BJAM // OS</span>
+        <span class="brand-version mono">v3.0</span>
       </div>
 
-      <div class="segmented" role="tablist" aria-label="工作台模式">
+      <div ref="filePickerRef" class="file-picker">
         <button
           type="button"
-          class="seg-btn"
-          :class="{ active: store.workbenchMode === 'prepare' }"
-          @click="onWorkbenchChange('prepare')"
+          class="file-main"
+          :title="store.uploadedModel?.filename ?? '选择 .stl / .step 模型'"
+          @click="triggerFileOpen"
         >
-          <Box :size="14" />
-          准备
+          <FolderOpen :size="14" />
+          <span class="file-name">{{ store.uploadedModel?.filename ?? '未打开模型' }}</span>
         </button>
         <button
           type="button"
-          class="seg-btn"
-          :class="{ active: store.workbenchMode === 'preview' }"
-          :disabled="!store.hasCompletedSlice"
-          :title="store.hasCompletedSlice ? '切换到切片预览' : '请先完成一次切片'"
-          @click="onWorkbenchChange('preview')"
+          class="file-chevron"
+          aria-label="文件选项"
+          :aria-expanded="fileMenuOpen"
+          @click="fileMenuOpen = !fileMenuOpen"
         >
-          <Layers :size="14" />
-          预览
+          <ChevronDown :size="14" />
         </button>
-      </div>
 
-      <div v-if="store.uploadedModel" class="model-pill" :title="store.uploadedModel.filename">
-        <span class="model-name">{{ store.uploadedModel.filename }}</span>
-        <span class="model-meta mono">
-          {{ store.uploadedModel.triangle_count.toLocaleString() }} 面
-          <template v-if="store.uploadedModel.cached"> · 缓存命中</template>
-        </span>
-      </div>
-    </div>
-
-    <!-- Primary Actions -->
-    <div class="bar-center">
-      <div class="action-group">
-        <el-button size="small" :loading="store.uploadState.uploading" @click="triggerFileOpen">
-          <FolderOpen :size="14" class="btn-icon" />
-          打开模型
-        </el-button>
-
-        <el-popover
-          v-if="!isTauri"
-          v-model:visible="localPathPopoverOpen"
-          placement="bottom"
-          :width="340"
-          trigger="click"
-        >
-          <template #reference>
-            <el-button size="small" title="通过服务端本地绝对路径打开模型">
-              <Link :size="13" class="btn-icon" />
-              本地路径
-            </el-button>
-          </template>
-          <div class="local-path-pop">
-            <div class="pop-title">本地路径直读 (POST /api/models/open)</div>
-            <el-input
-              v-model="localPathInput"
-              size="small"
-              placeholder="输入服务器可访问的 .stl / .step 绝对路径"
-              @keyup.enter="submitLocalPath"
-            />
-            <div class="pop-actions">
-              <el-button size="small" @click="localPathPopoverOpen = false">取消</el-button>
-              <el-button size="small" type="primary" @click="submitLocalPath">打开</el-button>
-            </div>
+        <div v-if="fileMenuOpen" class="file-menu" role="menu">
+          <div v-if="store.uploadedModel" class="file-menu-meta mono">
+            {{ store.uploadedModel.triangle_count.toLocaleString() }} 面
+            <span>·</span>
+            {{ store.uploadedModel.cached ? '缓存命中' : '已解析' }}
           </div>
-        </el-popover>
-      </div>
-
-      <template v-if="store.workbenchMode === 'prepare'">
-        <div class="divider" />
-        <div class="action-group">
-          <el-button
-            size="small"
-            :type="store.layOnFaceActive ? 'warning' : 'default'"
-            :disabled="!store.uploadedModel"
-            title="选择底面贴合打印盘 (快捷键 F)"
-            @click="store.toggleLayOnFace()"
-          >
-            <FlipVertical2 :size="14" class="btn-icon" />
-            选择底面 (F)
-          </el-button>
-          <el-button
-            size="small"
-            :disabled="!store.uploadedModel"
-            title="保持当前 Z 高度，在 X/Y 方向居中于打印缸"
-            @click="store.centerXY()"
-          >
-            <AlignCenterHorizontal :size="14" class="btn-icon" />
-            水平居中
-          </el-button>
-          <el-button
-            size="small"
-            :disabled="!store.uploadedModel"
-            title="保持当前 X/Y 位置，贴合打印盘 Z=0"
-            @click="store.dropToBed()"
-          >
-            <ArrowDownToLine :size="14" class="btn-icon" />
-            贴合底面
-          </el-button>
-        </div>
-      </template>
-
-      <template v-else>
-        <div class="divider" />
-        <div class="segmented" role="group" aria-label="预览子视图">
-          <button
-            type="button"
-            class="seg-btn"
-            :class="{ active: store.previewSubMode === '3d' }"
-            @click="onPreviewSubModeChange('3d')"
-          >
-            <Box :size="13" />
-            3D 切片
+          <button type="button" class="menu-item" role="menuitem" @click="triggerFileOpen">
+            <FolderOpen :size="14" />
+            <span>选择模型文件</span>
           </button>
           <button
+            v-if="!isTauri"
             type="button"
-            class="seg-btn"
-            :class="{ active: store.previewSubMode === '2d' }"
-            @click="onPreviewSubModeChange('2d')"
+            class="menu-item"
+            role="menuitem"
+            @click="openLocalPathPanel"
           >
-            <Grid2x2 :size="13" />
-            2D 像素
+            <Link :size="14" />
+            <span>通过本地路径打开</span>
           </button>
-          <button
-            type="button"
-            class="seg-btn"
-            :class="{ active: store.previewSubMode === 'split' }"
-            @click="onPreviewSubModeChange('split')"
-          >
-            <Columns2 :size="13" />
-            双屏联动
+          <button type="button" class="menu-item" role="menuitem" @click="refreshHealth">
+            <RefreshCw :size="14" />
+            <span>检查后端连接</span>
+            <span class="menu-hint">{{ healthText }}</span>
           </button>
         </div>
-      </template>
-
-      <div class="divider" />
-
-      <!-- Slice Execution / Progress / Cancel -->
-      <div class="slice-controls">
-        <el-tag
-          v-if="store.sliceDirty && !store.slicingInProgress"
-          type="warning"
-          size="small"
-          effect="dark"
-        >
-          待重新切片
-        </el-tag>
-
-        <template v-if="store.slicingInProgress">
-          <div class="progress-inline">
-            <el-progress
-              :percentage="sliceProgressPct"
-              :stroke-width="8"
-              style="width: 120px"
-              :show-text="false"
-            />
-            <span class="mono progress-label">
-              {{ store.sliceJob?.completed_layers ?? 0 }}/{{ store.sliceJob?.total_layers ?? 0 }} ({{
-                sliceProgressPct
-              }}%)
-            </span>
-          </div>
-          <el-button size="small" type="danger" plain @click="store.cancelSlice()">
-            <Square :size="12" class="btn-icon" />
-            取消
-          </el-button>
-        </template>
-
-        <el-button
-          v-else
-          size="small"
-          type="primary"
-          :disabled="!store.canStartSlice"
-          :title="store.isOutOfBounds ? '模型越界，请先水平居中/贴合底面或调大打印缸' : '提交异步切片任务'"
-          @click="store.startSlice()"
-        >
-          <Play :size="13" class="btn-icon" />
-          执行切片
-        </el-button>
       </div>
-    </div>
 
-    <!-- Backend Health -->
-    <div class="bar-right">
-      <div class="health-pill" :class="healthClass">
-        <span class="health-dot" />
-        <span>{{ healthText }}</span>
-      </div>
-      <el-button
-        size="small"
-        circle
-        title="刷新后端连接状态"
-        :loading="store.healthLoading"
-        @click="store.checkHealth()"
+      <form
+        v-if="localPathOpen"
+        ref="localPathPanelRef"
+        class="local-path-panel"
+        @submit.prevent="submitLocalPath"
       >
-        <RefreshCw :size="13" />
-      </el-button>
+        <label class="path-label" for="local-model-path">本地模型路径</label>
+        <div class="path-row">
+          <input
+            id="local-model-path"
+            v-model="localPathInput"
+            class="path-input mono"
+            type="text"
+            placeholder="输入服务器可访问的 .stl / .step 绝对路径"
+            autocomplete="off"
+          />
+          <button type="submit" class="path-btn primary-outline">打开</button>
+          <button type="button" class="path-btn" @click="localPathOpen = false">取消</button>
+        </div>
+      </form>
     </div>
+
+    <div class="bar-center" aria-hidden="true" data-tauri-drag-region />
+
+    <div class="bar-right">
+      <UiTelemetryStrip
+        :status="statusInfo"
+        :items="telemetryItems"
+        aria-label="切片状态"
+      />
+
+      <UiButton
+        v-if="store.slicingInProgress"
+        variant="danger"
+        class="slice-cta"
+        title="取消当前切片任务"
+        @click="store.cancelSlice()"
+      >
+        <Square :size="12" />
+        取消切片
+      </UiButton>
+      <UiButton
+        v-else
+        variant="primary"
+        class="slice-cta"
+        :disabled="!store.canStartSlice"
+        :title="ctaTitle"
+        @click="store.startSlice()"
+      >
+        <Play :size="12" />
+        开始切片
+      </UiButton>
+
+      <template v-if="isTauri">
+        <span class="window-controls-divider" aria-hidden="true" />
+        <div class="window-controls" aria-label="窗口控制">
+          <UiButton
+            variant="icon"
+            class="window-control-btn"
+            aria-label="最小化"
+            title="最小化"
+            @click="minimizeWindow"
+          >
+            <svg viewBox="0 0 11 11" aria-hidden="true">
+              <path d="M2 8.5h7" />
+            </svg>
+          </UiButton>
+          <UiButton
+            variant="icon"
+            class="window-control-btn"
+            :aria-label="windowMaximized ? '还原' : '最大化'"
+            :title="windowMaximized ? '还原' : '最大化'"
+            @click="toggleWindowMaximize"
+          >
+            <svg v-if="windowMaximized" viewBox="0 0 11 11" aria-hidden="true">
+              <path d="M4 2h5v5" />
+              <rect x="2" y="4" width="5" height="5" />
+            </svg>
+            <svg v-else viewBox="0 0 11 11" aria-hidden="true">
+              <rect x="2" y="2" width="7" height="7" />
+            </svg>
+          </UiButton>
+          <UiButton
+            variant="icon"
+            class="window-control-btn close"
+            aria-label="关闭"
+            title="关闭"
+            @click="closeWindow"
+          >
+            <svg viewBox="0 0 11 11" aria-hidden="true">
+              <path d="M2 2l7 7M9 2 2 9" />
+            </svg>
+          </UiButton>
+        </div>
+      </template>
+    </div>
+
+    <div
+      class="progress-line"
+      :class="{ visible: sliceProgressPct > 0 }"
+      :style="{ width: `${sliceProgressPct}%` }"
+    />
   </header>
 </template>
 
 <style scoped>
 .top-bar {
-  height: 46px;
+  position: relative;
+  height: var(--topbar-height);
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   padding: 0 12px;
-  background: var(--bg-chassis);
-  border-bottom: 1px solid var(--border-machined);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-shell);
   user-select: none;
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  z-index: 30;
 }
 
 .bar-left,
-.bar-center,
 .bar-right {
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 10px;
 }
 
 .bar-left {
+  position: relative;
+  flex: 0 1 auto;
+}
+
+.bar-center {
+  flex: 1 1 0;
   min-width: 0;
 }
 
+.bar-right {
+  flex: 0 0 auto;
+  justify-content: flex-end;
+}
+
 .brand {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
 }
 
-.brand-badge {
-  padding: 2px 6px;
-  border-radius: 3px;
-  background: var(--accent-primary);
-  color: #081014;
-  font-size: 11px;
-  font-weight: 800;
+.brand-mark {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: var(--text-primary);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .brand-name {
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--font-size-section);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
 }
 
-.segmented {
-  display: inline-flex;
-  background: var(--bg-well);
-  border: 1px solid var(--border-machined);
-  border-radius: 4px;
-  padding: 2px;
-  gap: 2px;
+.brand-version {
+  color: var(--text-muted);
+  font-size: 10px;
+  transform: translateY(1px);
 }
 
-.seg-btn {
+.file-picker {
+  position: relative;
+  height: 28px;
+  min-width: 148px;
+  max-width: 228px;
   display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
+  align-items: stretch;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+}
+
+.file-main,
+.file-chevron {
   border: none;
-  border-radius: 3px;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-  transition: background 0.15s, color 0.15s;
 }
 
-.seg-btn:hover:not(:disabled) {
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.05);
-}
-
-.seg-btn.active {
-  background: rgba(34, 184, 207, 0.2);
-  color: var(--accent-primary);
-  font-weight: 600;
-}
-
-.seg-btn:disabled {
-  opacity: 0.38;
-  cursor: not-allowed;
-}
-
-.model-pill {
+.file-main {
+  min-width: 0;
+  flex: 1;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  max-width: 240px;
-  padding: 3px 8px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border-machined);
-  border-radius: 4px;
-  font-size: 12px;
+  gap: 7px;
+  padding: 0 9px;
+  text-align: left;
 }
 
-.model-name {
+.file-main:hover,
+.file-chevron:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.file-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-primary);
-  font-weight: 500;
+  font-size: var(--font-size-body);
 }
 
-.model-meta {
-  color: var(--text-muted);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.action-group {
+.file-chevron {
+  width: 24px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  border-left: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  border-top-left-radius: var(--radius-none);
+  border-bottom-left-radius: var(--radius-none);
 }
 
-.divider {
-  width: 1px;
-  height: 20px;
-  background: var(--border-machined);
+.file-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  width: 240px;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-hud);
+  z-index: 50;
 }
 
-.slice-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.progress-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.progress-label {
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.btn-icon {
-  margin-right: 4px;
-}
-
-.health-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 8px;
-  border-radius: 999px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border-machined);
-  font-size: 11px;
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
-
-.health-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--text-muted);
-}
-
-.health-pill.online .health-dot {
-  background: var(--accent-ok);
-}
-
-.health-pill.offline .health-dot {
-  background: var(--accent-danger);
-}
-
-.health-pill.pending .health-dot {
-  background: var(--accent-warning);
-}
-
-.local-path-pop {
+.file-menu-meta {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  gap: 5px;
+  margin-bottom: 3px;
+  padding: 5px 7px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 10px;
 }
 
-.pop-title {
-  font-size: 12px;
+.menu-item {
+  width: 100%;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 7px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--font-size-caption);
+  text-align: left;
+}
+
+.menu-item:hover {
+  background: var(--bg-hover);
+}
+
+.menu-hint {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: var(--font-size-caption);
+}
+
+.local-path-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 160px;
+  width: 390px;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-hud);
+  z-index: 55;
+}
+
+.path-label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-caption);
+}
+
+.path-row {
+  display: flex;
+  gap: 6px;
+}
+
+.path-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  outline: none;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: var(--font-size-caption);
+}
+
+.path-input:focus {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.path-btn {
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-caption);
+}
+
+.path-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.path-btn.primary-outline {
+  border-color: var(--border-focus);
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+}
+
+.top-bar .slice-cta {
+  height: 28px;
+  padding: 0 12px;
   font-weight: 600;
+}
+
+.progress-line {
+  position: absolute;
+  left: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--accent-primary);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.progress-line.visible {
+  opacity: 1;
+}
+
+.window-controls-divider {
+  width: 1px;
+  height: 16px;
+  flex-shrink: 0;
+  margin-left: 4px;
+  background: var(--border-control);
+}
+
+.window-controls {
+  display: flex;
+  align-self: stretch;
+  margin-right: -12px;
+}
+
+.top-bar .window-controls .window-control-btn {
+  width: 36px;
+  min-width: 36px;
+  height: var(--topbar-height);
+  padding: 0;
+  border-color: transparent;
+  border-radius: var(--radius-none);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.top-bar .window-controls .window-control-btn:hover {
+  background: var(--bg-hover);
   color: var(--text-primary);
 }
 
-.pop-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
+.top-bar .window-controls .window-control-btn.close:hover {
+  background: var(--status-window-close-hover);
+  color: var(--text-on-accent);
+}
+
+.window-control-btn svg {
+  width: 11px;
+  height: 11px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+}
+
+@media (max-width: 1100px) {
+  .brand-version {
+    display: none;
+  }
+
+  .bar-left,
+  .bar-right {
+    gap: 8px;
+  }
 }
 </style>

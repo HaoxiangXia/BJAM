@@ -20,7 +20,6 @@ import {
   validateBoundsAgainstBuildVolume,
 } from '../geometry'
 import { SharedLayerLruCache, createNearestSliceTexture } from '../layerCache'
-import { clamp2DZoom, compute2DDrawParams } from '../sliceRender'
 import { computeLayerZMm, computeSliceEstimates, matchBuildVolumePresetId } from '../slicing'
 
 describe('V2 4-step transform & dual-layer Three.js AABB parity', () => {
@@ -367,7 +366,7 @@ it('evicts the least recent bitmap under either cache limit and reserves active 
   expect(third.close).toHaveBeenCalledOnce()
 })
 
-describe('V2 slice estimates, layer midpoints, and 2D render params', () => {
+describe('V2 slice estimates and layer midpoints', () => {
   it('computes ceiling pixel dimensions and preserves the nominal midpoint when it fits', () => {
     const est = computeSliceEstimates(
       { x: 200, y: 200, z: 150 },
@@ -383,41 +382,6 @@ describe('V2 slice estimates, layer midpoints, and 2D render params', () => {
     expect(computeLayerZMm(50, 100, 5.08)).toBeCloseTo(5.05, 6)
     expect(computeLayerZMm(50, 100, 5.04)).toBeCloseTo(5.02, 6)
     expect(matchBuildVolumePresetId({ x: 200, y: 200, z: 150 })).toBe('desktop')
-  })
-
-  it('computes local 0-ms invert/mirror/smoothing draw parameters and 10%-4000% zoom clamping', () => {
-    const normalParams = compute2DDrawParams({
-      originX: 100,
-      originY: 50,
-      imageWidthPx: 1000,
-      imageHeightPx: 800,
-      zoomScale: 0.5,
-      display: { polarity: 'white_jet', mirror_x: false, mirror_y: false },
-    })
-    expect(normalParams.scaleX).toBe(1)
-    expect(normalParams.scaleY).toBe(1)
-    expect(normalParams.translateX).toBe(100)
-    expect(normalParams.translateY).toBe(50)
-    expect(normalParams.invertPolarity).toBe(false)
-    expect(normalParams.imageSmoothingEnabled).toBe(true)
-
-    const inspectParams = compute2DDrawParams({
-      originX: 100,
-      originY: 50,
-      imageWidthPx: 1000,
-      imageHeightPx: 800,
-      zoomScale: 12,
-      display: { polarity: 'black_jet', mirror_x: true, mirror_y: true },
-    })
-    expect(inspectParams.scaleX).toBe(-1)
-    expect(inspectParams.scaleY).toBe(-1)
-    expect(inspectParams.translateX).toBe(100 + 12000)
-    expect(inspectParams.translateY).toBe(50 + 9600)
-    expect(inspectParams.invertPolarity).toBe(true)
-    expect(inspectParams.imageSmoothingEnabled).toBe(false)
-
-    expect(clamp2DZoom(0.01)).toBe(0.1)
-    expect(clamp2DZoom(55)).toBe(40)
   })
 })
 
@@ -518,10 +482,66 @@ describe('P0 frontend performance optimizations', () => {
 })
 
 describe('3D slice preview', () => {
-  it('defaults slicerStore.previewSubMode to "3d" so slice completion highlights directly in 3D', () => {
+  it('starts with clip preview closed and has no legacy nozzle strip state', () => {
     setActivePinia(createPinia())
     const store = useSlicerStore()
-    expect(store.previewSubMode).toBe('3d')
+    expect(store.clipPreviewEnabled).toBe(false)
+    expect(Object.keys(store).some((key) => /nozzle/i.test(key))).toBe(false)
+  })
+
+  it('exits clip preview and lay-on-face when setGizmoMode("view") is invoked', () => {
+    setActivePinia(createPinia())
+    const store = useSlicerStore()
+    store.uploadedModel = {
+      model_id: 'mdl_mode',
+      filename: 'mode.step',
+      format: 'step',
+      preview_mesh_url: '/api/models/mdl_mode/mesh.glb',
+      raw_extents_mm: [20, 20, 20],
+      triangle_count: 12,
+      is_watertight: true,
+      cached: false,
+      candidate_faces: [],
+      warnings: [],
+    }
+    store.onPreviewMeshLoaded(
+      new Float32Array([
+        -10, -10, -10,
+        10, -10, -10,
+        10, 10, -10,
+        -10, 10, -10,
+        -10, -10, 10,
+        10, -10, 10,
+        10, 10, 10,
+        -10, 10, 10,
+      ]),
+      store.loadRevision,
+    )
+
+    store.toggleLayOnFace(true)
+    expect(store.layOnFaceActive).toBe(true)
+    expect(store.gizmoMode).toBe('view')
+    store.setGizmoMode('view')
+    expect(store.layOnFaceActive).toBe(false)
+
+    store.sliceJob = {
+      job_id: 'job_mode',
+      model_id: 'mdl_mode',
+      status: 'completed',
+      progress: 1,
+      completed_layers: 3,
+      total_layers: 3,
+      image_width_px: 20,
+      image_height_px: 20,
+      mm_per_px: 0.05,
+      error: null,
+      layers_meta: [],
+      transformed_bounds_mm: { min: [0, 0, 0], max: [20, 20, 20], size: [20, 20, 20] },
+    }
+    store.setClipPreviewEnabled(true)
+    expect(store.clipPreviewEnabled).toBe(true)
+    store.setGizmoMode('view')
+    expect(store.clipPreviewEnabled).toBe(false)
   })
 
   it.each([[true, false], [false, true], [true, true]])(
@@ -557,11 +577,8 @@ describe('3D slice preview', () => {
         (y - height / 2) * (uMirrorY.value ? -1 : 1),
         -0.01,
       ))
-      const canvas = compute2DDrawParams({
-        originX: 0, originY: 0, imageWidthPx: width, imageHeightPx: height, zoomScale: 1, display,
-      })
-      expect(slicePoint.x).toBeCloseTo(canvas.translateX + x * canvas.scaleX, 8)
-      expect(slicePoint.y).toBeCloseTo(height - (canvas.translateY + (height - y) * canvas.scaleY), 8)
+      expect(slicePoint.x).toBeCloseTo(mirror_x ? width - x : x, 8)
+      expect(slicePoint.y).toBeCloseTo(mirror_y ? height - y : y, 8)
       expect(rig.ghostNode.visible).toBe(true)
       expect(solid.localToWorld(localPoint.clone()).distanceTo(slicePoint)).toBeLessThan(1e-8)
       expect(rig.ghostNode.children[0].localToWorld(localPoint.clone()).distanceTo(slicePoint)).toBeLessThan(1e-8)

@@ -6,10 +6,15 @@ import type { UploadedModel } from '../../types/slicer'
 
 const invokeMock = vi.fn()
 const dialogOpenMock = vi.fn()
+const webviewDragDropMock = vi.fn()
+const webviewUnlistenMock = vi.fn()
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({
   open: (...args: unknown[]) => dialogOpenMock(...args),
+}))
+vi.mock('@tauri-apps/api/webview', () => ({
+  getCurrentWebview: () => ({ onDragDropEvent: webviewDragDropMock }),
 }))
 
 const model: UploadedModel = {
@@ -29,6 +34,8 @@ beforeEach(() => {
   vi.resetModules()
   invokeMock.mockReset()
   dialogOpenMock.mockReset()
+  webviewDragDropMock.mockReset()
+  webviewUnlistenMock.mockReset()
   setActivePinia(createPinia())
 })
 
@@ -97,4 +104,22 @@ it('opens the native-dialog path through the local-file API', async () => {
   expect(openSpy).toHaveBeenCalledWith('C:\\models\\part.step', expect.any(AbortSignal))
   expect(store.uploadedModel?.model_id).toBe('mdl_tauri')
   expect(store.uploadState.error).toBeNull()
+})
+
+it('forwards native webview drag payloads through the runtime helper', async () => {
+  vi.stubGlobal('window', { __TAURI_INTERNALS__: {} })
+  const callback = vi.fn()
+  webviewDragDropMock.mockImplementation(async (handler: (event: unknown) => void) => {
+    handler({ payload: { type: 'drop', paths: ['C:\\models\\part.step'] } })
+    return webviewUnlistenMock
+  })
+  const { onCurrentWebviewDragDrop } = await import('../tauriRuntime')
+
+  const unlisten = await onCurrentWebviewDragDrop(callback)
+
+  expect(callback).toHaveBeenCalledWith({
+    type: 'drop',
+    paths: ['C:\\models\\part.step'],
+  })
+  expect(unlisten).toBe(webviewUnlistenMock)
 })

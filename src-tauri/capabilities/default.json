@@ -3,5 +3,13 @@
   "identifier": "default",
   "description": "Minimum capabilities required by the BJAM Slicer main window",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open"]
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-show",
+    "core:window:allow-start-dragging"
+  ]
 }

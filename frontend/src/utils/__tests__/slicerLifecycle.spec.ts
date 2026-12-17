@@ -1,5 +1,6 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ApiError } from '../../api/client'
 import * as api from '../../api/client'
 import { useSlicerStore } from '../../stores/slicerStore'
 import type { SliceJobCreateResponse, SliceJobStatusResponse, UploadedModel } from '../../types/slicer'
@@ -98,17 +99,17 @@ it('keeps the submitted preview snapshot and dirty state through a temporary pol
   await submission
   await vi.advanceTimersByTimeAsync(350)
   expect(poll).toHaveBeenCalledTimes(2)
-  expect(store.workbenchMode).toBe('preview')
+  expect(store.clipPreviewEnabled).toBe(true)
   expect(store.sliceDirty).toBe(true)
   expect(store.viewBedSize.x).toBe(200)
   expect(store.viewTransform.position_mm.x).toBe(100)
   expect(store.currentLayerZMm).toBe(0.05)
-  store.setWorkbenchMode('prepare')
+  store.setClipPreviewEnabled(false)
   expect(store.viewBedSize.x).toBe(250)
   expect(store.viewTransform.position_mm.x).toBe(70)
 })
 
-it('hides stale resources during a failed layer load and releases GPU textures in 2D', async () => {
+it('releases GPU textures when clip preview closes and recovers cached layers after a failed load', async () => {
   const store = readyStore()
   const delayed = deferred<Blob>()
   const bitmap = mockBitmap()
@@ -116,17 +117,19 @@ it('hides stale resources during a failed layer load and releases GPU textures i
     .mockResolvedValueOnce(new Blob()).mockReturnValueOnce(delayed.promise)
   vi.stubGlobal('createImageBitmap', vi.fn(async () => bitmap))
   store.sliceJob = completed
+  store.clipPreviewEnabled = true
   await store.requestLayer(0)
   expect(store.activeLayerBitmap).toBe(bitmap)
-  store.setWorkbenchMode('preview')
   const texture = store.activeLayerTexture!
   const dispose = vi.spyOn(texture, 'dispose')
-  store.setPreviewSubMode('2d')
+  store.setClipPreviewEnabled(false)
   expect(dispose).toHaveBeenCalledOnce()
   expect(bitmap.close).not.toHaveBeenCalled()
   expect(store.activeLayerTexture).toBeNull()
   expect(fetchLayer).toHaveBeenCalledTimes(1)
 
+  store.setClipPreviewEnabled(true)
+  expect(store.activeLayerBitmap).toBe(bitmap)
   store.setLayerIndex(1)
   expect(store.loadingLayer).toBe(true)
   expect(store.currentLayerZMm).toBeNull()
@@ -142,6 +145,26 @@ it('hides stale resources during a failed layer load and releases GPU textures i
   expect(fetchLayer).toHaveBeenCalledTimes(2)
 })
 
+it('exits clip preview on model or slice edits while keeping local display options instant', () => {
+  const store = readyStore()
+  store.sliceJob = completed
+  store.clipPreviewEnabled = true
+
+  store.setPolarity('black_jet')
+  store.setMirrorAxis('mirror_x', true)
+  store.setGhostEnabled(false)
+  expect(store.clipPreviewEnabled).toBe(true)
+  expect(store.needs3DSliceTexture).toBe(true)
+
+  store.updateSliceParam('dpi', 300)
+  expect(store.clipPreviewEnabled).toBe(false)
+  expect(store.needs3DSliceTexture).toBe(false)
+
+  store.clipPreviewEnabled = true
+  store.setPositionAxis('x', 90)
+  expect(store.clipPreviewEnabled).toBe(false)
+})
+
 it('guards the mesh load by model revision and preserves a position committed during loading', async () => {
   const store = readyStore()
   const oldRevision = store.loadRevision
@@ -154,4 +177,24 @@ it('guards the mesh load by model revision and preserves a position committed du
   store.onPreviewMeshLoaded(vertices, store.loadRevision)
   expect(store.canStartSlice).toBe(true)
   expect(store.transform.position_mm.z).toBe(30)
+})
+
+it('routes server out_of_bounds errors to ParamPanel diagnostics instead of the top error strip', async () => {
+  const store = readyStore()
+  vi.spyOn(api, 'createSliceJob').mockRejectedValue(
+    new ApiError(400, '模型越界：X +0.01 mm', {
+      code: 'out_of_bounds',
+      overflowMm: { x: 0.01, y: 0, z: 0 },
+    }),
+  )
+
+  await store.startSlice()
+
+  expect(store.sliceError).toBeNull()
+  expect(store.serverOutOfBoundsError).toBe('模型越界：X +0.01 mm')
+  expect(store.canStartSlice).toBe(false)
+
+  store.setPositionAxis('x', 95)
+  expect(store.serverOutOfBoundsError).toBeNull()
+  expect(store.canStartSlice).toBe(true)
 })

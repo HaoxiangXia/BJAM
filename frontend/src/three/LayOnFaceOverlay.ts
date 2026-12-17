@@ -1,6 +1,5 @@
 import * as THREE from 'three'
 import type { CandidateFace } from '../types/slicer'
-import { disposeObjectHierarchy } from './SceneManager'
 
 /**
  * Renders candidate faces inside ModelRig.modelNode (so they follow uniform scale and rotation),
@@ -127,7 +126,8 @@ export class LayOnFaceOverlay {
     while (this.group.children.length > 0) {
       const child = this.group.children[0]
       this.group.remove(child)
-      disposeObjectHierarchy(child)
+      const mesh = child as THREE.Mesh
+      mesh.geometry?.dispose()
     }
   }
 

@@ -20,13 +20,11 @@ import type {
   LayerMeta,
   ModelTransform,
   PolarityMode,
-  PreviewSubMode,
   SliceJobCreateRequest,
   SliceJobStatusResponse,
   SliceParams,
   UploadedModel,
   Vec3,
-  WorkbenchMode,
 } from '../types/slicer'
 import { isTauriRuntime } from '../utils/tauriRuntime'
 import {
@@ -76,9 +74,8 @@ export const useSlicerStore = defineStore('slicer', () => {
   const healthError = ref<string | null>(null)
 
   // Workbench & UI mode
-  const workbenchMode = ref<WorkbenchMode>('prepare')
-  const previewSubMode = ref<PreviewSubMode>('3d')
-  const gizmoMode = ref<GizmoMode>('translate')
+  const clipPreviewEnabled = ref(false)
+  const gizmoMode = ref<GizmoMode>('view')
   const layOnFaceActive = ref(false)
   const sidebarCollapsed = ref(false)
   const externalDragOver = ref(false)
@@ -131,6 +128,7 @@ export const useSlicerStore = defineStore('slicer', () => {
   // Slice job state
   const sliceJob = ref<SliceJobStatusResponse | null>(null)
   const sliceError = ref<string | null>(null)
+  const serverOutOfBoundsError = ref<string | null>(null)
   const sliceSubmitting = ref(false)
   const revision = ref(0)
   const sliceSnapshot = shallowRef<SliceSnapshot | null>(null)
@@ -193,6 +191,9 @@ export const useSlicerStore = defineStore('slicer', () => {
   const isOutOfBounds = computed(() =>
     Boolean(boundsValidation.value && !boundsValidation.value.isValid),
   )
+  const boundsBlocked = computed(
+    () => isOutOfBounds.value || Boolean(serverOutOfBoundsError.value),
+  )
 
   const sliceEstimates = computed(() =>
     computeSliceEstimates(buildVolume, sliceParams, worldBounds.value),
@@ -209,7 +210,7 @@ export const useSlicerStore = defineStore('slicer', () => {
   )
 
   const previewSnapshot = computed(() =>
-    workbenchMode.value === 'preview' &&
+    clipPreviewEnabled.value &&
     sliceSnapshot.value?.model_id === uploadedModel.value?.model_id
       ? sliceSnapshot.value
       : null,
@@ -221,20 +222,20 @@ export const useSlicerStore = defineStore('slicer', () => {
   )
 
   const needs3DSliceTexture = computed(
-    () =>
-      workbenchMode.value === 'preview' &&
-      (previewSubMode.value === '3d' || previewSubMode.value === 'split'),
+    () => clipPreviewEnabled.value && hasCompletedSlice.value,
   )
 
   const canStartSlice = computed(() => {
     if (!uploadedModel.value || !meshVertices.value?.length || gizmoSnapshot.value) return false
     if (uploadState.uploading || slicingInProgress.value) return false
-    if (isOutOfBounds.value) return false
+    if (boundsBlocked.value) return false
     return true
   })
 
   function markSliceDirty() {
     revision.value++
+    serverOutOfBoundsError.value = null
+    setClipPreviewEnabled(false)
   }
 
   async function checkHealth() {
@@ -437,7 +438,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     const clamped = Math.max(0, Math.min(total - 1, Math.round(index)))
     if (clamped === currentLayerIndex.value && loadingLayer.value) return
     currentLayerIndex.value = clamped
-    if (hasCompletedSlice.value) {
+    if (hasCompletedSlice.value && clipPreviewEnabled.value) {
       void requestLayer(clamped)
     }
   }
@@ -456,38 +457,51 @@ export const useSlicerStore = defineStore('slicer', () => {
     }
   }
 
-  function setWorkbenchMode(mode: WorkbenchMode) {
-    if (mode === 'preview' && !hasCompletedSlice.value) return
-    workbenchMode.value = mode
-    if (mode === 'preview') {
-      layOnFaceActive.value = false
-      syncActiveLayerTextureForCurrentView()
-      if (!displayedLayer.value && !loadingLayer.value) {
+  function setClipPreviewEnabled(enabled: boolean) {
+    const next = enabled && hasCompletedSlice.value
+    if (clipPreviewEnabled.value === next) {
+      if (next && !displayedLayer.value && !loadingLayer.value) {
         void requestLayer(currentLayerIndex.value)
       }
-    } else {
+      return
+    }
+
+    clipPreviewEnabled.value = next
+    if (!next) {
+      stopLayerRequests()
+      releaseDisplayedLayer(true)
+      cacheCount.value = layerCache.size
+      return
+    }
+
+    layOnFaceActive.value = false
+    if (displayedLayer.value && !displayedLayer.value.texture) {
       syncActiveLayerTextureForCurrentView()
+    }
+    if (!displayedLayer.value && !loadingLayer.value) {
+      void requestLayer(currentLayerIndex.value)
     }
   }
 
-  function setPreviewSubMode(mode: PreviewSubMode) {
-    previewSubMode.value = mode
-    syncActiveLayerTextureForCurrentView()
+  function toggleClipPreview() {
+    setClipPreviewEnabled(!clipPreviewEnabled.value)
   }
 
   function setGizmoMode(mode: GizmoMode) {
-    if (mode !== 'view') {
-      layOnFaceActive.value = false
-    }
+    layOnFaceActive.value = false
+    setClipPreviewEnabled(false)
     gizmoMode.value = mode
   }
 
   function toggleLayOnFace(force?: boolean) {
-    if (!meshVertices.value?.length || workbenchMode.value !== 'prepare') {
+    if (!meshVertices.value?.length) {
       layOnFaceActive.value = false
       return
     }
     const next = force !== undefined ? force : !layOnFaceActive.value
+    if (next) {
+      setClipPreviewEnabled(false)
+    }
     layOnFaceActive.value = next
     if (next) {
       gizmoMode.value = 'view'
@@ -622,6 +636,7 @@ export const useSlicerStore = defineStore('slicer', () => {
   }
 
   function beginGizmoTransform() {
+    setClipPreviewEnabled(false)
     gizmoSnapshot.value = {
       position_mm: { ...transform.position_mm },
       rotation_deg: { ...transform.rotation_deg },
@@ -726,8 +741,9 @@ export const useSlicerStore = defineStore('slicer', () => {
     transform.shrinkage = { ...SINTERING_IDENTITY }
     layOnFaceActive.value = false
     sliceError.value = null
-    workbenchMode.value = 'prepare'
-    gizmoMode.value = 'translate'
+    serverOutOfBoundsError.value = null
+    clipPreviewEnabled.value = false
+    gizmoMode.value = 'view'
 
     centerXY()
     dropToBed()
@@ -745,8 +761,9 @@ export const useSlicerStore = defineStore('slicer', () => {
     sliceSnapshot.value = null
     sliceSubmitting.value = false
     sliceError.value = null
+    serverOutOfBoundsError.value = null
     currentLayerIndex.value = 0
-    workbenchMode.value = 'prepare'
+    clipPreviewEnabled.value = false
   }
 
   async function handleModelUpload(file: File) {
@@ -872,8 +889,7 @@ export const useSlicerStore = defineStore('slicer', () => {
       if (status.status === 'completed') {
         currentLayerIndex.value = 0
         layOnFaceActive.value = false
-        workbenchMode.value = 'preview'
-        void requestLayer(0)
+        setClipPreviewEnabled(true)
         return
       }
 
@@ -952,8 +968,13 @@ export const useSlicerStore = defineStore('slicer', () => {
       if (generation !== requestGeneration) return
       sliceSubmitting.value = false
       sliceSnapshot.value = null
-      sliceError.value =
-        err instanceof ApiError || err instanceof Error ? err.message : '提交切片任务失败。'
+      if (err instanceof ApiError && err.code === 'out_of_bounds') {
+        // Out-of-bounds stays inside ParamPanel diagnostics and never pops a top red banner.
+        serverOutOfBoundsError.value = err.message
+      } else {
+        sliceError.value =
+          err instanceof ApiError || err instanceof Error ? err.message : '提交切片任务失败。'
+      }
     }
   }
 
@@ -971,13 +992,12 @@ export const useSlicerStore = defineStore('slicer', () => {
     healthLoading,
     healthError,
     checkHealth,
-    workbenchMode,
-    previewSubMode,
+    clipPreviewEnabled,
     gizmoMode,
     layOnFaceActive,
     sidebarCollapsed,
-    setWorkbenchMode,
-    setPreviewSubMode,
+    setClipPreviewEnabled,
+    toggleClipPreview,
     setGizmoMode,
     toggleLayOnFace,
     applyLayOnFace,
@@ -1000,6 +1020,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     bottomZ,
     boundsValidation,
     isOutOfBounds,
+    boundsBlocked,
     setPositionAxis,
     setBottomZ,
     setRotationDeg,
@@ -1026,6 +1047,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     viewBounds,
     sliceJob,
     sliceError,
+    serverOutOfBoundsError,
     externalDragOver,
     setExternalDragOver,
     sliceSubmitting,

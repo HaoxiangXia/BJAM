@@ -3,69 +3,148 @@ import { AlertTriangle, X } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted } from 'vue'
 import LayerSlider from './components/LayerSlider.vue'
 import ParamPanel from './components/ParamPanel.vue'
-import SliceViewer2D from './components/SliceViewer2D.vue'
+import StatusBar from './components/StatusBar.vue'
 import TopBar from './components/TopBar.vue'
 import Viewport3D from './components/Viewport3D.vue'
+import UiShowcase from './components/ui/UiShowcase.vue'
 import { useSlicerStore } from './stores/slicerStore'
-import { isTauriRuntime } from './utils/tauriRuntime'
+import {
+  isTauriRuntime,
+  onCurrentWebviewDragDrop,
+  showCurrentWindow,
+} from './utils/tauriRuntime'
 
+const showcaseMode =
+  import.meta.env.DEV &&
+  typeof window !== 'undefined' &&
+  Boolean(window.location?.search?.includes('showcase=1'))
 const store = useSlicerStore()
 let unlistenNativeDrop: (() => void) | null = null
+let dragLeaveTimer: ReturnType<typeof setTimeout> | null = null
 let disposed = false
 
-const show3DViewport = computed(
-  () =>
-    store.workbenchMode === 'prepare' ||
-    store.previewSubMode === '3d' ||
-    store.previewSubMode === 'split',
-)
+const globalAlert = computed(() => store.sliceError || store.uploadState.error)
 
-const show2DViewer = computed(
-  () =>
-    store.workbenchMode === 'preview' &&
-    (store.previewSubMode === '2d' || store.previewSubMode === 'split'),
-)
+function clearGlobalAlert() {
+  store.sliceError = null
+  store.clearUploadError()
+}
+
+function clearDragLeaveTimer() {
+  if (dragLeaveTimer !== null) {
+    clearTimeout(dragLeaveTimer)
+    dragLeaveTimer = null
+  }
+}
+
+function showExternalDragOver() {
+  clearDragLeaveTimer()
+  store.setExternalDragOver(true)
+}
+
+function hideExternalDragOver() {
+  clearDragLeaveTimer()
+  store.setExternalDragOver(false)
+}
+
+function scheduleExternalDragLeave() {
+  clearDragLeaveTimer()
+  dragLeaveTimer = setTimeout(() => {
+    dragLeaveTimer = null
+    if (!disposed) store.setExternalDragOver(false)
+  }, 150)
+}
+
+function hasFileDrag(e: DragEvent): boolean {
+  return Boolean(e.dataTransfer?.types?.includes('Files'))
+}
 
 function onWindowDragOver(e: DragEvent) {
-  if (e.dataTransfer?.types?.includes('Files')) {
+  if (hasFileDrag(e)) {
     e.preventDefault()
   }
 }
 
+function onTauriWindowDragOver(e: DragEvent) {
+  if (!hasFileDrag(e)) return
+  e.preventDefault()
+  showExternalDragOver()
+}
+
 function onWindowDrop(e: DragEvent) {
+  if (isTauriRuntime()) return
   const file = e.dataTransfer?.files?.[0]
   if (file) {
     e.preventDefault()
+    hideExternalDragOver()
     void store.handleModelUpload(file)
   }
 }
 
+function onWindowBlur() {
+  hideExternalDragOver()
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null
+  return Boolean(element?.closest?.('input, textarea, [contenteditable="true"]'))
+}
+
+function onContextMenu(e: MouseEvent) {
+  if (!isEditableTarget(e.target)) {
+    e.preventDefault()
+  }
+}
+
+function requestOpenModel() {
+  if (isTauriRuntime()) {
+    void store.pickAndOpenModel()
+    return
+  }
+  window.dispatchEvent(new Event('bjam:open-model'))
+}
+
+function onGlobalKeyDown(e: KeyboardEvent) {
+  const modifier = e.ctrlKey || e.metaKey
+  const key = e.key.toLowerCase()
+
+  if (modifier && key === 'o') {
+    e.preventDefault()
+    requestOpenModel()
+    return
+  }
+
+  if (!import.meta.env.PROD) return
+  const blockedShortcut =
+    e.key === 'F5' ||
+    (modifier && ['r', 'p', 'f', '+', '=', '-', '0'].includes(key))
+  if (blockedShortcut) {
+    e.preventDefault()
+  }
+}
+
 function setupNativeDragDrop() {
-  void import('@tauri-apps/api/webview')
-    .then(({ getCurrentWebview }) =>
-      getCurrentWebview().onDragDropEvent((event) => {
-        const payload = event.payload
-        if (payload.type === 'enter' || payload.type === 'over') {
-          store.setExternalDragOver(true)
-          return
-        }
-        if (payload.type === 'leave') {
-          store.setExternalDragOver(false)
-          return
-        }
-        store.setExternalDragOver(false)
-        if (payload.type !== 'drop' || payload.paths.length === 0) return
-        const path = payload.paths[0]
-        if (!path) return
-        const fileName = path.split(/[/\\]/).pop() ?? path
-        const ext = fileName.includes('.') ? (fileName.split('.').pop()?.toLowerCase() ?? '') : ''
-        if (['stl', 'step', 'stp'].includes(ext)) {
-          void store.handleOpenLocalPath(path)
-        } else {
-          store.uploadState.error = `不支持的文件格式 ".${ext || '未知'}"，请拖入 .stl、.step 或 .stp 文件。`
-        }
-      }),
-    )
+  void onCurrentWebviewDragDrop((payload) => {
+    if (payload.type === 'enter' || payload.type === 'over') {
+      showExternalDragOver()
+      return
+    }
+    if (payload.type === 'leave') {
+      scheduleExternalDragLeave()
+      return
+    }
+    hideExternalDragOver()
+    if (payload.type !== 'drop' || !payload.paths?.length) return
+    const path = payload.paths[0]
+    if (!path) return
+    const fileName = path.split(/[/\\]/).pop() ?? path
+    const ext = fileName.includes('.') ? (fileName.split('.').pop()?.toLowerCase() ?? '') : ''
+    if (['stl', 'step', 'stp'].includes(ext)) {
+      void store.handleOpenLocalPath(path)
+    } else {
+      store.uploadState.error = `不支持的文件格式 ".${ext || '未知'}"，请拖入 .stl、.step 或 .stp 文件。`
+    }
+  })
     .then((unlisten) => {
       if (disposed) {
         unlisten()
@@ -79,41 +158,64 @@ function setupNativeDragDrop() {
     })
 }
 
-onMounted(() => {
-  void store.checkHealth()
-  if (isTauriRuntime()) {
-    setupNativeDragDrop()
-  } else {
-    window.addEventListener('dragover', onWindowDragOver)
-    window.addEventListener('drop', onWindowDrop)
-  }
-})
+if (!showcaseMode) {
+  onMounted(() => {
+    void store.checkHealth()
+    if (typeof document !== 'undefined') {
+      document.addEventListener('contextmenu', onContextMenu)
+    }
+    window.addEventListener('keydown', onGlobalKeyDown)
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (!disposed) void showCurrentWindow()
+      })
+    } else {
+      void showCurrentWindow()
+    }
+    if (isTauriRuntime()) {
+      setupNativeDragDrop()
+      window.addEventListener('dragenter', onTauriWindowDragOver)
+      window.addEventListener('dragover', onTauriWindowDragOver)
+    } else {
+      window.addEventListener('dragover', onWindowDragOver)
+      window.addEventListener('drop', onWindowDrop)
+    }
+    window.addEventListener('blur', onWindowBlur)
+  })
 
-onBeforeUnmount(() => {
-  disposed = true
-  store.setExternalDragOver(false)
-  unlistenNativeDrop?.()
-  window.removeEventListener('dragover', onWindowDragOver)
-  window.removeEventListener('drop', onWindowDrop)
-  store.disposeResources()
-})
+  onBeforeUnmount(() => {
+    disposed = true
+    hideExternalDragOver()
+    unlistenNativeDrop?.()
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('contextmenu', onContextMenu)
+    }
+    window.removeEventListener('keydown', onGlobalKeyDown)
+    window.removeEventListener('dragenter', onTauriWindowDragOver)
+    window.removeEventListener('dragover', onTauriWindowDragOver)
+    window.removeEventListener('dragover', onWindowDragOver)
+    window.removeEventListener('drop', onWindowDrop)
+    window.removeEventListener('blur', onWindowBlur)
+    store.disposeResources()
+  })
+}
 </script>
 
 <template>
-  <div class="app-shell">
+  <UiShowcase v-if="showcaseMode" />
+  <div v-else class="app-shell">
     <TopBar />
 
-    <!-- Slice Error Alert Strip -->
-    <div v-if="store.sliceError" class="alert-strip danger">
-      <div class="alert-left">
-        <AlertTriangle :size="15" />
-        <span>{{ store.sliceError }}</span>
+    <div v-if="globalAlert" class="global-alert" role="alert">
+      <div class="global-alert-copy">
+        <AlertTriangle :size="14" />
+        <span>{{ globalAlert }}</span>
       </div>
       <button
         type="button"
-        class="strip-close"
-        aria-label="关闭切片错误"
-        @click="store.sliceError = null"
+        class="alert-close"
+        aria-label="关闭错误提示"
+        @click="clearGlobalAlert"
       >
         <X :size="14" />
       </button>
@@ -121,25 +223,12 @@ onBeforeUnmount(() => {
 
     <main class="workspace-main">
       <ParamPanel />
-
-      <div
-        class="stage-area"
-        :class="{
-          'is-split': store.workbenchMode === 'preview' && store.previewSubMode === 'split',
-        }"
-      >
-        <!-- Both views stay mounted via v-show (never rebuilt on view switch) -->
-        <section v-show="show2DViewer" class="pane pane-2d">
-          <SliceViewer2D />
-        </section>
-
-        <section v-show="show3DViewport" class="pane pane-3d">
-          <Viewport3D />
-        </section>
-      </div>
-
-      <LayerSlider v-if="store.workbenchMode === 'preview'" />
+      <section class="stage-area">
+        <Viewport3D />
+        <LayerSlider v-if="store.clipPreviewEnabled && store.hasCompletedSlice" />
+      </section>
     </main>
+    <StatusBar />
   </div>
 </template>
 
@@ -150,37 +239,52 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   overflow: hidden;
+  background: var(--bg-canvas);
 }
 
-.alert-strip {
+.global-alert {
   flex-shrink: 0;
+  min-height: 32px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 6px 14px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border-danger);
+  background: var(--status-danger-soft);
+  color: var(--text-primary);
   font-size: 12px;
+  z-index: 25;
 }
 
-.alert-strip.danger {
-  background: rgba(250, 82, 82, 0.16);
-  border-bottom: 1px solid rgba(250, 82, 82, 0.55);
-  color: #ffc9c9;
-}
-
-.alert-left {
+.global-alert-copy {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
-.strip-close {
-  border: none;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
+.global-alert-copy :deep(svg) {
+  flex-shrink: 0;
+  color: var(--status-danger);
+}
+
+.alert-close {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
   display: inline-flex;
-  padding: 2px;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.alert-close:hover {
+  color: var(--text-primary);
+  background: var(--status-danger-hover);
 }
 
 .workspace-main {
@@ -191,26 +295,11 @@ onBeforeUnmount(() => {
 }
 
 .stage-area {
+  position: relative;
   flex: 1;
   min-width: 0;
   min-height: 0;
-  display: flex;
   overflow: hidden;
-}
-
-.pane {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  height: 100%;
-}
-
-.stage-area.is-split .pane-2d {
-  flex: 1.15;
-  border-right: 1px solid var(--border-machined);
-}
-
-.stage-area.is-split .pane-3d {
-  flex: 1;
+  background: var(--bg-canvas);
 }
 </style>

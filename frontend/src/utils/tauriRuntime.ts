@@ -46,3 +46,56 @@ export async function buildApiUrl(pathOrUrl: string): Promise<string> {
   }
   return `${baseUrl}${pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`}`
 }
+
+export async function showCurrentWindow(): Promise<void> {
+  if (!isTauriRuntime()) return
+  const { getCurrentWindow } = await import('@tauri-apps/api/window')
+  await getCurrentWindow().show()
+}
+
+export async function minimizeCurrentWindow(): Promise<void> {
+  if (!isTauriRuntime()) return
+  const { getCurrentWindow } = await import('@tauri-apps/api/window')
+  await getCurrentWindow().minimize()
+}
+
+export async function toggleMaximizeCurrentWindow(): Promise<void> {
+  if (!isTauriRuntime()) return
+  const { getCurrentWindow } = await import('@tauri-apps/api/window')
+  await getCurrentWindow().toggleMaximize()
+}
+
+export async function closeCurrentWindow(): Promise<void> {
+  if (!isTauriRuntime()) return
+  const { getCurrentWindow } = await import('@tauri-apps/api/window')
+  await getCurrentWindow().close()
+}
+
+export async function isCurrentWindowMaximized(): Promise<boolean> {
+  if (!isTauriRuntime()) return false
+  const { getCurrentWindow } = await import('@tauri-apps/api/window')
+  return getCurrentWindow().isMaximized()
+}
+
+export async function onCurrentWindowResized(
+  callback: () => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {}
+  const { getCurrentWindow } = await import('@tauri-apps/api/window')
+  return getCurrentWindow().onResized(() => callback())
+}
+
+export interface TauriDragDropPayload {
+  type: 'enter' | 'over' | 'leave' | 'drop'
+  paths?: string[]
+}
+
+export async function onCurrentWebviewDragDrop(
+  callback: (payload: TauriDragDropPayload) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {}
+  const { getCurrentWebview } = await import('@tauri-apps/api/webview')
+  return getCurrentWebview().onDragDropEvent((event) => {
+    callback(event.payload as TauriDragDropPayload)
+  })
+}

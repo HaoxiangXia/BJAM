@@ -1,494 +1,542 @@
 <script setup lang="ts">
-import {
-  AlignCenterHorizontal,
-  ArrowDownToLine,
-  ChevronLeft,
-  ChevronRight,
-  RotateCcw,
-} from 'lucide-vue-next'
-import { computed, ref } from 'vue'
+import { AlertTriangle, ChevronLeft, ChevronRight } from 'lucide-vue-next'
+import { computed, ref, watch } from 'vue'
 import { useSlicerStore } from '../stores/slicerStore'
 import type { PolarityMode } from '../types/slicer'
+import { DPI_PRESETS } from '../utils/slicing'
 import {
-  BUILD_VOLUME_PRESETS,
-  DPI_PRESETS,
-  SINTERING_IDENTITY,
-  SINTERING_TYPICAL_METAL,
-} from '../utils/slicing'
-import CommitNumberInput from './CommitNumberInput.vue'
+  UiButton,
+  UiJoinedAxisInput,
+  UiNumberInput,
+  UiSection,
+  UiSegmented,
+} from './ui'
+import type { UiAxisCommitPayload, UiAxisField, UiSegmentedOption } from './ui'
 
 const store = useSlicerStore()
-const activeSections = ref(['chamber', 'transform', 'shrinkage', 'slice', 'display'])
+const locked = computed(() => store.slicingInProgress)
 
-const uniformScalePct = computed(() => Math.round(store.transform.uniform_scale * 1000) / 10)
+const dpiOptions: UiSegmentedOption[] = DPI_PRESETS.map((dpi) => ({
+  label: String(dpi),
+  value: dpi,
+}))
 
-function onPresetChange(presetId: string) {
-  const preset = BUILD_VOLUME_PRESETS.find((p) => p.id === presetId)
-  if (preset) {
-    store.applyBuildVolumeDimensions(preset.dimensions)
+const polarityOptions: UiSegmentedOption[] = [
+  { label: '白=喷射', value: 'white_jet' },
+  { label: '黑=喷射', value: 'black_jet' },
+]
+
+const fileFormatLabel = computed(() => {
+  const format = store.uploadedModel?.format?.toLowerCase()
+  if (format === 'step' || format === 'stp') return 'STEP'
+  if (format === 'stl') return 'STL'
+  return ''
+})
+
+function formatMm(value: number): string {
+  const rounded = Math.round(value * 10) / 10
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+}
+
+const dimensionsText = computed(() => {
+  const bounds = store.worldBounds
+  if (!bounds) return '—'
+  return `${formatMm(bounds.size[0])} × ${formatMm(bounds.size[1])} × ${formatMm(bounds.size[2])} mm`
+})
+
+const overflowMessages = computed(() => {
+  const overflows = store.boundsValidation?.overflows ?? []
+  if (overflows.length > 0) {
+    return overflows.map(
+      (overflow) =>
+        `${overflow.axis} 轴溢出 ${overflow.direction === 'min' ? '-' : '+'}${overflow.amountMm.toFixed(2)} mm`,
+    )
+  }
+  return store.serverOutOfBoundsError ? [store.serverOutOfBoundsError] : []
+})
+
+const modelWarnings = computed(() => store.uploadedModel?.warnings ?? [])
+
+const totalLayers = computed(() => {
+  if (!store.uploadedModel) return 0
+  if (store.hasCompletedSlice && !store.sliceDirty) {
+    return store.sliceJob?.total_layers ?? store.sliceEstimates.estimatedLayers
+  }
+  return store.sliceEstimates.estimatedLayers
+})
+
+const uniformScalePct = computed(
+  () => Math.round(store.transform.uniform_scale * 1000) / 10,
+)
+
+const positionAxes = computed<UiAxisField[]>(() => [
+  { key: 'x', prefix: 'X', value: store.transform.position_mm.x, step: 1, precision: 1 },
+  { key: 'y', prefix: 'Y', value: store.transform.position_mm.y, step: 1, precision: 1 },
+  { key: 'z', prefix: 'Z', value: store.transform.position_mm.z, step: 1, precision: 1 },
+])
+
+const rotationAxes = computed<UiAxisField[]>(() => [
+  {
+    key: 'x',
+    prefix: 'X',
+    value: store.transform.rotation_deg.x,
+    min: -360,
+    max: 360,
+    step: 15,
+    suffix: '°',
+  },
+  {
+    key: 'y',
+    prefix: 'Y',
+    value: store.transform.rotation_deg.y,
+    min: -360,
+    max: 360,
+    step: 15,
+    suffix: '°',
+  },
+  {
+    key: 'z',
+    prefix: 'Z',
+    value: store.transform.rotation_deg.z,
+    min: -360,
+    max: 360,
+    step: 15,
+    suffix: '°',
+  },
+])
+
+const buildVolumeAxes = computed<UiAxisField[]>(() => [
+  { key: 'x', prefix: 'X', value: store.buildVolume.x, min: 10, max: 2000, step: 10 },
+  { key: 'y', prefix: 'Y', value: store.buildVolume.y, min: 10, max: 2000, step: 10 },
+  { key: 'z', prefix: 'Z', value: store.buildVolume.z, min: 10, max: 2000, step: 10 },
+])
+
+const shrinkageAxes = computed<UiAxisField[]>(() => [
+  {
+    key: 'x',
+    prefix: 'Sx',
+    value: store.transform.shrinkage.x,
+    min: 0.5,
+    max: 2,
+    step: 0.01,
+    precision: 2,
+  },
+  {
+    key: 'y',
+    prefix: 'Sy',
+    value: store.transform.shrinkage.y,
+    min: 0.5,
+    max: 2,
+    step: 0.01,
+    precision: 2,
+  },
+  {
+    key: 'z',
+    prefix: 'Sz',
+    value: store.transform.shrinkage.z,
+    min: 0.5,
+    max: 2,
+    step: 0.01,
+    precision: 2,
+  },
+])
+
+const layerHeightDraft = ref(store.sliceParams.layer_height_um)
+const layerSliderActive = ref(false)
+
+watch(
+  () => store.sliceParams.layer_height_um,
+  (value) => {
+    if (!layerSliderActive.value) layerHeightDraft.value = value
+  },
+)
+
+const layerRangeStyle = computed(() => {
+  const ratio = (layerHeightDraft.value - 20) / (500 - 20)
+  const pct = Math.max(0, Math.min(100, ratio * 100))
+  return { '--range-progress': `${pct}%` }
+})
+
+function onLayerSliderStart() {
+  if (locked.value) return
+  layerSliderActive.value = true
+}
+
+function onLayerSliderInput(e: Event) {
+  layerHeightDraft.value = Number((e.target as HTMLInputElement).value)
+}
+
+function onLayerSliderKeyDown(e: KeyboardEvent) {
+  if (
+    ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(
+      e.key,
+    )
+  ) {
+    onLayerSliderStart()
   }
 }
 
-function onPolarityChange(val: string | number | boolean | undefined) {
-  if (val === 'white_jet' || val === 'black_jet') {
-    store.setPolarity(val as PolarityMode)
+function commitLayerSlider() {
+  if (!layerSliderActive.value || locked.value) return
+  const next = layerHeightDraft.value
+  layerSliderActive.value = false
+  store.updateSliceParam('layer_height_um', next)
+}
+
+function commitAxis(
+  payload: UiAxisCommitPayload,
+  handler: (axis: 'x' | 'y' | 'z', value: number) => void,
+) {
+  if (payload.key === 'x' || payload.key === 'y' || payload.key === 'z') {
+    handler(payload.key, payload.value)
   }
+}
+
+function setDpi(value: string | number) {
+  if (locked.value) return
+  store.updateSliceParam('dpi', Number(value))
+}
+
+function setPolarity(value: string | number) {
+  if (locked.value) return
+  if (value === 'white_jet' || value === 'black_jet') {
+    store.setPolarity(value as PolarityMode)
+  }
+}
+
+function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
+  if (locked.value) return
+  store.setMirrorAxis(axis, !store.displayOptions[axis])
 }
 </script>
 
 <template>
   <aside class="param-panel" :class="{ collapsed: store.sidebarCollapsed }">
-    <div class="panel-header">
-      <span v-if="!store.sidebarCollapsed" class="panel-title">工艺与排版参数</span>
-      <button
-        type="button"
-        class="collapse-btn"
-        :title="store.sidebarCollapsed ? '展开参数面板' : '折叠参数面板'"
-        @click="store.sidebarCollapsed = !store.sidebarCollapsed"
-      >
-        <ChevronRight v-if="store.sidebarCollapsed" :size="15" />
-        <ChevronLeft v-else :size="15" />
-      </button>
-    </div>
+    <UiButton
+      v-if="store.sidebarCollapsed"
+      variant="icon"
+      class="expand-btn"
+      aria-label="展开参数面板"
+      title="展开参数面板"
+      @click="store.sidebarCollapsed = false"
+    >
+      <ChevronRight :size="15" />
+    </UiButton>
 
-    <div v-show="!store.sidebarCollapsed" class="panel-scroll">
-      <el-collapse v-model="activeSections">
-        <!-- 1. Build Chamber -->
-        <el-collapse-item title="打印缸尺寸 (mm)" name="chamber">
-          <div class="field-row">
-            <span class="field-label">预设</span>
-            <el-select
-              :model-value="store.selectedPresetId"
-              size="small"
-              style="flex: 1"
-              @change="onPresetChange"
+    <div v-else class="panel-scroll">
+      <section class="file-summary">
+        <div class="file-head">
+          <span class="file-name" :title="store.uploadedModel?.filename ?? '未打开模型'">
+            {{ store.uploadedModel?.filename ?? '未打开模型' }}
+          </span>
+          <div class="file-head-meta">
+            <span v-if="fileFormatLabel" class="format-tag">{{ fileFormatLabel }}</span>
+            <UiButton
+              variant="icon"
+              class="collapse-btn"
+              aria-label="折叠参数面板"
+              title="折叠参数面板"
+              @click="store.sidebarCollapsed = true"
             >
-              <el-option
-                v-for="preset in BUILD_VOLUME_PRESETS"
-                :key="preset.id"
-                :label="preset.label"
-                :value="preset.id"
-              />
-              <el-option label="自定义" value="custom" />
-            </el-select>
+              <ChevronLeft :size="14" />
+            </UiButton>
           </div>
-          <div class="grid-3" style="margin-top: 8px">
-            <div class="axis-field">
-              <span class="axis-tag x">X</span>
-              <CommitNumberInput
-                :model-value="store.buildVolume.x"
-                :min="10"
-                :max="2000"
-                :step="10"
-                aria-label="打印缸 X"
-                @commit="(v) => store.setBuildVolume({ x: v })"
-              />
-            </div>
-            <div class="axis-field">
-              <span class="axis-tag y">Y</span>
-              <CommitNumberInput
-                :model-value="store.buildVolume.y"
-                :min="10"
-                :max="2000"
-                :step="10"
-                aria-label="打印缸 Y"
-                @commit="(v) => store.setBuildVolume({ y: v })"
-              />
-            </div>
-            <div class="axis-field">
-              <span class="axis-tag z">Z</span>
-              <CommitNumberInput
-                :model-value="store.buildVolume.z"
-                :min="10"
-                :max="2000"
-                :step="10"
-                aria-label="打印缸 Z"
-                @commit="(v) => store.setBuildVolume({ z: v })"
-              />
-            </div>
-          </div>
-        </el-collapse-item>
+        </div>
+        <div v-if="store.uploadedModel" class="file-dims tabular-nums">
+          {{ dimensionsText }}
+        </div>
 
-        <!-- 2. Model Transform -->
-        <el-collapse-item title="模型排版变换" name="transform">
-          <div v-if="store.boundsValidation?.overflows.length" class="model-diagnostics" role="alert">
-            超出打印缸范围
-            <ul>
-              <li v-for="overflow in store.boundsValidation.overflows" :key="overflow.message">
-                {{ overflow.message }}
-              </li>
-            </ul>
-          </div>
-          <ul v-if="store.uploadedModel?.warnings.length" class="model-diagnostics">
-            <li v-for="warning in store.uploadedModel.warnings" :key="warning">{{ warning }}</li>
-          </ul>
-          <div class="field-label-sub">位置 (mm)</div>
-          <div class="grid-3">
-            <div class="axis-field">
-              <span class="axis-tag x">X</span>
-              <CommitNumberInput
-                :model-value="store.transform.position_mm.x"
-                :step="1"
-                :precision="2"
-                :disabled="!store.uploadedModel"
-                aria-label="位置 X"
-                @commit="(v) => store.setPositionAxis('x', v)"
-              />
-            </div>
-            <div class="axis-field">
-              <span class="axis-tag y">Y</span>
-              <CommitNumberInput
-                :model-value="store.transform.position_mm.y"
-                :step="1"
-                :precision="2"
-                :disabled="!store.uploadedModel"
-                aria-label="位置 Y"
-                @commit="(v) => store.setPositionAxis('y', v)"
-              />
-            </div>
-            <div class="axis-field">
-              <span class="axis-tag z">Z</span>
-              <CommitNumberInput
-                :model-value="store.transform.position_mm.z"
-                :step="1"
-                :precision="2"
-                :disabled="!store.uploadedModel"
-                aria-label="位置 Z"
-                @commit="(v) => store.setPositionAxis('z', v)"
-              />
+        <div v-if="overflowMessages.length" class="warning-box" role="alert">
+          <AlertTriangle :size="14" class="warning-icon" />
+          <div class="warning-copy">
+            <div class="warning-title">模型超出打印缸范围</div>
+            <div v-for="message in overflowMessages" :key="message" class="warning-line mono">
+              {{ message }}
             </div>
           </div>
+        </div>
 
-          <div class="field-label-sub" style="margin-top: 8px">旋转 XYZ (°)</div>
-          <div class="grid-3">
-            <div class="axis-field">
-              <span class="axis-tag x">Rx</span>
-              <CommitNumberInput
-                :model-value="store.transform.rotation_deg.x"
-                :step="15"
-                :precision="2"
-                :disabled="!store.uploadedModel"
-                aria-label="旋转 Rx"
-                @commit="(v) => store.setRotationDeg('x', v)"
-              />
-            </div>
-            <div class="axis-field">
-              <span class="axis-tag y">Ry</span>
-              <CommitNumberInput
-                :model-value="store.transform.rotation_deg.y"
-                :step="15"
-                :precision="2"
-                :disabled="!store.uploadedModel"
-                aria-label="旋转 Ry"
-                @commit="(v) => store.setRotationDeg('y', v)"
-              />
-            </div>
-            <div class="axis-field">
-              <span class="axis-tag z">Rz</span>
-              <CommitNumberInput
-                :model-value="store.transform.rotation_deg.z"
-                :step="15"
-                :precision="2"
-                :disabled="!store.uploadedModel"
-                aria-label="旋转 Rz"
-                @commit="(v) => store.setRotationDeg('z', v)"
-              />
-            </div>
-          </div>
+        <div v-if="modelWarnings.length" class="model-warning">
+          {{ modelWarnings[0] }}
+        </div>
+      </section>
 
-          <div class="field-row" style="margin-top: 8px">
-            <span class="field-label">统一缩放 (%)</span>
-            <CommitNumberInput
-              :model-value="uniformScalePct"
-              :min="1"
-              :max="1000"
-              :step="5"
-              :precision="1"
-              :controls="true"
-              :disabled="!store.uploadedModel"
-              aria-label="统一缩放"
-              style="flex: 1"
-              @commit="(v) => store.setUniformScalePct(v)"
-            />
-          </div>
+      <UiSection title="模型变换">
+        <UiJoinedAxisInput
+          label="位置 (mm)"
+          :axes="positionAxes"
+          :disabled="locked"
+          @commit="(payload) => commitAxis(payload, store.setPositionAxis)"
+        />
+        <UiJoinedAxisInput
+          label="旋转 (°)"
+          :axes="rotationAxes"
+          :disabled="locked"
+          @commit="(payload) => commitAxis(payload, store.setRotationDeg)"
+        />
+        <UiNumberInput
+          label="统一缩放"
+          :model-value="uniformScalePct"
+          unit="%"
+          :min="1"
+          :max="1000"
+          :step="1"
+          :precision="1"
+          :disabled="locked"
+          @commit="(value) => store.setUniformScalePct(value)"
+        />
+      </UiSection>
 
-          <div class="field-row" style="margin-top: 6px">
-            <span class="field-label">底面 Z (mm)</span>
-            <CommitNumberInput
-              :model-value="store.bottomZ"
-              :min="-100"
-              :max="store.buildVolume.z"
-              :step="1"
-              :precision="2"
-              :controls="true"
-              :disabled="!store.uploadedModel"
-              aria-label="底面 Z"
-              style="flex: 1"
-              @commit="(v) => store.setBottomZ(v)"
-            />
-          </div>
+      <UiSection title="打印缸尺寸">
+        <UiJoinedAxisInput
+          label="成型空间 (mm)"
+          :axes="buildVolumeAxes"
+          :disabled="locked"
+          @commit="(payload) => commitAxis(payload, (axis, value) => store.setBuildVolume({ [axis]: value }))"
+        />
+      </UiSection>
 
-          <div class="btn-row" style="margin-top: 8px">
-            <el-button size="small" :disabled="!store.uploadedModel" @click="store.centerXY()">
-              <AlignCenterHorizontal :size="13" class="btn-icon" />
-              水平居中
-            </el-button>
-            <el-button size="small" :disabled="!store.uploadedModel" @click="store.dropToBed()">
-              <ArrowDownToLine :size="13" class="btn-icon" />
-              贴合底面
-            </el-button>
-          </div>
-          <div class="btn-row" style="margin-top: 6px">
-            <el-button size="small" :disabled="!store.uploadedModel" @click="store.resetTransform()">
-              <RotateCcw :size="13" class="btn-icon" />
-              重置姿态
-            </el-button>
-          </div>
-        </el-collapse-item>
+      <UiSection title="切片工艺">
+        <UiNumberInput
+          label="层厚"
+          :model-value="store.sliceParams.layer_height_um"
+          unit="μm"
+          :min="20"
+          :max="500"
+          :step="10"
+          :precision="0"
+          :disabled="locked"
+          @commit="(value) => store.updateSliceParam('layer_height_um', value)"
+        />
+        <input
+          class="layer-range"
+          type="range"
+          min="20"
+          max="500"
+          step="10"
+          :value="layerHeightDraft"
+          :disabled="locked"
+          :style="layerRangeStyle"
+          aria-label="层厚滑块"
+          @pointerdown="onLayerSliderStart"
+          @pointerup="commitLayerSlider"
+          @keydown="onLayerSliderKeyDown"
+          @keyup="commitLayerSlider"
+          @input="onLayerSliderInput"
+          @change="commitLayerSlider"
+        />
 
-        <!-- 3. Sintering Shrinkage Compensation -->
-        <el-collapse-item title="烧结收缩补偿 (世界轴向)" name="shrinkage">
-          <div class="grid-3">
-            <div class="axis-field">
-              <span class="axis-tag x">Sx</span>
-              <CommitNumberInput
-                :model-value="store.transform.shrinkage.x"
-                :min="0.5"
-                :max="2.0"
-                :step="0.01"
-                :precision="2"
-                aria-label="收缩 Sx"
-                @commit="(v) => store.setShrinkageAxis('x', v)"
-              />
-            </div>
-            <div class="axis-field">
-              <span class="axis-tag y">Sy</span>
-              <CommitNumberInput
-                :model-value="store.transform.shrinkage.y"
-                :min="0.5"
-                :max="2.0"
-                :step="0.01"
-                :precision="2"
-                aria-label="收缩 Sy"
-                @commit="(v) => store.setShrinkageAxis('y', v)"
-              />
-            </div>
-            <div class="axis-field">
-              <span class="axis-tag z">Sz</span>
-              <CommitNumberInput
-                :model-value="store.transform.shrinkage.z"
-                :min="0.5"
-                :max="2.0"
-                :step="0.01"
-                :precision="2"
-                aria-label="收缩 Sz"
-                @commit="(v) => store.setShrinkageAxis('z', v)"
-              />
-            </div>
-          </div>
-          <div class="btn-row" style="margin-top: 8px">
-            <el-button size="small" @click="store.applyShrinkagePreset(SINTERING_IDENTITY)">
-              1.00 无补偿
-            </el-button>
-            <el-button size="small" @click="store.applyShrinkagePreset(SINTERING_TYPICAL_METAL)">
-              典型金属 (1.18/1.22)
-            </el-button>
-          </div>
-        </el-collapse-item>
-
-        <!-- 4. Slice Parameters -->
-        <el-collapse-item title="切片工艺参数" name="slice">
-          <div class="field-row">
-            <span class="field-label">层厚 (μm)</span>
-            <CommitNumberInput
-              :model-value="store.sliceParams.layer_height_um"
-              :min="20"
-              :max="500"
-              :step="10"
-              :precision="0"
-              :controls="true"
-              aria-label="层厚"
-              style="flex: 1"
-              @commit="(v) => store.updateSliceParam('layer_height_um', v)"
-            />
-          </div>
-
-          <div class="field-label-sub" style="margin-top: 8px">打印分辨率 (DPI)</div>
-          <div class="dpi-row">
-            <el-button-group size="small">
-              <el-button
-                v-for="dpi in DPI_PRESETS"
-                :key="dpi"
-                :type="store.sliceParams.dpi === dpi ? 'primary' : 'default'"
-                @click="store.updateSliceParam('dpi', dpi)"
-              >
-                {{ dpi }}
-              </el-button>
-            </el-button-group>
-            <CommitNumberInput
+        <div class="control-row">
+          <span class="field-label">分辨率 (DPI)</span>
+          <div class="segmented-wrap">
+            <UiSegmented
               :model-value="store.sliceParams.dpi"
-              :min="50"
-              :max="2400"
-              :step="50"
-              :precision="0"
-              aria-label="自定义 DPI"
-              style="width: 82px"
-              @commit="(v) => store.updateSliceParam('dpi', v)"
+              :options="dpiOptions"
+              :disabled="locked"
+              @update:model-value="setDpi"
             />
           </div>
+        </div>
 
-          <div class="estimate-box mono">
-            <div class="est-line">
-              <span>画布像素</span>
-              <strong>
-                {{ store.sliceEstimates.imageWidthPx }} × {{ store.sliceEstimates.imageHeightPx }} px
-              </strong>
-            </div>
-            <div class="est-line">
-              <span>像素间距</span>
-              <strong>{{ store.sliceEstimates.umPerPx.toFixed(2) }} μm/px</strong>
-            </div>
-            <div class="est-line">
-              <span>预计总层数</span>
-              <strong>{{ store.sliceEstimates.estimatedLayers }} 层</strong>
-            </div>
-            <div v-if="store.sliceDirty" class="est-dirty">参数已变更，待重新切片</div>
-          </div>
-        </el-collapse-item>
+        <UiNumberInput
+          label="切片总数"
+          :model-value="totalLayers"
+          unit="层"
+          readonly
+          :disabled="locked"
+        />
+        <div v-if="store.sliceDirty && store.hasCompletedSlice" class="dirty-note">
+          参数已变更，待重新切片
+        </div>
+      </UiSection>
 
-        <!-- 5. Display Options (Local 0 ms) -->
-        <el-collapse-item title="图像预览选项 (本地 0 ms)" name="display">
-          <div class="field-label-sub">喷射极性</div>
-          <el-radio-group
-            :model-value="store.displayOptions.polarity"
-            size="small"
-            style="width: 100%; margin-bottom: 8px"
-            @update:model-value="onPolarityChange"
-          >
-            <el-radio-button value="white_jet">白 = 喷射</el-radio-button>
-            <el-radio-button value="black_jet">黑 = 喷射</el-radio-button>
-          </el-radio-group>
+      <UiSection title="烧结收缩补偿">
+        <UiJoinedAxisInput
+          label="世界轴向"
+          :axes="shrinkageAxes"
+          :disabled="locked"
+          @commit="(payload) => commitAxis(payload, store.setShrinkageAxis)"
+        />
+      </UiSection>
 
-          <div class="field-label-sub">坐标镜像</div>
-          <div class="mirror-row">
-            <el-checkbox
-              :model-value="store.displayOptions.mirror_x"
-              label="水平翻转 X"
-              size="small"
-              @update:model-value="(v: string | number | boolean) => store.setMirrorAxis('mirror_x', Boolean(v))"
-            />
-            <el-checkbox
-              :model-value="store.displayOptions.mirror_y"
-              label="垂直翻转 Y"
-              size="small"
-              @update:model-value="(v: string | number | boolean) => store.setMirrorAxis('mirror_y', Boolean(v))"
+      <UiSection title="喷射与镜像">
+        <div class="control-row">
+          <span class="field-label">喷射极性</span>
+          <div class="segmented-wrap">
+            <UiSegmented
+              :model-value="store.displayOptions.polarity"
+              :options="polarityOptions"
+              :disabled="locked"
+              @update:model-value="setPolarity"
             />
           </div>
-        </el-collapse-item>
-      </el-collapse>
+        </div>
+        <div class="control-row">
+          <span class="field-label">镜像翻转</span>
+          <div class="mirror-actions">
+            <UiButton
+              variant="toggle"
+              class="mirror-btn"
+              :active="store.displayOptions.mirror_x"
+              :disabled="locked"
+              @click="toggleMirror('mirror_x')"
+            >
+              X 轴镜像
+            </UiButton>
+            <UiButton
+              variant="toggle"
+              class="mirror-btn"
+              :active="store.displayOptions.mirror_y"
+              :disabled="locked"
+              @click="toggleMirror('mirror_y')"
+            >
+              Y 轴镜像
+            </UiButton>
+          </div>
+        </div>
+      </UiSection>
     </div>
   </aside>
 </template>
 
 <style scoped>
-.model-diagnostics {
-  margin: 0 0 8px;
-  color: #ffd8a8;
-  font-size: 12px;
-}
-
-.model-diagnostics ul {
-  margin: 0;
-  padding-left: 16px;
-}
-
 .param-panel {
-  width: 320px;
+  position: relative;
+  width: var(--sidebar-width);
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-panel);
-  border-right: 1px solid var(--border-machined);
-  transition: width 0.18s ease;
   overflow: hidden;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-shell);
 }
 
 .param-panel.collapsed {
   width: 36px;
 }
 
-.panel-header {
-  height: 36px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 8px 0 12px;
-  border-bottom: 1px solid var(--border-machined);
-  background: var(--bg-chassis);
-}
-
-.param-panel.collapsed .panel-header {
-  justify-content: center;
-  padding: 0;
-}
-
-.panel-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.collapse-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border: 1px solid var(--border-machined);
-  border-radius: 4px;
-  background: var(--bg-panel);
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-
-.collapse-btn:hover {
-  color: var(--text-primary);
-  border-color: var(--accent-primary);
-}
-
 .panel-scroll {
   flex: 1;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow-y: auto;
-  padding: 6px 10px 14px;
+  padding: 0;
+  scrollbar-width: none;
 }
 
-:deep(.el-collapse) {
-  border-top: none;
-  border-bottom: none;
+.panel-scroll::-webkit-scrollbar {
+  display: none;
 }
 
-:deep(.el-collapse-item__header) {
-  height: 34px;
-  line-height: 34px;
-  font-size: 12px;
-  font-weight: 600;
+.expand-btn {
+  width: 26px;
+  min-width: 26px;
+  height: 30px;
+  margin: 10px auto 0;
+  border-color: var(--border-control);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+}
+
+.file-summary {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.file-head {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--text-primary);
-  background: transparent;
-  border-bottom-color: var(--border-machined);
+  font-size: var(--font-size-section);
+  font-weight: 600;
 }
 
-:deep(.el-collapse-item__wrap) {
-  background: transparent;
-  border-bottom-color: var(--border-machined);
+.file-head-meta {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
-:deep(.el-collapse-item__content) {
-  padding: 8px 2px 12px;
+.format-tag {
+  padding: 2px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.4;
+  letter-spacing: 0.03em;
 }
 
-.field-row {
+.collapse-btn {
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--text-muted);
+}
+
+.file-dims {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-caption);
+}
+
+.warning-box {
+  margin-top: 8px;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 8px;
+  border: 1px solid var(--border-danger);
+  border-radius: var(--radius-sm);
+  background: var(--status-danger-soft);
+}
+
+.warning-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--status-danger);
+}
+
+.warning-copy {
+  min-width: 0;
+}
+
+.warning-title {
+  color: var(--text-primary);
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+}
+
+.warning-line {
+  margin-top: 2px;
+  color: var(--status-danger);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.model-warning {
+  margin-top: 6px;
+  color: var(--status-warning);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.control-row {
+  min-height: var(--control-height);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -496,101 +544,88 @@ function onPolarityChange(val: string | number | boolean | undefined) {
 }
 
 .field-label {
-  font-size: 12px;
-  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.field-label-sub {
-  font-size: 11px;
-  color: var(--text-muted);
-  margin-bottom: 4px;
-}
-
-.grid-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.axis-field {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.axis-tag {
-  font-size: 11px;
-  font-weight: 700;
-  width: 16px;
-  text-align: center;
-  flex-shrink: 0;
-}
-
-.axis-tag.x {
-  color: #fa5252;
-}
-
-.axis-tag.y {
-  color: #40c057;
-}
-
-.axis-tag.z {
-  color: #339af0;
-}
-
-.btn-row {
-  display: flex;
-  gap: 6px;
-}
-
-.btn-row > :deep(.el-button) {
-  flex: 1;
-  margin-left: 0;
-}
-
-.btn-icon {
-  margin-right: 4px;
-}
-
-.dpi-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.estimate-box {
-  margin-top: 10px;
-  padding: 8px;
-  border-radius: 4px;
-  background: var(--bg-well);
-  border: 1px solid var(--border-machined);
-  font-size: 11px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.est-line {
-  display: flex;
-  justify-content: space-between;
   color: var(--text-secondary);
+  font-size: var(--font-size-body);
 }
 
-.est-line strong {
-  color: var(--text-primary);
+.segmented-wrap {
+  flex: 0 0 132px;
+  width: 132px;
 }
 
-.est-dirty {
-  margin-top: 2px;
-  color: var(--accent-warning);
-  font-weight: 600;
+.segmented-wrap :deep(.ui-segmented) {
+  width: 100%;
 }
 
-.mirror-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
+.mirror-actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  gap: 6px;
+}
+
+.mirror-btn {
+  padding: 0 7px;
+  font-size: var(--font-size-caption);
+}
+
+.layer-range {
+  width: 100%;
+  height: 14px;
+  margin: -2px 0 0;
+  appearance: none;
+  background: transparent;
+}
+
+.layer-range::-webkit-slider-runnable-track {
+  height: 2px;
+  border-radius: var(--radius-xs);
+  background: linear-gradient(
+    to right,
+    var(--accent-primary) 0 var(--range-progress),
+    var(--border-control) var(--range-progress) 100%
+  );
+}
+
+.layer-range::-webkit-slider-thumb {
+  width: 10px;
+  height: 10px;
+  margin-top: -4px;
+  appearance: none;
+  border: 2px solid var(--accent-primary);
+  border-radius: var(--radius-xs);
+  background: var(--bg-card);
+}
+
+.layer-range::-moz-range-track {
+  height: 2px;
+  border-radius: var(--radius-xs);
+  background: var(--border-control);
+}
+
+.layer-range::-moz-range-progress {
+  height: 2px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-primary);
+}
+
+.layer-range::-moz-range-thumb {
+  width: 7px;
+  height: 7px;
+  border: 2px solid var(--accent-primary);
+  border-radius: var(--radius-xs);
+  background: var(--bg-card);
+}
+
+.layer-range:disabled {
+  opacity: 0.45;
+}
+
+.dirty-note {
+  color: var(--status-warning);
+  font-size: 10px;
 }
 </style>

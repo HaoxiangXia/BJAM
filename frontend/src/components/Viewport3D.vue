@@ -1,17 +1,23 @@
 <script setup lang="ts">
 import {
+  AlignCenterHorizontal,
   AlertCircle,
+  ArrowDownToLine,
   Box,
-  Compass,
+  Eye,
+  EyeOff,
   FlipVertical2,
-  Move,
-  RotateCw,
+  Focus,
+  Layers3,
+  MousePointer2,
+  Move3d,
+  Rotate3d,
   Upload,
   X,
 } from 'lucide-vue-next'
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { fetchModelGlbBuffer } from '../api/client'
 import { useSlicerStore } from '../stores/slicerStore'
 import { LayOnFaceOverlay } from '../three/LayOnFaceOverlay'
@@ -20,6 +26,7 @@ import { disposeObjectHierarchy, SceneManager } from '../three/SceneManager'
 import { SliceClipPreview } from '../three/SliceClipPreview'
 import type { CameraViewPreset, GizmoMode } from '../types/slicer'
 import { isTauriRuntime } from '../utils/tauriRuntime'
+import { UiButton } from './ui'
 
 const store = useSlicerStore()
 
@@ -30,6 +37,8 @@ const meshLoading = ref(false)
 const meshLoadError = ref<string | null>(null)
 const hoveredFaceArea = ref<number | null>(null)
 const hoveredFaceId = ref<number | null>(null)
+const projectionMode = ref<'perspective' | 'orthographic'>('perspective')
+const wireframeEnabled = ref(false)
 
 let sceneMgr: SceneManager | null = null
 let modelRig: ModelRig | null = null
@@ -42,7 +51,7 @@ let glbAbortController: AbortController | null = null
 let pointerDownPos: { x: number; y: number } | null = null
 
 const isPreviewSliceActive = computed(
-  () => store.workbenchMode === 'preview' && store.hasCompletedSlice,
+  () => store.clipPreviewEnabled && store.hasCompletedSlice,
 )
 
 const sliceRasterSize = computed(() => {
@@ -53,9 +62,16 @@ const sliceRasterSize = computed(() => {
   }
 })
 
-const is3DVisible = computed(
-  () => store.workbenchMode === 'prepare' || store.previewSubMode !== '2d',
+const auxiliaryActive = computed(() =>
+  isPreviewSliceActive.value ? store.displayOptions.ghost_enabled : wireframeEnabled.value,
 )
+
+const auxiliaryTitle = computed(() => {
+  if (isPreviewSliceActive.value) {
+    return store.displayOptions.ghost_enabled ? '关闭幽灵轮廓' : '开启幽灵轮廓'
+  }
+  return wireframeEnabled.value ? '关闭线框显示' : '开启线框显示'
+})
 
 function cancelGizmoDrag() {
   if (!sceneMgr) return
@@ -91,7 +107,7 @@ function updateGizmoState() {
 
   if (
     !modelRig.hasModel() ||
-    store.workbenchMode !== 'prepare' ||
+    store.clipPreviewEnabled ||
     store.layOnFaceActive ||
     store.gizmoMode === 'view'
   ) {
@@ -132,7 +148,7 @@ function updateSliceClipState() {
 function syncRigFromStore() {
   if (!modelRig) return
   if (!isGizmoDragging) modelRig.applyTransform(store.viewTransform)
-  modelRig.setOutOfBounds(!isPreviewSliceActive.value && store.isOutOfBounds)
+  modelRig.setOutOfBounds(!isPreviewSliceActive.value && store.boundsBlocked)
   sceneMgr?.requestRender()
 }
 
@@ -175,6 +191,7 @@ async function loadGlbModel(revision: number) {
       modelRig.setModelObject(null)
       throw new Error('模型网格没有顶点')
     }
+    modelRig.setWireframe(wireframeEnabled.value)
     store.onPreviewMeshLoaded(vertices, revision)
     layOnFaceOverlay.setCandidateFaces(model.candidate_faces)
     layOnFaceOverlay.setActive(store.layOnFaceActive)
@@ -184,7 +201,7 @@ async function loadGlbModel(revision: number) {
     sceneMgr?.requestRender()
   } catch (err) {
     if (controller.signal.aborted || revision !== store.loadRevision) return
-    meshLoadError.value = `GLB 预览加载失败。${err instanceof Error ? err.message : ''}`
+    meshLoadError.value = `模型预览加载失败。${err instanceof Error ? err.message : ''}`
   } finally {
     if (glbAbortController === controller) {
       meshLoading.value = false
@@ -194,6 +211,21 @@ async function loadGlbModel(revision: number) {
 
 function setCameraView(preset: CameraViewPreset) {
   sceneMgr?.setCameraView(preset, store.viewBedSize)
+}
+
+function toggleProjection() {
+  if (!sceneMgr) return
+  projectionMode.value = sceneMgr.toggleProjectionMode()
+}
+
+function toggleAuxiliaryDisplay() {
+  if (isPreviewSliceActive.value) {
+    store.setGhostEnabled(!store.displayOptions.ghost_enabled)
+    return
+  }
+  wireframeEnabled.value = !wireframeEnabled.value
+  modelRig?.setWireframe(wireframeEnabled.value)
+  sceneMgr?.requestRender()
 }
 
 function getPointerNdc(e: PointerEvent): THREE.Vector2 | null {
@@ -270,7 +302,7 @@ function handleKeyDown(e: KeyboardEvent) {
   ) {
     return
   }
-  if (!store.uploadedModel || store.workbenchMode !== 'prepare') return
+  if (!store.uploadedModel) return
 
   if (e.key === 'Escape') {
     if (isGizmoDragging || sceneMgr?.transformControls.dragging) {
@@ -280,7 +312,9 @@ function handleKeyDown(e: KeyboardEvent) {
     }
     if (store.layOnFaceActive) {
       store.toggleLayOnFace(false)
-    } else {
+    } else if (store.clipPreviewEnabled) {
+      store.setClipPreviewEnabled(false)
+    } else if (store.gizmoMode !== 'view') {
       store.setGizmoMode('view')
     }
   } else if (e.key === 'f' || e.key === 'F') {
@@ -290,6 +324,11 @@ function handleKeyDown(e: KeyboardEvent) {
     store.setGizmoMode('translate')
   } else if (e.key === 'r' || e.key === 'R') {
     store.setGizmoMode('rotate')
+  } else if (e.key === 'p' || e.key === 'P') {
+    if (store.hasCompletedSlice) {
+      e.preventDefault()
+      store.toggleClipPreview()
+    }
   }
 }
 
@@ -361,7 +400,6 @@ onMounted(() => {
       return
     }
 
-    // Re-entrant dragging=false fired during cancelGizmoDrag() must never commit or drop
     if (isCancellingGizmo || !isGizmoDragging) {
       isGizmoDragging = false
       activeGizmoDragMode = null
@@ -401,7 +439,7 @@ onMounted(() => {
   if (store.uploadedModel?.preview_mesh_url) {
     void loadGlbModel(store.loadRevision)
   }
-  sceneMgr.setActive(is3DVisible.value)
+  sceneMgr.setActive(true)
 })
 
 onBeforeUnmount(() => {
@@ -449,7 +487,7 @@ watch(
     store.viewTransform.shrinkage.x,
     store.viewTransform.shrinkage.y,
     store.viewTransform.shrinkage.z,
-    store.isOutOfBounds,
+    store.boundsBlocked,
     isPreviewSliceActive.value,
   ],
   () => {
@@ -458,9 +496,9 @@ watch(
 )
 
 watch(
-  () => [store.workbenchMode, store.gizmoMode, store.layOnFaceActive],
+  () => [store.gizmoMode, store.layOnFaceActive, store.clipPreviewEnabled],
   () => {
-    layOnFaceOverlay?.setActive(store.layOnFaceActive && store.workbenchMode === 'prepare')
+    layOnFaceOverlay?.setActive(store.layOnFaceActive)
     if (!store.layOnFaceActive) {
       hoveredFaceId.value = null
       hoveredFaceArea.value = null
@@ -471,14 +509,9 @@ watch(
   },
 )
 
-watch(is3DVisible, async (visible) => {
-  if (!sceneMgr) return
-  if (!visible) {
-    sceneMgr.setActive(false)
-  } else {
-    await nextTick()
-    sceneMgr?.setActive(true)
-  }
+watch(wireframeEnabled, (enabled) => {
+  modelRig?.setWireframe(enabled)
+  sceneMgr?.requestRender()
 })
 
 watch(
@@ -515,140 +548,211 @@ watch(
       @change="onFilePicked"
     />
 
-    <!-- Top-left Toolbar -->
-    <div class="vp-toolbar">
-      <div
-        v-if="store.workbenchMode === 'prepare'"
-        class="vp-btn-group"
-        role="group"
-        aria-label="交互手柄模式"
+    <div class="hud-toolbar" role="toolbar" aria-label="视口工具栏">
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :active="
+          store.gizmoMode === 'view' &&
+          !store.layOnFaceActive &&
+          !store.clipPreviewEnabled
+        "
+        :disabled="!store.uploadedModel || store.slicingInProgress"
+        title="选择 (Esc)"
+        aria-label="选择"
+        @click="store.setGizmoMode('view')"
       >
-        <button
-          type="button"
-          class="vp-btn"
-          :class="{ active: store.gizmoMode === 'view' && !store.layOnFaceActive }"
-          :disabled="!store.uploadedModel"
-          @click="store.setGizmoMode('view')"
-        >
-          <Compass :size="14" />
-          <span>观察</span>
-          <kbd>Esc</kbd>
-        </button>
-        <button
-          type="button"
-          class="vp-btn"
-          :class="{ active: store.gizmoMode === 'translate' && !store.layOnFaceActive }"
-          :disabled="!store.uploadedModel"
-          @click="store.setGizmoMode('translate')"
-        >
-          <Move :size="14" />
-          <span>平移</span>
-          <kbd>G</kbd>
-        </button>
-        <button
-          type="button"
-          class="vp-btn"
-          :class="{ active: store.gizmoMode === 'rotate' && !store.layOnFaceActive }"
-          :disabled="!store.uploadedModel"
-          @click="store.setGizmoMode('rotate')"
-        >
-          <RotateCw :size="14" />
-          <span>旋转</span>
-          <kbd>R</kbd>
-        </button>
-        <button
-          type="button"
-          class="vp-btn"
-          :class="{ active: store.layOnFaceActive }"
-          :disabled="!store.uploadedModel"
-          @click="store.toggleLayOnFace()"
-        >
-          <FlipVertical2 :size="14" />
-          <span>底面</span>
-          <kbd>F</kbd>
-        </button>
-      </div>
+        <MousePointer2 :size="16" />
+      </UiButton>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :active="
+          store.gizmoMode === 'translate' &&
+          !store.layOnFaceActive &&
+          !store.clipPreviewEnabled
+        "
+        :disabled="!store.uploadedModel || store.slicingInProgress"
+        title="移动 (G)"
+        aria-label="移动"
+        @click="store.setGizmoMode('translate')"
+      >
+        <Move3d :size="16" />
+      </UiButton>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :active="
+          store.gizmoMode === 'rotate' &&
+          !store.layOnFaceActive &&
+          !store.clipPreviewEnabled
+        "
+        :disabled="!store.uploadedModel || store.slicingInProgress"
+        title="旋转 (R)"
+        aria-label="旋转"
+        @click="store.setGizmoMode('rotate')"
+      >
+        <Rotate3d :size="16" />
+      </UiButton>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :active="store.layOnFaceActive"
+        :disabled="!store.uploadedModel || store.slicingInProgress"
+        title="选择底面 (F)"
+        aria-label="选择底面"
+        @click="store.toggleLayOnFace()"
+      >
+        <FlipVertical2 :size="16" />
+      </UiButton>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :disabled="!store.uploadedModel || store.slicingInProgress"
+        title="水平居中"
+        aria-label="水平居中"
+        @click="store.centerXY()"
+      >
+        <AlignCenterHorizontal :size="16" />
+      </UiButton>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :disabled="!store.uploadedModel || store.slicingInProgress"
+        title="贴合底面"
+        aria-label="贴合底面"
+        @click="store.dropToBed()"
+      >
+        <ArrowDownToLine :size="16" />
+      </UiButton>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :active="store.clipPreviewEnabled"
+        :disabled="!store.hasCompletedSlice"
+        :title="store.hasCompletedSlice ? '剖切预览 (P)' : '完成切片后可预览'"
+        aria-label="剖切预览"
+        @click="store.toggleClipPreview()"
+      >
+        <Layers3 :size="16" />
+      </UiButton>
 
-      <div class="vp-btn-group" role="group" aria-label="快捷视角">
-        <button type="button" class="vp-btn" @click="setCameraView('iso')">等轴测</button>
-        <button type="button" class="vp-btn" @click="setCameraView('top')">顶视</button>
-        <button type="button" class="vp-btn" @click="setCameraView('front')">前视</button>
-        <button type="button" class="vp-btn" @click="setCameraView('right')">右视</button>
-      </div>
+      <span class="toolbar-divider" />
 
-      <div v-if="isPreviewSliceActive" class="vp-btn-group ghost-toggle">
-        <label class="ghost-label">
-          <input
-            type="checkbox"
-            :checked="store.displayOptions.ghost_enabled"
-            @change="(e) => store.setGhostEnabled((e.target as HTMLInputElement).checked)"
-          />
-          <span>顶部幽灵轮廓</span>
-        </label>
-        <span v-if="store.currentLayerZMm !== null" class="slice-z-badge mono">
-          Z = {{ store.currentLayerZMm.toFixed(3) }} mm
-        </span>
-        <span v-if="store.layerDownsampled" role="status">3D 已降采样，2D 保留原图</span>
-      </div>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        title="重置视角 / 适配视图"
+        aria-label="重置视角"
+        @click="setCameraView('iso')"
+      >
+        <Focus :size="16" />
+      </UiButton>
     </div>
 
-    <!-- Lay-on-Face Prompt Banner -->
-    <div v-if="store.layOnFaceActive && store.workbenchMode === 'prepare'" class="lay-face-banner">
-      <span>选择底面模式：点击模型表面高亮候选平面即可垂直贴底（Esc 退出）</span>
-      <span v-if="hoveredFaceArea !== null" class="mono area-tag">
-        候选面面积 {{ hoveredFaceArea.toFixed(1) }} mm²
+    <div v-if="store.layOnFaceActive" class="lay-face-banner">
+      <FlipVertical2 :size="14" />
+      <span>选择底面：点击高亮候选平面，Esc 退出</span>
+      <span v-if="hoveredFaceArea !== null" class="area-tag mono">
+        {{ hoveredFaceArea.toFixed(1) }} mm²
       </span>
     </div>
 
-    <!-- Bottom-left Axis Legend & Transformed Bounds Readout -->
-    <div class="vp-hud-bottom">
-      <div class="axis-legend">
-        <span class="axis-tag"><i class="dot dot-x"></i>X 宽</span>
-        <span class="axis-tag"><i class="dot dot-y"></i>Y 深</span>
-        <span class="axis-tag"><i class="dot dot-z"></i>Z 高</span>
-        <span class="grid-tag">网格 10 mm</span>
-      </div>
-      <div v-if="store.viewBounds" class="bounds-readout mono">
-        包络 {{ store.viewBounds.size[0].toFixed(2) }} ×
-        {{ store.viewBounds.size[1].toFixed(2) }} × {{ store.viewBounds.size[2].toFixed(2) }} mm
-      </div>
-    </div>
+    <div class="view-cube-wrap">
+      <svg class="view-cube" viewBox="0 0 96 80" aria-label="视角切换">
+        <g
+          class="cube-face"
+          role="button"
+          tabindex="0"
+          aria-label="顶视图"
+          @click="setCameraView('top')"
+          @keydown.enter="setCameraView('top')"
+        >
+          <polygon points="48,6 78,22 48,38 18,22" />
+          <text x="48" y="25">顶</text>
+        </g>
+        <g
+          class="cube-face"
+          role="button"
+          tabindex="0"
+          aria-label="前视图"
+          @click="setCameraView('front')"
+          @keydown.enter="setCameraView('front')"
+        >
+          <polygon points="18,22 48,38 48,72 18,56" />
+          <text x="33" y="52">前</text>
+        </g>
+        <g
+          class="cube-face"
+          role="button"
+          tabindex="0"
+          aria-label="右视图"
+          @click="setCameraView('right')"
+          @keydown.enter="setCameraView('right')"
+        >
+          <polygon points="48,38 78,22 78,56 48,72" />
+          <text x="63" y="52">右</text>
+        </g>
+      </svg>
 
-    <!-- Empty State Dropzone -->
-    <div
-      v-if="!store.uploadedModel && !store.uploadState.uploading"
-      class="empty-dropzone"
-      @click="triggerFilePicker"
-    >
-      <div class="empty-card">
-        <div class="empty-icon">
-          <Box :size="28" :stroke-width="1.5" />
-        </div>
-        <div class="empty-title">拖入或点击导入 3D CAD 模型</div>
-        <div class="empty-desc">
-          支持 <code>.stl</code>（ASCII / Binary）与 <code>.step</code> / <code>.stp</code> 实体，单文件上限 200 MB
-        </div>
-        <button type="button" class="empty-cta">
-          <Upload :size="15" />
-          选择模型文件
+      <div class="view-actions">
+        <button
+          type="button"
+          class="view-action-btn"
+          :title="projectionMode === 'perspective' ? '切换为正交视图' : '切换为透视视图'"
+          :aria-label="projectionMode === 'perspective' ? '切换为正交视图' : '切换为透视视图'"
+          @click="toggleProjection"
+        >
+          <Box :size="13" />
+        </button>
+        <button
+          type="button"
+          class="view-action-btn"
+          title="居中适配"
+          aria-label="居中适配"
+          @click="setCameraView('iso')"
+        >
+          <Focus :size="13" />
+        </button>
+        <button
+          type="button"
+          class="view-action-btn"
+          :title="auxiliaryTitle"
+          :aria-label="auxiliaryTitle"
+          @click="toggleAuxiliaryDisplay"
+        >
+          <Eye v-if="auxiliaryActive" :size="13" />
+          <EyeOff v-else :size="13" />
         </button>
       </div>
     </div>
 
-    <!-- Drag Over Overlay -->
+    <div
+      v-if="!store.uploadedModel && !store.uploadState.uploading"
+      class="empty-dropzone"
+      role="button"
+      tabindex="0"
+      @click="triggerFilePicker"
+      @keydown.enter="triggerFilePicker"
+    >
+      <div class="empty-guide">
+        <Upload :size="18" />
+        <span>拖入 .STL / .STEP 文件或点击左上角打开</span>
+      </div>
+    </div>
+
     <div v-if="isDragOver || store.externalDragOver" class="drag-overlay">
       <div class="drag-overlay-box">
-        <Upload :size="28" />
+        <Upload :size="24" />
         <span>松开鼠标立即打开模型</span>
       </div>
     </div>
 
-    <!-- Upload / Mesh Loading Progress -->
     <div v-if="store.uploadState.uploading || meshLoading" class="loading-overlay">
       <div class="loading-card">
         <div class="loading-header">
           <span>
-            {{ store.uploadState.uploading ? store.uploadState.stageText : '正在加载 GLB 预览网格...' }}
+            {{ store.uploadState.uploading ? store.uploadState.stageText : '正在加载模型预览...' }}
           </span>
           <span v-if="store.uploadState.uploading" class="mono">
             {{ store.uploadState.progressPct }}%
@@ -666,22 +770,16 @@ watch(
       </div>
     </div>
 
-    <!-- Non-blocking Error Toast -->
-    <div v-if="store.uploadState.error || meshLoadError" class="vp-error-toast" role="alert">
-      <AlertCircle :size="16" class="err-icon" />
-      <span class="err-text">{{ store.uploadState.error || meshLoadError }}</span>
+    <div v-if="meshLoadError" class="vp-error-toast" role="alert">
+      <AlertCircle :size="15" class="err-icon" />
+      <span class="err-text">{{ meshLoadError }}</span>
       <button
         type="button"
         class="err-close"
         aria-label="关闭错误提示"
-        @click="
-          () => {
-            meshLoadError = null
-            store.clearUploadError()
-          }
-        "
+        @click="meshLoadError = null"
       >
-        <X :size="14" />
+        <X :size="13" />
       </button>
     </div>
   </div>
@@ -692,251 +790,189 @@ watch(
   position: relative;
   width: 100%;
   height: 100%;
-  background: var(--bg-well);
   overflow: hidden;
+  background: var(--bg-canvas);
   user-select: none;
 }
 
+.viewport-3d :deep(canvas) {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .viewport-3d.pick-cursor :deep(canvas) {
-  cursor: pointer;
+  cursor: crosshair;
 }
 
-.sr-only {
+.hud-toolbar {
   position: absolute;
+  top: 16px;
+  left: 50%;
+  z-index: 14;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  transform: translateX(-50%);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-hud);
+  box-shadow: var(--shadow-hud);
+  backdrop-filter: blur(12px);
+}
+
+.viewport-3d .hud-icon-btn {
+  width: 30px;
+  min-width: 30px;
+  height: 30px;
+  padding: 0;
+}
+
+.toolbar-divider {
   width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-}
-
-.vp-toolbar {
-  position: absolute;
-  top: 12px;
-  left: 12px;
-  z-index: 10;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.vp-btn-group {
-  display: inline-flex;
-  align-items: center;
-  background: rgba(23, 27, 33, 0.9);
-  border: 1px solid var(--border-machined);
-  border-radius: 4px;
-  backdrop-filter: blur(8px);
-  overflow: hidden;
-}
-
-.vp-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 9px;
-  border: none;
-  border-right: 1px solid var(--border-machined);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-  transition: background 0.15s, color 0.15s;
-}
-
-.vp-btn:last-child {
-  border-right: none;
-}
-
-.vp-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--text-primary);
-}
-
-.vp-btn.active {
-  background: rgba(34, 184, 207, 0.22);
-  color: var(--accent-primary);
-}
-
-.vp-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.vp-btn kbd {
-  padding: 1px 4px;
-  border-radius: 3px;
-  background: rgba(0, 0, 0, 0.35);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  font-size: 10px;
-  font-family: var(--font-mono);
-  color: var(--text-muted);
-}
-
-.ghost-toggle {
-  padding: 4px 10px;
-  gap: 10px;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.ghost-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-}
-
-.slice-z-badge {
-  color: var(--accent-primary);
-  font-size: 11px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--border-subtle);
 }
 
 .lay-face-banner {
   position: absolute;
-  top: 52px;
-  left: 12px;
-  z-index: 10;
+  top: 16px;
+  left: 16px;
+  z-index: 13;
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding: 6px 12px;
-  border-radius: 4px;
-  background: rgba(245, 159, 0, 0.18);
-  border: 1px solid rgba(245, 159, 0, 0.55);
-  color: #ffd8a8;
-  font-size: 12px;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-hud);
+  box-shadow: var(--shadow-hud);
+  backdrop-filter: blur(12px);
+  color: var(--text-primary);
+  font-size: 11px;
+}
+
+.lay-face-banner :deep(svg) {
+  color: var(--accent-primary);
 }
 
 .area-tag {
-  padding: 1px 6px;
-  border-radius: 3px;
-  background: rgba(0, 0, 0, 0.35);
-  color: #fff;
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  color: var(--accent-primary);
+  font-size: 10px;
 }
 
-.vp-hud-bottom {
+.view-cube-wrap {
   position: absolute;
-  bottom: 12px;
-  left: 12px;
-  z-index: 10;
+  top: 16px;
+  right: 16px;
+  z-index: 13;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
+}
+
+.view-cube {
+  width: 78px;
+  height: 66px;
+  filter: drop-shadow(var(--shadow-cube));
+}
+
+.cube-face {
+  outline: none;
+}
+
+.cube-face polygon {
+  fill: var(--bg-hud);
+  stroke: var(--border-control);
+  stroke-width: 1;
+  transition: fill 80ms ease, stroke 80ms ease;
+}
+
+.cube-face:hover polygon,
+.cube-face:focus polygon {
+  fill: var(--bg-hover);
+  stroke: var(--border-focus);
+}
+
+.cube-face text {
+  fill: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  text-anchor: middle;
   pointer-events: none;
 }
 
-.axis-legend,
-.bounds-readout {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 5px 10px;
-  background: rgba(17, 20, 24, 0.85);
-  border: 1px solid var(--border-machined);
-  border-radius: 4px;
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.axis-tag {
-  display: inline-flex;
-  align-items: center;
+.view-actions {
+  display: flex;
   gap: 4px;
 }
 
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  display: inline-block;
+.view-action-btn {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-hud);
+  color: var(--text-secondary);
+  backdrop-filter: blur(12px);
 }
 
-.dot-x {
-  background: #fa5252;
-}
-
-.dot-y {
-  background: #40c057;
-}
-
-.dot-z {
-  background: #339af0;
-}
-
-.grid-tag {
-  color: var(--text-muted);
+.view-action-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
 }
 
 .empty-dropzone {
   position: absolute;
   inset: 0;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 5;
-  cursor: pointer;
 }
 
-.empty-card {
-  width: 340px;
-  padding: 24px 20px;
-  border-radius: 6px;
-  background: rgba(23, 27, 33, 0.88);
-  border: 1px dashed #3d4859;
-  text-align: center;
-  backdrop-filter: blur(8px);
-  transition: border-color 0.2s, transform 0.15s;
-}
-
-.empty-dropzone:hover .empty-card {
-  border-color: var(--accent-primary);
-}
-
-.empty-icon {
-  display: inline-flex;
-  padding: 10px;
-  border-radius: 8px;
-  background: rgba(34, 184, 207, 0.12);
-  color: var(--accent-primary);
-  margin-bottom: 10px;
-}
-
-.empty-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text-primary);
-  margin-bottom: 6px;
-}
-
-.empty-desc {
-  font-size: 12px;
-  color: var(--text-muted);
-  line-height: 1.5;
-  margin-bottom: 14px;
-}
-
-.empty-cta {
+.empty-guide {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 7px 14px;
-  border: none;
-  border-radius: 4px;
-  background: var(--accent-primary);
-  color: #081014;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
+  gap: 10px;
+  padding: 16px 22px;
+  border: 1px dashed var(--border-control);
+  border-radius: var(--radius-md);
+  background: var(--bg-hud);
+  backdrop-filter: blur(12px);
+  color: var(--text-secondary);
+  font-size: 13px;
+  transition: border-color 80ms ease, color 80ms ease;
+}
+
+.empty-guide :deep(svg) {
+  color: var(--accent-primary);
+}
+
+.empty-dropzone:hover .empty-guide,
+.empty-dropzone:focus-visible .empty-guide {
+  border-color: var(--border-focus);
+  color: var(--text-primary);
 }
 
 .drag-overlay {
   position: absolute;
   inset: 0;
-  z-index: 30;
-  background: rgba(12, 14, 18, 0.78);
+  z-index: 40;
   display: flex;
   align-items: center;
   justify-content: center;
+  background: var(--overlay-backdrop);
   pointer-events: none;
 }
 
@@ -944,89 +980,85 @@ watch(
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
-  padding: 28px 40px;
-  border-radius: 8px;
-  border: 2px dashed var(--accent-primary);
-  background: rgba(23, 27, 33, 0.94);
+  gap: 9px;
+  padding: 22px 32px;
+  border: 1px dashed var(--accent-primary);
+  border-radius: var(--radius-md);
+  background: var(--bg-hud);
+  color: var(--text-primary);
+  font-size: 13px;
+  backdrop-filter: blur(12px);
+}
+
+.drag-overlay-box :deep(svg) {
   color: var(--accent-primary);
-  font-size: 14px;
-  font-weight: 600;
 }
 
 .loading-overlay {
   position: absolute;
   inset: 0;
-  z-index: 25;
-  background: rgba(12, 14, 18, 0.65);
+  z-index: 35;
   display: flex;
   align-items: center;
   justify-content: center;
+  background: var(--overlay-backdrop);
 }
 
 .loading-card {
   width: 300px;
   padding: 14px 16px;
-  border-radius: 6px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border-machined);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-hud);
 }
 
 .loading-header {
   display: flex;
   justify-content: space-between;
-  font-size: 12px;
+  gap: 10px;
+  margin-bottom: 9px;
   color: var(--text-primary);
-  margin-bottom: 8px;
+  font-size: 12px;
 }
 
 .progress-track {
-  height: 6px;
-  border-radius: 3px;
-  background: var(--bg-well);
+  height: 3px;
   overflow: hidden;
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
 }
 
 .progress-fill {
   height: 100%;
   background: var(--accent-primary);
-  transition: width 0.15s ease;
 }
 
 .progress-fill.indeterminate {
-  animation: pulse 1.2s ease-in-out infinite;
-}
-
-@keyframes pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.45;
-  }
+  animation: progressPulse 1.2s ease-in-out infinite;
 }
 
 .vp-error-toast {
   position: absolute;
-  bottom: 14px;
-  right: 14px;
-  z-index: 28;
-  max-width: 420px;
+  left: 16px;
+  bottom: 56px;
+  z-index: 30;
+  max-width: 360px;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
-  border-radius: 4px;
-  background: rgba(54, 16, 18, 0.95);
-  border: 1px solid var(--accent-danger);
-  color: #ffe3e3;
-  font-size: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-danger);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-hud);
+  color: var(--text-primary);
+  font-size: 11px;
 }
 
 .err-icon {
-  color: var(--accent-danger);
   flex-shrink: 0;
+  color: var(--status-danger);
 }
 
 .err-text {
@@ -1034,11 +1066,24 @@ watch(
 }
 
 .err-close {
-  border: none;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
   display: inline-flex;
   padding: 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.err-close:hover {
+  color: var(--text-primary);
+}
+
+@keyframes progressPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
 }
 </style>
