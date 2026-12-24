@@ -214,8 +214,16 @@ $process = $null
 $stderrTask = $null
 try {
     New-Item -ItemType Directory -Path $workDir -Force | Out-Null
-    $exePath = Join-Path $workDir ([System.IO.Path]::GetFileName($sidecar))
-    Copy-Item -LiteralPath $sidecar -Destination $exePath
+    $sidecarDir = Split-Path -Parent $sidecar
+    $internalDir = Join-Path $sidecarDir '_internal'
+    if (Test-Path -LiteralPath $internalDir -PathType Container) {
+        $bundleDest = Join-Path $workDir 'bjam-backend'
+        Copy-Item -LiteralPath $sidecarDir -Destination $bundleDest -Recurse -Force
+        $exePath = Join-Path $bundleDest ([System.IO.Path]::GetFileName($sidecar))
+    } else {
+        $exePath = Join-Path $workDir ([System.IO.Path]::GetFileName($sidecar))
+        Copy-Item -LiteralPath $sidecar -Destination $exePath
+    }
     $stlPath = Join-Path $workDir 'synthetic-cube.stl'
     $stepPath = Join-Path $workDir 'synthetic-cuboid.step'
     Write-SyntheticCubeStl -Path $stlPath
@@ -318,10 +326,19 @@ try {
         transform = @{
             position_mm = @{ x = 25.0; y = 20.0; z = 5.0 }
             rotation_deg = @{ x = 0.0; y = 0.0; z = 0.0 }
-            uniform_scale = 1.0
+            scale = @{ x = 1.0; y = 1.0; z = 1.0 }
             shrinkage = @{ x = 1.0; y = 1.0; z = 1.0 }
         }
-        slice_params = @{ layer_height_um = 500.0; dpi = 300 }
+        slice_params = @{
+            layer_height_um = 500.0
+            dpi = 300
+            wall_thickness_mm = 0.8
+            top_thickness_mm = 0.5
+            bottom_thickness_mm = 0.5
+            infill_density_pct = 30.0
+            infill_pattern = 'gyroid'
+            infill_line_width_mm = 0.4
+        }
     }
     $job = Invoke-RestMethod -Method Post -Uri "$baseUrl/api/slice/jobs" `
         -ContentType 'application/json' -Body ($slicePayload | ConvertTo-Json -Depth 8 -Compress) -TimeoutSec 30
@@ -346,7 +363,20 @@ try {
     if ([System.BitConverter]::ToString($pngHeader) -ne [System.BitConverter]::ToString($pngSignature)) {
         throw 'Slice smoke test layer was not a PNG image'
     }
-    Write-Host "Slice completed: layers=$($jobState.total_layers), layer_png=$((Get-Item -LiteralPath $layerPath).Length) bytes"
+
+    $exportZipPath = Join-Path $workDir 'exported-slices.zip'
+    $exportPayload = @{
+        polarity = 'black_jet'
+        mirror_x = $true
+        mirror_y = $false
+        output_path = $exportZipPath
+    }
+    $exportResult = Invoke-RestMethod -Method Post -Uri "$baseUrl/api/slice/jobs/$jobId/export" `
+        -ContentType 'application/json' -Body ($exportPayload | ConvertTo-Json -Compress) -TimeoutSec 60
+    if ($exportResult.exported -ne $true -or -not (Test-Path -LiteralPath $exportZipPath -PathType Leaf) -or (Get-Item -LiteralPath $exportZipPath).Length -le 0) {
+        throw "Export smoke test failed: $($exportResult | ConvertTo-Json -Compress)"
+    }
+    Write-Host "Slice & export completed: layers=$($jobState.total_layers), layer_png=$((Get-Item -LiteralPath $layerPath).Length) bytes, zip=$((Get-Item -LiteralPath $exportZipPath).Length) bytes"
 
     Write-Host 'Sidecar portable smoke test passed'
 }

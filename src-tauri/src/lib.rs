@@ -112,28 +112,38 @@ fn sidecar_target_triple() -> &'static str {
     }
 }
 
-fn sidecar_candidates() -> Vec<PathBuf> {
+fn sidecar_candidates(app: &AppHandle) -> Vec<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let triple = sidecar_target_triple();
-    let binaries_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
 
     #[cfg(target_os = "windows")]
     let (plain, tripled) = ("bjam-backend.exe", format!("bjam-backend-{triple}.exe"));
     #[cfg(not(target_os = "windows"))]
     let (plain, tripled) = ("bjam-backend", format!("bjam-backend-{triple}"));
 
-    vec![
-        exe_dir.join(plain),
-        exe_dir.join(&tripled),
-        binaries_dir.join(&tripled),
-    ]
+    let mut candidates = vec![exe_dir.join("bjam-backend").join(plain)];
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        candidates.push(resource_dir.join("bjam-backend").join(plain));
+    }
+    candidates.push(exe_dir.join("resources").join("bjam-backend").join(plain));
+    candidates.push(exe_dir.join(plain));
+    candidates.push(exe_dir.join(&tripled));
+
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        candidates.push(manifest_dir.join("resources").join("bjam-backend").join(plain));
+        candidates.push(manifest_dir.join("binaries").join(&tripled));
+    }
+
+    candidates
 }
 
-fn resolve_sidecar() -> Result<PathBuf, String> {
-    let candidates = sidecar_candidates();
+fn resolve_sidecar(app: &AppHandle) -> Result<PathBuf, String> {
+    let candidates = sidecar_candidates(app);
     for candidate in &candidates {
         if candidate.is_file() {
             return Ok(candidate.clone());
@@ -277,7 +287,7 @@ fn start_backend(app: AppHandle) {
     }
 
     let state = app.state::<BackendState>();
-    let sidecar = match resolve_sidecar() {
+    let sidecar = match resolve_sidecar(&app) {
         Ok(path) => path,
         Err(message) => {
             state.set_status(BackendStatus::Failed(message));

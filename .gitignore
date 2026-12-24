@@ -15,6 +15,8 @@ src-tauri/target/
 src-tauri/gen/
 src-tauri/binaries/*
 !src-tauri/binaries/.gitkeep
+src-tauri/resources/bjam-backend/*
+!src-tauri/resources/bjam-backend/.gitkeep
 
 # Local Windows portable build outputs
 BJAM-Slicer-Windows-Portable/

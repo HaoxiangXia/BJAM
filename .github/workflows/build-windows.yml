@@ -65,19 +65,27 @@ jobs:
           BJAM_SLICER_ENGINE: rust
         run: uv run pytest -q -m "not real_cad"
 
-      - name: Build frozen single-file sidecar
+      - name: Build onedir sidecar
         working-directory: backend
+        env:
+          BJAM_PYINSTALLER_MODE: onedir
         run: uv run pyinstaller pyinstaller.spec --noconfirm
 
-      - name: Smoke test frozen Windows sidecar
+      - name: Smoke test Windows sidecar (onedir)
         shell: pwsh
         env:
           BJAM_SLICER_ENGINE: rust
-        run: ./scripts/ci-smoke-sidecar.ps1 -SidecarPath backend/dist/bjam-backend-x86_64-pc-windows-msvc.exe
+        run: ./scripts/ci-smoke-sidecar.ps1 -SidecarPath backend/dist/bjam-backend/bjam-backend.exe
 
-      - name: Stage sidecar for Tauri external binary
+      - name: Stage sidecar directory for Tauri resources
         shell: pwsh
-        run: Copy-Item -LiteralPath backend/dist/bjam-backend-x86_64-pc-windows-msvc.exe -Destination src-tauri/binaries/bjam-backend-x86_64-pc-windows-msvc.exe -Force
+        run: |
+          $dest = 'src-tauri/resources/bjam-backend'
+          if (Test-Path -LiteralPath $dest) {
+            Remove-Item -LiteralPath $dest -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          Copy-Item -Path 'backend/dist/bjam-backend/*' -Destination $dest -Recurse -Force
 
       - name: Check and test frontend
         working-directory: frontend
@@ -89,23 +97,28 @@ jobs:
       - name: Install root Tauri CLI
         run: bun install --frozen-lockfile
 
-      - name: Build Tauri executable without installer bundle
-        run: bun tauri build --no-bundle
+      - name: Build Tauri executable and NSIS installer
+        run: bun tauri build --bundles nsis
 
-      - name: Assemble portable directory and zip
+      - name: Assemble portable directory, zip and NSIS installer
         shell: pwsh
         run: |
           $releaseDir = 'src-tauri/target/release'
           $portableDir = 'BJAM-Slicer-Windows-Portable'
+          $releaseExe = Join-Path $releaseDir 'bjam-slicer.exe'
+          if (-not (Test-Path -LiteralPath $releaseExe -PathType Leaf)) {
+            throw "Missing release executable required for the portable package: $releaseExe"
+          }
 
-          $required = @(
-            (Join-Path $releaseDir 'bjam-slicer.exe'),
-            (Join-Path $releaseDir 'bjam-backend.exe')
-          )
-          foreach ($file in $required) {
-            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-              throw "Missing release executable required for the portable package: $file"
-            }
+          $releaseBackend = Join-Path $releaseDir 'bjam-backend'
+          $distBackend = 'backend/dist/bjam-backend'
+          if (Test-Path -LiteralPath (Join-Path $releaseBackend 'bjam-backend.exe') -PathType Leaf) {
+            $backendSource = $releaseBackend
+          } elseif (Test-Path -LiteralPath (Join-Path $distBackend 'bjam-backend.exe') -PathType Leaf) {
+            Write-Host "Falling back to smoke-tested sidecar directory: $distBackend"
+            $backendSource = $distBackend
+          } else {
+            throw "Missing bjam-backend.exe under both $releaseBackend and $distBackend"
           }
 
           if (Test-Path -LiteralPath $portableDir) {
@@ -113,8 +126,8 @@ jobs:
           }
           New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
 
-          Copy-Item -LiteralPath (Join-Path $releaseDir 'bjam-slicer.exe') -Destination $portableDir
-          Copy-Item -LiteralPath (Join-Path $releaseDir 'bjam-backend.exe') -Destination $portableDir
+          Copy-Item -LiteralPath $releaseExe -Destination $portableDir
+          Copy-Item -LiteralPath $backendSource -Destination (Join-Path $portableDir 'bjam-backend') -Recurse -Force
 
           $webviewLoader = Join-Path $releaseDir 'WebView2Loader.dll'
           if (Test-Path -LiteralPath $webviewLoader -PathType Leaf) {
@@ -122,8 +135,15 @@ jobs:
           }
 
           Compress-Archive -Path (Join-Path $portableDir '*') -DestinationPath 'BJAM-Slicer-Windows-Portable.zip' -Force
+
+          $nsisInstaller = Get-ChildItem -Path (Join-Path $releaseDir 'bundle/nsis') -Filter '*.exe' | Select-Object -First 1
+          if (-not $nsisInstaller) {
+            throw "Missing NSIS installer under $releaseDir/bundle/nsis"
+          }
+          Copy-Item -LiteralPath $nsisInstaller.FullName -Destination 'BJAM-Slicer-Windows-Setup.exe' -Force
+
           Get-ChildItem -LiteralPath $portableDir | Select-Object Name, Length
-          Get-Item -LiteralPath 'BJAM-Slicer-Windows-Portable.zip' | Select-Object Name, Length
+          Get-Item -LiteralPath 'BJAM-Slicer-Windows-Portable.zip', 'BJAM-Slicer-Windows-Setup.exe' | Select-Object Name, Length
 
       - name: Upload portable zip artifact
         uses: actions/upload-artifact@v4
@@ -132,9 +152,18 @@ jobs:
           path: BJAM-Slicer-Windows-Portable.zip
           if-no-files-found: error
 
-      - name: Attach portable zip to GitHub Release
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BJAM-Slicer-Windows-Setup
+          path: BJAM-Slicer-Windows-Setup.exe
+          if-no-files-found: error
+
+      - name: Attach release assets to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: BJAM-Slicer-Windows-Portable.zip
+          files: |
+            BJAM-Slicer-Windows-Portable.zip
+            BJAM-Slicer-Windows-Setup.exe
           fail_on_unmatched_files: true
