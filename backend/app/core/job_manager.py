@@ -18,6 +18,7 @@ import trimesh
 
 from ..config import Settings
 from ..engine.base import SliceSpec, SlicerEngine
+from ..engine.infill import clean_ceil_layers
 from ..engine.rust_slicer import create_slicer_engine
 from ..schemas import SliceJobRequest
 from .loader import ModelRecord
@@ -52,6 +53,7 @@ class JobRecord:
     mm_per_px: float
     transformed_bounds_mm: dict[str, list[float]]
     spec: SliceSpec
+    items_meta: list[dict[str, Any]] = field(default_factory=list)
     status: str = "queued"
     completed_layers: int = 0
     error: str | None = None
@@ -150,34 +152,34 @@ class JobManager:
                 ).exists():
                     return candidate
 
-    def prepare(self, model: ModelRecord, request: SliceJobRequest) -> JobRecord:
-        try:
-            vertices = np.asarray(model.mesh.vertices, dtype=np.float64)
-        except Exception as exc:  # noqa: BLE001 - cache file may be gone
-            raise SliceValidationError(404, f"模型缓存不可用：{exc}") from exc
-
-        transform = TransformSpec.from_payload(request.transform)
-        matrix = transform.matrix()
-        bounds = transformed_bounds(vertices, matrix)
-        if not all(
-            np.isfinite(value)
-            for axis in ("min", "max", "size")
-            for value in bounds[axis]
-        ):
-            raise SliceValidationError(
-                422, "变换参数导致模型包围盒数值溢出，请缩小缩放或收缩补偿倍率"
+    def _serialize_items_meta(
+        self, resolved: list[tuple[ModelRecord, TransformSpec]]
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for idx, (model, tr) in enumerate(resolved):
+            items.append(
+                {
+                    "index": idx,
+                    "model_id": model.model_id,
+                    "filename": model.filename,
+                    "transform": {
+                        "position_mm": {"x": tr.position_mm[0], "y": tr.position_mm[1], "z": tr.position_mm[2]},
+                        "rotation_deg": {"x": tr.rotation_deg[0], "y": tr.rotation_deg[1], "z": tr.rotation_deg[2]},
+                        "scale": {"x": tr.scale[0], "y": tr.scale[1], "z": tr.scale[2]},
+                        "shrinkage": {"x": tr.shrinkage[0], "y": tr.shrinkage[1], "z": tr.shrinkage[2]},
+                    },
+                }
             )
+        return items
 
-        bed = request.bed_size_mm.model_dump()
-        overflow = overflow_mm(
-            bounds, bed, tolerance=self.settings.bounds_tolerance_mm
-        )
-        if any(value > 0.0 for value in overflow.values()):
-            raise SliceValidationError(
-                400,
-                {"code": "out_of_bounds", "overflow_mm": overflow},
-            )
-
+    def _build_job_record(
+        self,
+        primary_model_id: str,
+        bounds: dict[str, list[float]],
+        bed: dict[str, float],
+        request: SliceJobRequest,
+        items_meta: list[dict[str, Any]] | None = None,
+    ) -> JobRecord:
         z_max_mm = float(bounds["max"][2])
         layer_height_mm = float(request.slice_params.layer_height_um) / 1000.0
         try:
@@ -207,6 +209,28 @@ class JobManager:
                     "image_height_px": height_px,
                 },
             )
+        if request.slice_params.infill_density_pct < 100.0:
+            top_layers = clean_ceil_layers(
+                float(request.slice_params.top_thickness_mm), layer_height_mm
+            )
+            bottom_layers = clean_ceil_layers(
+                float(request.slice_params.bottom_thickness_mm), layer_height_mm
+            )
+            crop_w = max(1, min(width_px, int(np.ceil(float(bounds["size"][0]) / mm_per_px))))
+            crop_h = max(1, min(height_px, int(np.ceil(float(bounds["size"][1]) / mm_per_px))))
+            est_layer_bytes = crop_h * ((crop_w + 7) // 8)
+            est_window_layers = min(total, top_layers + bottom_layers + 64)
+            est_window_bytes = est_layer_bytes * est_window_layers
+            if est_window_bytes > self.settings.max_window_cache_bytes:
+                limit_mb = self.settings.max_window_cache_bytes / (1024 * 1024)
+                est_mb = est_window_bytes / (1024 * 1024)
+                raise SliceValidationError(
+                    422,
+                    (
+                        f"壳体跨层窗口预计占用内存 {est_mb:.0f} MB，超过保护上限 {limit_mb:.0f} MB；"
+                        "请减小顶/底壳厚度、增大层厚或降低 DPI。"
+                    ),
+                )
 
         with self._lock:
             job_id = self._new_id()
@@ -233,7 +257,7 @@ class JobManager:
         )
         return JobRecord(
             job_id=job_id,
-            model_id=model.model_id,
+            model_id=primary_model_id,
             job_dir=job_dir,
             total_layers=total,
             image_width_px=width_px,
@@ -241,8 +265,154 @@ class JobManager:
             mm_per_px=mm_per_px,
             transformed_bounds_mm=bounds,
             spec=spec,
+            items_meta=list(items_meta or []),
             cancel_event=cancel_event,
         )
+
+    def prepare(self, model: ModelRecord, request: SliceJobRequest) -> JobRecord:
+        try:
+            vertices = np.asarray(model.mesh.vertices, dtype=np.float64)
+        except Exception as exc:  # noqa: BLE001 - cache file may be gone
+            raise SliceValidationError(404, f"模型缓存不可用：{exc}") from exc
+
+        transform = TransformSpec.from_payload(request.transform)
+        matrix = transform.matrix()
+        bounds = transformed_bounds(vertices, matrix)
+        if not all(
+            np.isfinite(value)
+            for axis in ("min", "max", "size")
+            for value in bounds[axis]
+        ):
+            raise SliceValidationError(
+                422, "变换参数导致模型包围盒数值溢出，请缩小缩放或收缩补偿倍率"
+            )
+
+        bed = request.bed_size_mm.model_dump()
+        overflow = overflow_mm(
+            bounds, bed, tolerance=self.settings.bounds_tolerance_mm
+        )
+        if any(value > 0.0 for value in overflow.values()):
+            raise SliceValidationError(
+                400,
+                {"code": "out_of_bounds", "overflow_mm": overflow},
+            )
+        return self._build_job_record(
+            model.model_id,
+            bounds,
+            bed,
+            request,
+            items_meta=self._serialize_items_meta([(model, transform)]),
+        )
+
+    def prepare_batch(
+        self,
+        resolved: list[tuple[ModelRecord, TransformSpec]],
+        request: SliceJobRequest,
+    ) -> tuple[JobRecord, trimesh.Trimesh, TransformSpec]:
+        if not resolved:
+            raise SliceValidationError(422, "切片任务至少需要一个模型实例")
+        if len(resolved) == 1:
+            model, transform = resolved[0]
+            try:
+                vertices = np.asarray(model.mesh.vertices, dtype=np.float64)
+            except Exception as exc:  # noqa: BLE001
+                raise SliceValidationError(404, f"模型缓存不可用：{exc}") from exc
+            bounds = transformed_bounds(vertices, transform.matrix())
+            if not all(
+                np.isfinite(value)
+                for axis in ("min", "max", "size")
+                for value in bounds[axis]
+            ):
+                raise SliceValidationError(
+                    422, "变换参数导致模型包围盒数值溢出，请缩小缩放或收缩补偿倍率"
+                )
+            bed = request.bed_size_mm.model_dump()
+            overflow = overflow_mm(
+                bounds, bed, tolerance=self.settings.bounds_tolerance_mm
+            )
+            if any(value > 0.0 for value in overflow.values()):
+                raise SliceValidationError(
+                    400,
+                    {"code": "out_of_bounds", "overflow_mm": overflow},
+                )
+            record = self._build_job_record(
+                model.model_id,
+                bounds,
+                bed,
+                request,
+                items_meta=self._serialize_items_meta(resolved),
+            )
+            return record, model.mesh, transform
+
+        bed = request.bed_size_mm.model_dump()
+        max_overflow = {"x": 0.0, "y": 0.0, "z": 0.0}
+        union_min = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
+        union_max = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
+        world_meshes: list[trimesh.Trimesh] = []
+        body_ends: list[int] = []
+        face_offset = 0
+
+        for model, transform in resolved:
+            try:
+                src_mesh = model.mesh
+                vertices = np.asarray(src_mesh.vertices, dtype=np.float64)
+            except Exception as exc:  # noqa: BLE001
+                raise SliceValidationError(404, f"模型缓存不可用：{exc}") from exc
+            world_verts = vertices @ transform.matrix()[:3, :3].T + transform.matrix()[:3, 3]
+            if not np.isfinite(world_verts).all():
+                raise SliceValidationError(
+                    422, "变换参数导致模型包围盒数值溢出，请缩小缩放或收缩补偿倍率"
+                )
+            item_min = world_verts.min(axis=0)
+            item_max = world_verts.max(axis=0)
+            item_bounds = {
+                "min": [float(v) for v in item_min],
+                "max": [float(v) for v in item_max],
+                "size": [float(v) for v in (item_max - item_min)],
+            }
+            ov = overflow_mm(
+                item_bounds, bed, tolerance=self.settings.bounds_tolerance_mm
+            )
+            for axis in ("x", "y", "z"):
+                if ov[axis] > max_overflow[axis]:
+                    max_overflow[axis] = ov[axis]
+            union_min = np.minimum(union_min, item_min)
+            union_max = np.maximum(union_max, item_max)
+
+            item_mesh = trimesh.Trimesh(
+                vertices=world_verts,
+                faces=np.asarray(src_mesh.faces, dtype=np.int64).copy(),
+                process=False,
+            )
+            world_meshes.append(item_mesh)
+            if sub_ends := src_mesh.metadata.get("bjam_body_face_ends"):
+                for end in sub_ends:
+                    body_ends.append(face_offset + int(end))
+            else:
+                body_ends.append(face_offset + int(len(item_mesh.faces)))
+            face_offset += int(len(item_mesh.faces))
+
+        if any(value > 0.0 for value in max_overflow.values()):
+            raise SliceValidationError(
+                400,
+                {"code": "out_of_bounds", "overflow_mm": max_overflow},
+            )
+
+        combined_bounds = {
+            "min": [float(v) for v in union_min],
+            "max": [float(v) for v in union_max],
+            "size": [float(v) for v in (union_max - union_min)],
+        }
+        combined_mesh = trimesh.util.concatenate(world_meshes)
+        combined_mesh.metadata["bjam_body_face_ends"] = body_ends
+        record = self._build_job_record(
+            resolved[0][0].model_id,
+            combined_bounds,
+            bed,
+            request,
+            items_meta=self._serialize_items_meta(resolved),
+        )
+        return record, combined_mesh, TransformSpec()
 
     def submit(
         self,

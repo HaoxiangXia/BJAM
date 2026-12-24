@@ -73,6 +73,7 @@ class Settings:
     max_image_pixels: int = 250_000_000
     max_job_layers: int = 10_000
     max_job_disk_bytes: int = 4 * 1024**3
+    max_window_cache_bytes: int = 1024 * 1024**2
     slice_workers: int = field(default_factory=_default_slice_workers)
     slicer_engine: str = "auto"
     # Float tolerance for the server-side out-of-bounds reject (mm).
@@ -91,6 +92,7 @@ class Settings:
             max_image_pixels=_env_int("BJAM_MAX_IMAGE_PIXELS", 250_000_000),
             max_job_layers=_env_int("BJAM_MAX_JOB_LAYERS", 10_000),
             max_job_disk_bytes=_env_int("BJAM_MAX_JOB_DISK_BYTES", 4 * 1024**3),
+            max_window_cache_bytes=_env_int("BJAM_MAX_WINDOW_CACHE_BYTES", 1024 * 1024**2),
             slice_workers=_env_int("BJAM_SLICE_WORKERS", _default_slice_workers()),
             slicer_engine=os.environ.get("BJAM_SLICER_ENGINE", "auto").strip().lower() or "auto",
             cors_origins=_cors_origins_from_env(),

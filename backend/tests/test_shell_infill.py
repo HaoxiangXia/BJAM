@@ -292,3 +292,78 @@ def test_infill_line_width_scales_feature_size(tmp_path):
     t_wide = int(np.sum(a_wide[mid_row, 1:] != a_wide[mid_row, :-1]))
     assert t_wide < t_narrow
     assert narrow[4].coverage_pct == pytest.approx(wide[4].coverage_pct, abs=5.0)
+
+
+def test_cropped_window_parity_for_shifted_stepped_geometry(tmp_path, fixture_meshes):
+    """Verify cropped byte-aligned mask intersection matches between Rust and Python."""
+    mesh = _normalise(fixture_meshes["holed"])
+    tr = TransformSpec(position_mm=(33.3, 27.7, 7.0), rotation_deg=(0.0, 0.0, 17.0))
+    bed = (80.0, 70.0, 20.0)
+
+    rs_spec, rs_slices = _run_slice(
+        RustSlicer(), mesh, tr, bed, 0.5, 150, tmp_path / "rs_crop",
+        wall_mm=0.8, top_mm=1.0, bottom_mm=1.0, density_pct=25.0,
+        pattern="grid", line_width_mm=0.4,
+    )
+    _, py_slices = _run_slice(
+        PythonSlicer(), mesh, tr, bed, 0.5, 150, tmp_path / "py_crop",
+        wall_mm=0.8, top_mm=1.0, bottom_mm=1.0, density_pct=25.0,
+        pattern="grid", line_width_mm=0.4,
+    )
+    assert len(rs_slices) == len(py_slices)
+    assert rs_spec.total_layers == len(rs_slices)
+    for rs_l, py_l in zip(rs_slices, py_slices, strict=True):
+        assert rs_l.coverage_pct == pytest.approx(py_l.coverage_pct, abs=1.5)
+
+
+def test_window_cache_budget_guard_rejects_oversized_shell_job(tmp_path, fixture_dir):
+    from fastapi.testclient import TestClient
+    from app.config import Settings
+    from app.main import create_app
+
+    tiny_settings = Settings(cache_dir=tmp_path / "tiny", max_window_cache_bytes=1024)
+    app = create_app(tiny_settings)
+    with TestClient(app) as tc:
+        model_id = upload_file(tc, fixture_dir / "box.stl").json()["model_id"]
+        payload = make_slice_request(model_id, dpi=300, layer_height_um=100.0)
+        payload["slice_params"].update({
+            "wall_thickness_mm": 1.0,
+            "top_thickness_mm": 5.0,
+            "bottom_thickness_mm": 5.0,
+            "infill_density_pct": 30.0,
+        })
+        resp = tc.post("/api/slice/jobs", json=payload)
+        assert resp.status_code == 422, resp.text
+        assert "内存" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("engine_cls", [RustSlicer, PythonSlicer])
+def test_shell_slicing_respects_cancel_event(tmp_path, engine_cls):
+    box = _normalise(trimesh.creation.box(extents=[20.0, 20.0, 10.0]))
+    tr = TransformSpec(position_mm=(15.0, 15.0, 5.0))
+    bed = (30.0, 30.0, 20.0)
+    z_max = 10.0
+    mm_per_px, width, height = image_size({"x": bed[0], "y": bed[1], "z": bed[2]}, 100)
+    cancel = threading.Event()
+    spec = SliceSpec(
+        bed_size_mm=bed,
+        layer_height_mm=0.5,
+        total_layers=total_layers(z_max, 0.5),
+        z_max_mm=z_max,
+        image_width_px=width,
+        image_height_px=height,
+        mm_per_px=mm_per_px,
+        output_dir=tmp_path / f"cancel_{engine_cls.__name__}",
+        cancel_event=cancel,
+        wall_thickness_mm=1.0,
+        top_thickness_mm=2.0,
+        bottom_thickness_mm=2.0,
+        infill_density_pct=30.0,
+        infill_pattern="grid",
+        infill_line_width_mm=0.4,
+    )
+    produced = []
+    for layer in engine_cls().slice(box, tr, spec):
+        produced.append(layer.index)
+        cancel.set()
+    assert len(produced) == 1

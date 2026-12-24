@@ -93,16 +93,45 @@ class SliceParams(BaseModel):
     infill_line_width_mm: float = Field(default=0.4, ge=0.05, le=10.0)
 
 
-class SliceJobRequest(BaseModel):
+class SliceJobItem(BaseModel):
     model_config = _FINITE
 
     model_id: str
-    bed_size_mm: Size3
     transform: Transform
+
+
+class SliceJobRequest(BaseModel):
+    model_config = _FINITE
+
+    model_id: str | None = None
+    bed_size_mm: Size3
+    transform: Transform | None = None
+    items: list[SliceJobItem] | None = Field(default=None, min_length=1, max_length=200)
     slice_params: SliceParams
+
+    @model_validator(mode="after")
+    def _validate_items_or_single(self) -> "SliceJobRequest":
+        if self.items is None and (self.model_id is None or self.transform is None):
+            raise ValueError("必须提供 items 或 model_id + transform")
+        return self
+
+    def resolved_items(self) -> list[SliceJobItem]:
+        if self.items is not None:
+            return list(self.items)
+        assert self.model_id is not None and self.transform is not None
+        return [SliceJobItem(model_id=self.model_id, transform=self.transform)]
 
 
 class OpenModelRequest(BaseModel):
     model_config = _FINITE
 
     file_path: str = Field(min_length=1)
+
+
+class ExportSliceRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    polarity: Literal["white_jet", "black_jet"] = "white_jet"
+    mirror_x: bool = False
+    mirror_y: bool = False
+    output_path: str | None = None

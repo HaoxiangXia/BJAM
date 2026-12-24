@@ -58,6 +58,34 @@ class ParsedMesh:
     format: str
     warnings: list[str]
     triangle_count: int
+    volume_mm3: float = 0.0
+
+
+def _mesh_volume_mm3(mesh: trimesh.Trimesh) -> float:
+    try:
+        vol = float(abs(mesh.volume))
+    except Exception:  # noqa: BLE001 - non-manifold mesh volume is best-effort
+        return 0.0
+    return vol if np.isfinite(vol) else 0.0
+
+
+def _bodies_volume_mm3(bodies: list[trimesh.Trimesh], merged: trimesh.Trimesh) -> float:
+    """Compute non-overlapping union volume for multi-body STEP solids when feasible."""
+    if len(bodies) <= 1:
+        return _mesh_volume_mm3(merged)
+    total_faces = sum(len(body.faces) for body in bodies)
+    if total_faces <= 50_000 and all(body.is_watertight for body in bodies):
+        try:
+            union = trimesh.boolean.union(bodies, engine="manifold")
+            vol = _mesh_volume_mm3(union)
+            if vol > 0.0:
+                return vol
+        except Exception:  # noqa: BLE001 - fallback to sum of body volumes
+            pass
+    total = 0.0
+    for body in bodies:
+        total += _mesh_volume_mm3(body)
+    return total if np.isfinite(total) else _mesh_volume_mm3(merged)
 
 
 @dataclass(frozen=True)
@@ -137,6 +165,7 @@ def load_stl(path: Path) -> ParsedMesh:
         format="stl",
         warnings=_warnings_for(mesh),
         triangle_count=int(len(mesh.faces)),
+        volume_mm3=_mesh_volume_mm3(mesh),
     )
 
 
@@ -223,6 +252,7 @@ def load_step(
         format="step",
         warnings=_warnings_for(mesh),
         triangle_count=int(len(mesh.faces)),
+        volume_mm3=_bodies_volume_mm3(bodies, mesh),
     )
 
 
@@ -261,6 +291,8 @@ class ModelRecord:
     warnings: list[str]
     directory: Path
     candidate_faces: list[dict[str, Any]]
+    volume_mm3: float = 0.0
+    _volume_missing: bool = False
     source: SourceRef | None = None
     _mesh: trimesh.Trimesh | None = field(default=None, repr=False)
     _mesh_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -301,7 +333,30 @@ class ModelRecord:
                 self._mesh = loaded
             return self._mesh
 
+    def ensure_volume(self) -> float:
+        """Lazily backfill volume_mm3 for legacy cached meta.json entries."""
+        if not self._volume_missing:
+            return self.volume_mm3
+        try:
+            self.volume_mm3 = _mesh_volume_mm3(self.mesh)
+        except Exception:  # noqa: BLE001 - keep model readable even if volume fails
+            logger.warning("历史缓存模型体积补算失败：%s", self.model_id, exc_info=True)
+            self._volume_missing = False
+            return self.volume_mm3
+        self._volume_missing = False
+        try:
+            tmp_meta = self.meta_path.with_name(self.meta_path.name + ".tmp")
+            tmp_meta.write_text(
+                json.dumps(self.meta_json(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp_meta, self.meta_path)
+        except OSError:
+            logger.debug("回写缓存 meta.json 失败：%s", self.meta_path, exc_info=True)
+        return self.volume_mm3
+
     def public(self, cached: bool) -> dict[str, Any]:
+        self.ensure_volume()
         return {
             "model_id": self.model_id,
             "filename": self.filename,
@@ -313,6 +368,7 @@ class ModelRecord:
             "cached": bool(cached),
             "candidate_faces": self.candidate_faces,
             "warnings": list(self.warnings),
+            "volume_mm3": round(float(self.volume_mm3), 3),
         }
 
     def meta_json(self) -> dict[str, Any]:
@@ -324,6 +380,7 @@ class ModelRecord:
             "triangle_count": self.triangle_count,
             "is_watertight": self.is_watertight,
             "raw_extents_mm": self.raw_extents_mm,
+            "volume_mm3": round(float(self.volume_mm3), 3),
             "warnings": self.warnings,
             "fingerprint": self.source.fingerprint if self.source else None,
             "source": (
@@ -403,6 +460,8 @@ class ModelStore:
             warnings=list(data.get("warnings", [])),
             directory=directory,
             candidate_faces=candidate_faces,
+            volume_mm3=float(data.get("volume_mm3", 0.0)),
+            _volume_missing="volume_mm3" not in data,
             source=source,
         )
 
@@ -438,6 +497,7 @@ class ModelStore:
         source = SourceRef.from_path(resolved)
         cached = self._cached_by_fingerprint(source.fingerprint)
         if cached is not None:
+            cached.ensure_volume()
             return cached, True
 
         # Serialise the parse so two simultaneous opens of the same file
@@ -445,6 +505,7 @@ class ModelStore:
         with self._import_lock:
             cached = self._cached_by_fingerprint(source.fingerprint)
             if cached is not None:
+                cached.ensure_volume()
                 return cached, True
             parsed = parse_model(resolved, suffix)
             record = self._store(parsed, resolved.name, source)
@@ -501,6 +562,7 @@ class ModelStore:
                 warnings=list(parsed.warnings),
                 directory=directory,
                 candidate_faces=candidate_faces,
+                volume_mm3=float(parsed.volume_mm3),
                 source=source,
                 _mesh=parsed.mesh,
             )

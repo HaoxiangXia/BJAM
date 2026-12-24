@@ -13,8 +13,10 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
+from starlette.background import BackgroundTask
 
 from .config import APP_VERSION, Settings
+from .core.export import export_slice_zip
 from .core.job_manager import JobManager, SliceValidationError
 from .core.loader import (
     MODEL_ID_RE,
@@ -24,7 +26,7 @@ from .core.loader import (
     parse_model,
 )
 from .core.transform import TransformSpec
-from .schemas import OpenModelRequest, SliceJobRequest
+from .schemas import ExportSliceRequest, OpenModelRequest, SliceJobRequest
 
 logger = logging.getLogger(__name__)
 
@@ -149,14 +151,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/slice/jobs", status_code=202)
     async def create_slice_job(payload: SliceJobRequest, request: Request):
         ctx: AppState = request.app.state.ctx
-        model = ctx.models.get(payload.model_id)
-        if model is None:
-            raise HTTPException(status_code=404, detail="模型不存在")
+        resolved: list[tuple] = []
+        for item in payload.resolved_items():
+            model = ctx.models.get(item.model_id)
+            if model is None:
+                raise HTTPException(status_code=404, detail="模型不存在")
+            resolved.append((model, TransformSpec.from_payload(item.transform)))
         try:
-            record = await run_in_threadpool(ctx.jobs.prepare, model, payload)
+            record, mesh_to_slice, transform_to_slice = await run_in_threadpool(
+                ctx.jobs.prepare_batch, resolved, payload
+            )
         except SliceValidationError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-        ctx.jobs.submit(record, model.mesh, TransformSpec.from_payload(payload.transform))
+        ctx.jobs.submit(record, mesh_to_slice, transform_to_slice)
         return {
             "job_id": record.job_id,
             "status": "queued",
@@ -194,6 +201,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not ctx.jobs.delete(job_id):
             raise HTTPException(status_code=404, detail="切片任务不存在")
         return {"deleted": True, "job_id": job_id}
+
+    @app.post("/api/slice/jobs/{job_id}/export")
+    async def export_slice_job(
+        job_id: str, payload: ExportSliceRequest, request: Request
+    ):
+        ctx: AppState = request.app.state.ctx
+        record = ctx.jobs.get(job_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="切片任务不存在")
+        if record.status != "completed":
+            raise HTTPException(status_code=409, detail="切片任务尚未完成，无法导出")
+        model = ctx.models.get(record.model_id)
+
+        if payload.output_path:
+            dest = Path(payload.output_path.strip()).expanduser()
+            if not dest.is_absolute():
+                raise HTTPException(status_code=400, detail="output_path 必须是绝对路径")
+            try:
+                return await run_in_threadpool(export_slice_zip, record, model, payload, dest)
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"导出失败：{exc}") from exc
+
+        tmp_zip = Path(await run_in_threadpool(_reserve_temp_path, ctx.settings.tmp_dir, ".zip"))
+        try:
+            await run_in_threadpool(export_slice_zip, record, model, payload, tmp_zip)
+        except Exception as exc:
+            tmp_zip.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f"导出打包失败：{exc}") from exc
+
+        return FileResponse(
+            tmp_zip,
+            media_type="application/zip",
+            filename=f"bjam_{job_id}.zip",
+            background=BackgroundTask(tmp_zip.unlink, missing_ok=True),
+        )
 
     return app
 
