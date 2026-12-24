@@ -18,7 +18,7 @@ import trimesh
 
 from ..config import Settings
 from ..engine.base import SliceSpec, SlicerEngine
-from ..engine.python_slicer import PythonSlicer
+from ..engine.rust_slicer import create_slicer_engine
 from ..schemas import SliceJobRequest
 from .loader import ModelRecord
 from .transform import (
@@ -132,7 +132,7 @@ class JobRecord:
 class JobManager:
     def __init__(self, settings: Settings, engine: SlicerEngine | None = None):
         self.settings = settings
-        self.engine: SlicerEngine = engine or PythonSlicer()
+        self.engine: SlicerEngine = engine or create_slicer_engine(settings.slicer_engine)
         self._lock = threading.RLock()
         self._records: dict[str, JobRecord] = {}
         self._pool = ThreadPoolExecutor(

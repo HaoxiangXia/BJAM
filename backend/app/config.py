@@ -74,6 +74,7 @@ class Settings:
     max_job_layers: int = 10_000
     max_job_disk_bytes: int = 4 * 1024**3
     slice_workers: int = field(default_factory=_default_slice_workers)
+    slicer_engine: str = "auto"
     # Float tolerance for the server-side out-of-bounds reject (mm).
     bounds_tolerance_mm: float = 1e-3
     cors_origins: tuple[str, ...] = field(default_factory=_cors_origins_from_env)
@@ -91,6 +92,7 @@ class Settings:
             max_job_layers=_env_int("BJAM_MAX_JOB_LAYERS", 10_000),
             max_job_disk_bytes=_env_int("BJAM_MAX_JOB_DISK_BYTES", 4 * 1024**3),
             slice_workers=_env_int("BJAM_SLICE_WORKERS", _default_slice_workers()),
+            slicer_engine=os.environ.get("BJAM_SLICER_ENGINE", "auto").strip().lower() or "auto",
             cors_origins=_cors_origins_from_env(),
         )
 
