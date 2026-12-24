@@ -93,7 +93,7 @@ it('keeps the submitted preview snapshot and dirty state through a temporary pol
   expect(store.sliceDirty).toBe(true)
   expect(start.mock.calls[0][0]).toMatchObject({
     model_id: model.model_id, bed_size_mm: { x: 200 },
-    transform: { position_mm: { x: 100 } }, slice_params: { dpi: 600 },
+    transform: { position_mm: { x: 100 }, scale: { x: 1, y: 1, z: 1 } }, slice_params: { dpi: 600 },
   })
   pending.resolve(accepted)
   await submission
@@ -132,9 +132,10 @@ it('releases GPU textures when clip preview closes and recovers cached layers af
   expect(store.activeLayerBitmap).toBe(bitmap)
   store.setLayerIndex(1)
   expect(store.loadingLayer).toBe(true)
-  expect(store.currentLayerZMm).toBeNull()
-  expect(store.currentLayerMeta).toBeNull()
-  expect(store.activeLayerBitmap).toBeNull()
+  // Target clip height & metadata update immediately at 0 ms while previous texture stays visible without flicker.
+  expect(store.currentLayerZMm).toBe(0.15)
+  expect(store.currentLayerMeta).toEqual(completed.layers_meta[1])
+  expect(store.activeLayerBitmap).toBe(bitmap)
   delayed.reject(new Error('offline'))
   await vi.advanceTimersByTimeAsync(0)
   expect(store.layerLoadError).toBe('offline')
@@ -143,6 +144,79 @@ it('releases GPU textures when clip preview closes and recovers cached layers af
   expect(store.currentLayerZMm).toBe(0.05)
   expect(store.activeLayerBitmap).toBe(bitmap)
   expect(fetchLayer).toHaveBeenCalledTimes(2)
+})
+
+it('streams live texture updates during rapid key-repeat scrubbing without abort starvation or concurrent decodes', async () => {
+  const store = readyStore()
+  const layers_meta = Array.from({ length: 6 }, (_, index) => ({
+    index,
+    z_mm: Number(((index + 0.5) * 0.1).toFixed(2)),
+    coverage_pct: 10 + index,
+  }))
+  store.sliceJob = { ...completed, total_layers: 6, completed_layers: 6, layers_meta }
+  store.clipPreviewEnabled = true
+
+  const pendingByIndex = new Map<number, ReturnType<typeof deferred<Blob>>>()
+  const fetchedIndices: number[] = []
+  const abortedSignals: boolean[] = []
+  vi.spyOn(api, 'fetchSliceLayerBlob').mockImplementation((_jobId, index, signal) => {
+    fetchedIndices.push(index)
+    signal?.addEventListener('abort', () => abortedSignals.push(true))
+    const d = deferred<Blob>()
+    pendingByIndex.set(index, d)
+    return d.promise
+  })
+  const bitmaps = new Map<number, ImageBitmap>()
+  vi.stubGlobal('createImageBitmap', vi.fn(async () => {
+    const idx = fetchedIndices[fetchedIndices.length - 1]
+    const bmp = mockBitmap()
+    bitmaps.set(idx, bmp)
+    return bmp
+  }))
+
+  // Load initial layer 0
+  const initialReq = store.requestLayer(0)
+  pendingByIndex.get(0)!.resolve(new Blob())
+  await initialReq
+  expect(store.activeLayerBitmap).toBe(bitmaps.get(0))
+
+  // Hold ArrowUp rapidly: 0 -> 1 -> 2 -> 3 while layer 1 is still decoding
+  store.stepLayer(1)
+  expect(store.currentLayerZMm).toBe(0.15)
+  store.stepLayer(1)
+  expect(store.currentLayerZMm).toBe(0.25)
+  store.stepLayer(1)
+  expect(store.currentLayerZMm).toBe(0.35)
+
+  // Strictly single-slot in-flight: only layer 1 was requested so far, never aborted!
+  expect(fetchedIndices).toEqual([0, 1])
+  expect(abortedSignals).toHaveLength(0)
+
+  // Layer 1 finishes -> publishes live immediately AND skips layer 2 straight to latest layer 3!
+  pendingByIndex.get(1)!.resolve(new Blob())
+  await vi.advanceTimersByTimeAsync(0)
+  expect(store.activeLayerBitmap).toBe(bitmaps.get(1))
+  expect(fetchedIndices).toEqual([0, 1, 3])
+  expect(store.loadingLayer).toBe(true)
+
+  // User continues holding to layer 5 before layer 3 finishes
+  store.stepLayer(1)
+  store.stepLayer(1)
+  expect(store.currentLayerIndex).toBe(5)
+  expect(store.currentLayerZMm).toBe(0.55)
+  expect(fetchedIndices).toEqual([0, 1, 3])
+
+  // Layer 3 finishes -> live update, then chases layer 5 (skipping layer 4)
+  pendingByIndex.get(3)!.resolve(new Blob())
+  await vi.advanceTimersByTimeAsync(0)
+  expect(store.activeLayerBitmap).toBe(bitmaps.get(3))
+  expect(fetchedIndices).toEqual([0, 1, 3, 5])
+
+  // Layer 5 finishes -> caught up, idle
+  pendingByIndex.get(5)!.resolve(new Blob())
+  await vi.advanceTimersByTimeAsync(0)
+  expect(store.activeLayerBitmap).toBe(bitmaps.get(5))
+  expect(store.loadingLayer).toBe(false)
 })
 
 it('exits clip preview on model or slice edits while keeping local display options instant', () => {

@@ -77,12 +77,66 @@ def test_uniform_scale_stays_on_local_axes_before_rotation():
     np.testing.assert_allclose(apply_matrix(vertex[None, :], matrix)[0], expected, atol=1e-12)
 
 
+def test_anisotropic_local_scale_applies_before_rotation_and_world_shrinkage():
+    rotation = (30.0, 20.0, 45.0)
+    local_scale = (1.5, 0.7, 2.2)
+    shrinkage = (1.15, 1.05, 1.25)
+    position = (4.0, -2.0, 7.0)
+    matrix = transform_matrix(position, rotation, local_scale, shrinkage)
+    rot = _rotation(*rotation)
+
+    vertices = np.array(
+        [
+            [3.0, -4.0, 5.0],
+            [-6.0, 2.0, -1.5],
+            [8.0, 9.0, 0.5],
+        ]
+    )
+    expected = np.empty_like(vertices)
+    for i, vertex in enumerate(vertices):
+        scaled_local = np.array(local_scale) * vertex
+        rotated = rot @ scaled_local
+        expected[i] = np.array(position) + np.array(shrinkage) * rotated
+
+    np.testing.assert_allclose(apply_matrix(vertices, matrix), expected, atol=1e-12)
+
+    # World-axis shrinkage after rotation must differ from combining k and s before rotation.
+    wrong_pre = (rot @ (np.array(shrinkage) * np.array(local_scale) * vertices[0])) + position
+    assert not np.allclose(wrong_pre, expected[0], atol=1e-6)
+
+
 def test_transform_spec_matrix_matches_function():
-    spec = TransformSpec((1, 2, 3), (10, 20, 30), 1.5, (0.8, 1.1, 1.3))
+    spec = TransformSpec((1, 2, 3), (10, 20, 30), (1.5, 0.8, 2.0), (0.8, 1.1, 1.3))
     assert np.allclose(
         spec.matrix(),
-        transform_matrix((1, 2, 3), (10, 20, 30), 1.5, (0.8, 1.1, 1.3)),
+        transform_matrix((1, 2, 3), (10, 20, 30), (1.5, 0.8, 2.0), (0.8, 1.1, 1.3)),
     )
+
+
+def test_transform_schema_supports_scale_and_legacy_uniform_scale():
+    from app.schemas import Transform
+
+    t_scale = Transform(
+        position_mm={"x": 10, "y": 20, "z": 5},
+        scale={"x": 1.2, "y": 2.0, "z": 0.5},
+    )
+    assert TransformSpec.from_payload(t_scale).scale == (1.2, 2.0, 0.5)
+
+    t_legacy = Transform(
+        position_mm={"x": 10, "y": 20, "z": 5},
+        uniform_scale=1.5,
+    )
+    assert TransformSpec.from_payload(t_legacy).scale == (1.5, 1.5, 1.5)
+
+    t_default = Transform(position_mm={"x": 10, "y": 20, "z": 5})
+    assert TransformSpec.from_payload(t_default).scale == (1.0, 1.0, 1.0)
+
+    t_both = Transform(
+        position_mm={"x": 10, "y": 20, "z": 5},
+        scale={"x": 2.0, "y": 1.0, "z": 0.5},
+        uniform_scale=3.0,
+    )
+    assert TransformSpec.from_payload(t_both).scale == (2.0, 1.0, 0.5)
 
 
 def test_layer_count_contract():

@@ -83,9 +83,9 @@ export function rawExtentsToBounds(extents: [number, number, number]): BoundsMM 
 }
 
 /**
- * Four-step world transform (strictly matching brief-v2.md §1 & dual-layer ModelRig):
- *   v_world = t + s ⊙ ( R_xyz(rx, ry, rz) · ( u · v_local ) )
- * 1. Uniform scale u
+ * Four-step world transform (strictly matching PRD_v3 §4 & dual-layer ModelRig):
+ *   v_world = t + s ⊙ ( R_xyz(rx, ry, rz) · ( k ⊙ v_local ) )
+ * 1. Local 3-axis scale k = (kx, ky, kz)
  * 2. Intrinsic Euler 'XYZ' rotation R
  * 3. World-axis anisotropic shrinkage s = (sx, sy, sz)
  * 4. World translation t = (tx, ty, tz)
@@ -97,10 +97,12 @@ export function transformPointFourStep(
   transform: ModelTransform,
   R = buildEulerXYZMatrix(transform.rotation_deg),
 ): [number, number, number] {
-  const u = transform.uniform_scale
-  const ux = vx * u
-  const uy = vy * u
-  const uz = vz * u
+  const kx = transform.scale.x
+  const ky = transform.scale.y
+  const kz = transform.scale.z
+  const ux = vx * kx
+  const uy = vy * ky
+  const uz = vz * kz
 
   const rx = R.m00 * ux + R.m01 * uy + R.m02 * uz
   const ry = R.m10 * ux + R.m11 * uy + R.m12 * uz
@@ -131,7 +133,9 @@ export function computeTransformedBoundsFromVertices(
     )
   }
 
-  const u = transform.uniform_scale
+  const kx = transform.scale.x
+  const ky = transform.scale.y
+  const kz = transform.scale.z
   const R = buildEulerXYZMatrix(transform.rotation_deg)
   const sx = transform.shrinkage.x
   const sy = transform.shrinkage.y
@@ -149,9 +153,9 @@ export function computeTransformedBoundsFromVertices(
 
   const count = vertices.length - (vertices.length % 3)
   for (let i = 0; i < count; i += 3) {
-    const ux = vertices[i] * u
-    const uy = vertices[i + 1] * u
-    const uz = vertices[i + 2] * u
+    const ux = vertices[i] * kx
+    const uy = vertices[i + 1] * ky
+    const uz = vertices[i + 2] * kz
 
     const wx = (R.m00 * ux + R.m01 * uy + R.m02 * uz) * sx + tx
     const wy = (R.m10 * ux + R.m11 * uy + R.m12 * uz) * sy + ty
@@ -194,14 +198,14 @@ export function computeTransformedBoundsFromBox(
  * Computes transformed bounds with translation = (0, 0, 0) for auto-drop and centering.
  */
 export function computeRotatedScaledBounds(
-  transform: Pick<ModelTransform, 'rotation_deg' | 'uniform_scale' | 'shrinkage'>,
+  transform: Pick<ModelTransform, 'rotation_deg' | 'scale' | 'shrinkage'>,
   vertices: ArrayLike<number> | null,
   rawBounds: BoundsMM,
 ): BoundsMM {
   const originTransform: ModelTransform = {
     position_mm: { x: 0, y: 0, z: 0 },
     rotation_deg: transform.rotation_deg,
-    uniform_scale: transform.uniform_scale,
+    scale: transform.scale,
     shrinkage: transform.shrinkage,
   }
   if (vertices && vertices.length >= 3) {
@@ -319,17 +323,26 @@ export function validateBoundsAgainstBuildVolume(
 }
 
 /**
- * Lay-on-Face quaternion alignment (brief-v2.md §6.6):
- * 1. n_rot = q_cur * n_local (strictly WITHOUT outer anisotropic shrinkage!)
- * 2. Shortest quaternion q_delta rotating n_rot to (0, 0, -1).
+ * Lay-on-Face quaternion alignment (PRD_v3 §4):
+ * 1. Correct local face normal for non-uniform local scale k: n_scaled = normalize(n_local / k)
+ * 2. n_rot = q_cur * n_scaled (strictly WITHOUT outer anisotropic shrinkage!)
+ * 3. Shortest quaternion q_delta rotating n_rot to (0, 0, -1).
  *    When n_rot ≈ (0, 0, +1) (180° opposite), rotate 180° around +X axis.
- * 3. q_new = q_delta * q_cur, converted back to intrinsic Euler 'XYZ' degrees.
+ * 4. q_new = q_delta * q_cur, converted back to intrinsic Euler 'XYZ' degrees.
  */
 export function computeLayOnFaceRotationDeg(
   localNormal: readonly [number, number, number],
   currentRotationDeg: Vec3,
+  localScale: Vec3 = { x: 1, y: 1, z: 1 },
 ): Vec3 {
-  const nLocal = new THREE.Vector3(localNormal[0], localNormal[1], localNormal[2])
+  const kx = localScale.x > 0 ? localScale.x : 1
+  const ky = localScale.y > 0 ? localScale.y : 1
+  const kz = localScale.z > 0 ? localScale.z : 1
+  const nLocal = new THREE.Vector3(
+    localNormal[0] / kx,
+    localNormal[1] / ky,
+    localNormal[2] / kz,
+  )
   if (nLocal.lengthSq() === 0) {
     return { ...currentRotationDeg }
   }

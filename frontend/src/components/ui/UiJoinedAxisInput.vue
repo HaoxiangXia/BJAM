@@ -28,7 +28,12 @@ function axisAriaLabel(axis: UiAxisField): string {
 
 <template>
   <div class="ui-joined-axis">
-    <span v-if="label" class="ui-joined-axis-label">{{ label }}</span>
+    <div v-if="label || $slots['label-extra']" class="ui-joined-axis-head">
+      <span v-if="label" class="ui-joined-axis-label">{{ label }}</span>
+      <div v-if="$slots['label-extra']" class="ui-joined-axis-extra">
+        <slot name="label-extra" />
+      </div>
+    </div>
     <div class="ui-joined-axis-row" :class="{ disabled }">
       <div v-for="axis in axes" :key="axis.key" class="ui-axis-cell">
         <span class="ui-axis-prefix">{{ axis.prefix }}</span>
@@ -56,10 +61,23 @@ function axisAriaLabel(axis: UiAxisField): string {
   gap: 4px;
 }
 
+.ui-joined-axis-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .ui-joined-axis-label {
   color: var(--text-secondary);
   font-size: var(--font-size-caption);
   line-height: 1.2;
+}
+
+.ui-joined-axis-extra {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
 }
 
 .ui-joined-axis-row {

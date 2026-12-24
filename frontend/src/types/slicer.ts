@@ -19,7 +19,7 @@ export interface BuildVolumePreset {
 export interface ModelTransform {
   position_mm: Vec3
   rotation_deg: Vec3
-  uniform_scale: number
+  scale: Vec3
   shrinkage: Vec3
 }
 

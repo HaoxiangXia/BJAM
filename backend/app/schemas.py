@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 _FINITE = ConfigDict(allow_inf_nan=False, extra="ignore", populate_by_name=True)
 
@@ -23,6 +25,16 @@ class Size3(BaseModel):
     z: float = Field(gt=0)
 
 
+class Scale3(BaseModel):
+    """Per-axis local scale before rotation (each axis > 0, default 1.0)."""
+
+    model_config = _FINITE
+
+    x: float = Field(default=1.0, gt=0)
+    y: float = Field(default=1.0, gt=0)
+    z: float = Field(default=1.0, gt=0)
+
+
 class Shrinkage3(BaseModel):
     """Sintering compensation per world axis (brief-v2 §3.4)."""
 
@@ -38,8 +50,17 @@ class Transform(BaseModel):
 
     position_mm: Vec3
     rotation_deg: Vec3 = Field(default_factory=lambda: Vec3(x=0.0, y=0.0, z=0.0))
-    uniform_scale: float = Field(default=1.0, gt=0)
+    scale: Scale3 = Field(default_factory=Scale3)
+    uniform_scale: float | None = Field(default=None, gt=0)
     shrinkage: Shrinkage3 = Field(default_factory=Shrinkage3)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _expand_uniform_scale(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("scale") is None and data.get("uniform_scale") is not None:
+            u = data["uniform_scale"]
+            return {**data, "scale": {"x": u, "y": u, "z": u}}
+        return data
 
 
 class SliceParams(BaseModel):

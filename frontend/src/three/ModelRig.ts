@@ -27,9 +27,9 @@ export function ensureGeometryNormals(mesh: THREE.Mesh): void {
 }
 
 /**
- * Dual-layer Transform Rig (brief-v2.md §1):
+ * Dual-layer Transform Rig (PRD_v3 §4):
  *   Outer worldGroup: scale = (sx, sy, sz), position = (tx, ty, tz)
- *   Inner modelNode:  scale.setScalar(u), rotation = Euler(rx, ry, rz, 'XYZ')
+ *   Inner modelNode:  scale = (kx, ky, kz), rotation = Euler(rx, ry, rz, 'XYZ')
  *   Unscaled gizmoProxy at scene root keeps TransformControls distortion-free.
  */
 export class ModelRig {
@@ -218,14 +218,22 @@ export class ModelRig {
       transform.position_mm.z,
     )
 
-    this.modelNode.scale.setScalar(transform.uniform_scale)
+    this.modelNode.scale.set(
+      transform.scale.x,
+      transform.scale.y,
+      transform.scale.z,
+    )
     this.modelNode.rotation.set(
       THREE.MathUtils.degToRad(transform.rotation_deg.x),
       THREE.MathUtils.degToRad(transform.rotation_deg.y),
       THREE.MathUtils.degToRad(transform.rotation_deg.z),
     )
 
-    this.ghostNode.scale.setScalar(transform.uniform_scale)
+    this.ghostNode.scale.set(
+      transform.scale.x,
+      transform.scale.y,
+      transform.scale.z,
+    )
     this.ghostNode.rotation.copy(this.modelNode.rotation)
 
     this.gizmoProxy.position.copy(this.worldGroup.position)

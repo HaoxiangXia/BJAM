@@ -18,7 +18,7 @@
 | **工作台模式** | `准备 / 预览` 双模式切换 + 2D 像素视图 / 双屏联动 | **单一沉浸式 3D 工作台**（移除 2D 视图与模式切换分页，通过 `clipPreviewEnabled` 自动/手动开合 3D 剖切） |
 | **视觉与组件体系** | 卡片嵌套表单 + Element Plus 默认混合样式 | **Blender 扁平高密度侧栏 + 6 个原子基础组件（`components/ui/`）+ 纯自定义暗色样式契约（`tokens.css` + `native-feel.css`，已移除 Element Plus）** |
 | **窗口与原生质感** | 系统默认标题栏（46px 顶栏）+ 视口底中悬浮条 | **40px 无边框一体化原生标题栏（`decorations: false` + 窗控按钮）+ 24px 窗口最底缘原生状态栏 + 全套 Native-Feel（禁小手光标、禁误选、首帧显窗防白屏）** |
-| **3D 打印盘与质感** | 基础渐隐网格 + 浅灰模型 | **清晰网格 + 高亮十字中线 + 贴地透视刻度数 + 偏置带箭头三轴 + 贴地尺寸标注 + 深枪灰哑光金属模型** |
+| **3D 打印盘与质感** | 基础渐隐网格 + 浅灰模型 | **清晰网格 + 高亮十字中线（`-Z` 仰视呈透明网格、实心底板背面剔除）+ 贴地透视刻度数 + 偏置带箭头三轴（`X/Y/Z` 字母始终正对视角）+ 贴地尺寸标注 + 深枪灰哑光金属模型** |
 | **版本号口径** | 2.0.0 | **全仓统一 `3.0.0`（界面展示 `v3.0`）** |
 
 ---
@@ -42,10 +42,10 @@
 1. **本地直读与第一刀永久缓存**：`.stl`（ASCII/Binary）与 `.step` / `.stp` 原生打开与拖拽导入，归一化并永久缓存为 `mesh.glb` + `candidate_faces.json` + `meta.json`。
 2. **单一沉浸式 3D 工作台与设计系统**：
    - `40px` 一体化无边框原生标题栏（左品牌 `BJAM // OS v3.0` + 文件选择器、中部留空可拖拽/双击最大化、右无边框 `UiTelemetryStrip` + 全屏唯一实心蓝 `UiButton(primary)`「开始切片」+ 原生窗控按钮 + 底缘 `2px` 蓝进度线）。
-   - `280px` 可折叠 Blender 扁平左侧栏（文件摘要头 + 条件越界告警条 + 5 个扁平 `UiSection`：`模型变换`、`打印缸尺寸`、`切片工艺`、`烧结收缩补偿`、`喷射与镜像`；4 处连体三格输入 `UiJoinedAxisInput` 数值左对齐紧跟轴标；草稿隔离提交）。
+   - `280px` 可折叠 Blender 扁平左侧栏（文件摘要头 + 条件越界告警条 + 5 个扁平 `UiSection`：`模型变换`、`打印缸尺寸`、`切片工艺`、`烧结收缩补偿`、`喷射与镜像`；5 处连体三格输入 `UiJoinedAxisInput`：`位置 (mm)`、`旋转 (°)`、`缩放 (%)`、`成型空间 (mm)`、`世界轴向`，数值左对齐紧跟轴标，草稿隔离提交）。其中 `模型变换` 将原单值「统一缩放」替换为 `缩放 (%)` 三格连体输入（`[X] [Y] [Z]`，范围 `1%–1000%`，默认 `100%`），并在 `缩放 (%)` 标签同行右侧放置紧凑 `[🔒 等比]` 切换按钮（默认开启，维持 1080p 一屏无滚动）：开启时修改任一轴会按当前三轴比例同步缩放其余两轴（如 `100 / 200 / 100` 改 `X` 为 `150` 时 `Y/Z` 同步变为 `300 / 150`）；关闭时 X/Y/Z 三轴完全独立拉伸。本版 3D 视口不新增缩放 Gizmo。
    - `Viewport3D` 全出血 3D 视口：顶部居中纯图标毛玻璃工具条（选择/移动/旋转/选底面 `F`/水平居中/贴合底面/剖切预览开关/重置视角）、右上角视角立方体与正交/透视/适配/辅助显示（幽灵轮廓或线框）按钮、右侧无外框悬浮 `LayerSlider`（无自动播放）、右下角统一 `1px` 细灰描边「当前层状态」遥测卡（Z 高度、覆盖率、画布像素、缓存命中与层覆盖率分布折线，**严禁左蓝线**）。
    - `24px` 窗口最底缘全宽原生状态栏 `StatusBar.vue`（左动态快捷键 / 中当前层信息 / 右缓存与系统状态）。
-3. **高精度 3D 打印盘舞台与金属质感**：`10 mm / 50 mm` 网格 + 高亮十字中线 + 贴地透视刻度数 + 偏置带箭头 `X/Y/Z` 三轴 + 贴地尺寸标注 + 极淡化立体边界框 + 深枪灰哑光金属模型材质。
+3. **高精度 3D 打印盘舞台与金属质感**：`10 mm / 50 mm` 网格 + 高亮十字中线 + 贴地透视刻度数 + 偏置带箭头 `X/Y/Z` 三轴 + 贴地尺寸标注 + 极淡化立体边界框 + 深枪灰哑光金属模型材质。从 `+Z` 俯视维持深色实心底板与清晰网格现状；从 `-Z` 仰视时，实心底板 `plate` 采用 `THREE.FrontSide` 背面剔除，网格 Shader 通过 `gl_FrontFacing` 去除背面填充、仅保留完全透明背景上的 `10 mm / 50 mm` 网格线与高亮十字中线，便于透视检查模型底面。偏置三轴末端的 `X / Y / Z` 三个字母使用 `THREE.Sprite`（Billboard），在旋转视角及切换透视/正交相机时始终正对镜头且字形端正；贴地刻度数字（`50, 100...`）与底边尺寸标注（如 `200 × 200 × 200 mm`）维持贴地不变。
 4. **桌面原生质感（Native-Feel）**：全局 `cursor: default`、全局 `user-select: none`（输入框除外）、拦截非输入区右键菜单与生产态浏览器刷新/缩放热键、`visible: false` + `#0D0F12` + 首帧 `show()` 防白屏、零拖沓折叠/切换动画、全局快捷键闭环（`Ctrl+O`/`F`/`G`/`R`/`P`/`↑`/`↓`/`Esc`/`Enter`）。
 5. **Windows 绿色便携版自动化构建**：GitHub Actions `windows-latest` 自动构建并产出 `BJAM-Slicer-Windows-Portable.zip`（`bjam-slicer.exe` + `bjam-backend.exe`）。
 
@@ -59,8 +59,9 @@
 
 1. **全局 Z-up 与 4 步矩阵顺序（严禁调换）**：
    - `THREE.Object3D.DEFAULT_UP.set(0, 0, 1)`。
-   - 变换顺序：`v_world = t + s ⊙ (R_xyz(rx, ry, rz) · (u · v_local))`。
-   - **贴底与悬空语义**：旋转 / 统一缩放 / 收缩确认提交后按补偿后真实世界 AABB 贴底（`min.z = 0`）；显式 Z 平移/数值提交与 X/Y 平移保留高度（允许 `min.z > 0` 悬空，切片前严禁将 `z_min` 归零）；水平居中保持 Z；选底面（`F`）确认强制贴底；`Esc`/取消不提交、不贴底、不标脏；草稿键入期不改 store。
+   - 变换顺序：`v_world = t + s ⊙ (R_xyz(rx, ry, rz) · (k ⊙ v_local))`，其中 `k = (kx, ky, kz)`（`kx, ky, kz > 0`，默认 `(1, 1, 1)`）为先于旋转 `R_xyz` 施加的模型局部三轴缩放，与旋转后施加的世界轴烧结收缩补偿 `s` 正交解耦（避免旋转后局部拉伸产生斜切变形）。
+   - **选底面（`F`）法向修正**：存在非等比缩放 `k` 时，候选底面局部法向 `n_local` 必须先按 `normalize(n_local / k)` 修正再计算贴底旋转，确保拉伸后的模型仍能严格平贴底面。
+   - **贴底与悬空语义**：旋转 / 缩放（等比或单轴） / 收缩确认提交后按补偿后真实世界 AABB 贴底（`min.z = 0`）；显式 Z 平移/数值提交与 X/Y 平移保留高度（允许 `min.z > 0` 悬空，切片前严禁将 `z_min` 归零）；水平居中保持 Z；选底面（`F`）确认强制贴底；`Esc`/取消不提交、不贴底、不标脏；草稿键入期不改 store。
    - **越界表现**：模型变警示红、**左侧文件摘要下方展开越界告警条**、「开始切片」禁用；**严禁在页面顶部弹出红色横幅提示越界**；服务端仍独立执行二次越界校验。
 2. **切层与像素映射**：
    - $\text{mm\_per\_px} = 25.4 / \text{DPI}$，$W = \lceil \text{bed}_X / \text{mm\_per\_px} \rceil$，$H = \lceil \text{bed}_Y / \text{mm\_per\_px} \rceil$；
@@ -82,7 +83,7 @@ Sidecar 仅监听 `127.0.0.1:{dynamic_port}`，CORS 放行开发态 Vite 源与 
 | `/api/models/open` | `POST` | JSON: `{"file_path": "..."}` | `model_id`, `filename`, `format`, `preview_mesh_url`, `raw_extents_mm`, `triangle_count`, `cached`, `candidate_faces`, `warnings` |
 | `/api/models/upload` | `POST` | Multipart `file`（纯浏览器开发态回退） | 同 `/api/models/open` |
 | `/api/models/{model_id}/mesh.glb` | `GET` | 无 | 缓存的归零二进制 `.glb` 文件流 |
-| `/api/slice/jobs` | `POST` | JSON: `model_id`, `bed_size_mm`, `transform`, `slice_params` | 服务端二次越界校验；返回 `202` + `job_id`, `status: "queued"` |
+| `/api/slice/jobs` | `POST` | JSON: `model_id`, `bed_size_mm`, `transform`（含 `scale: {x, y, z}`，各轴 `> 0` 默认 `{1, 1, 1}`；兼容旧 `uniform_scale`，缺失 `scale` 时展开到三轴）, `slice_params` | 服务端二次越界校验；返回 `202` + `job_id`, `status: "queued"` |
 | `/api/slice/jobs/{job_id}` | `GET` | 无 | `status`, `progress`, `completed_layers`, `total_layers`, `image_width_px`, `image_height_px`, `mm_per_px`, `transformed_bounds_mm`, `layers_meta` |
 | `/api/slice/jobs/{job_id}/layers/{index}` | `GET` | 无 | 单层 1-bit 无损 PNG 二进制流（`image/png`） |
 | `/api/slice/jobs/{job_id}` | `DELETE` | 无 | 取消任务并清理对应临时图层目录 |
@@ -93,4 +94,6 @@ Sidecar 仅监听 `127.0.0.1:{dynamic_port}`，CORS 放行开发态 Vite 源与 
 
 - [ ] **设计系统与桌面质感**：`tokens.css` / `native-feel.css` + 6 个原子组件完整复用；零硬编码色值、零 `cursor: pointer`、零 `9999px` 胶囊、右下角卡片无左蓝线、无顶部越界红条。
 - [ ] **布局与视觉复刻**：`40px` 无边框标题栏（含窗控按钮与 `v3.0`）+ `280px` 5 组扁平侧栏（1080p 一屏无滚动）+ `24px` 底部状态栏；3D 打印盘清晰呈现十字中线、贴地透视刻度数、偏置带箭头 `X/Y/Z` 三轴与深枪灰金属模型质感。
+- [ ] **三轴独立缩放与等比锁定**：侧栏 `缩放 (%)` 三格连体输入 + 同行 `[🔒 等比]` 切换按钮（默认开启），开启时按当前三轴比例联动、关闭时独立拉伸；前后端 `v_world = t + s ⊙ (R_xyz · (k ⊙ v_local))` 对齐且兼容旧 `uniform_scale` 请求；非等比缩放后选底面（`F`）经 `normalize(n_local / k)` 修正法向仍平贴底面。
+- [ ] **打印缸 `-Z` 透明网格与正对视角轴标**：从 `+Z` 俯视底板与网格保持原样，从 `-Z` 仰视实心底板背面剔除、仅呈透明背景上的网格线与十字中线；偏置三轴 `X / Y / Z` 字母（`THREE.Sprite`）在旋转视角与切换透视/正交相机时始终端正朝向镜头，贴地刻度与底边尺寸标注维持贴地不变。
 - [ ] **端到端闭环与回归**：后端 `pytest -q`（`version == "3.0.0"`）通过；前端 `bun run typecheck && bun run test && bun run build` 通过；Windows CI 成功产出 V3.0 绿色便携包并在真机复核 T1–T7（含原生拖入遮罩）。

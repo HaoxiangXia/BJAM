@@ -233,9 +233,45 @@ describe('Phase 4 business assembly', () => {
       expect(store.transform.position_mm.x).toBe(25.5)
       expect(positionX.props.value).toBe('25.5')
 
+      // 3-axis scale joined input + proportional lock toggle button (default locked)
+      const scaleLockBtn = nodesOf(host).find(
+        (node) => node.tag === 'button' && node.props['aria-label'] === '等比缩放锁定',
+      )!
+      expect(scaleLockBtn).toBeDefined()
+      expect(scaleLockBtn.props['aria-pressed']).toBe(true)
+
+      const scaleX = inputByLabel(host, '缩放 (%) X')
+      const scaleY = inputByLabel(host, '缩放 (%) Y')
+      const scaleZ = inputByLabel(host, '缩放 (%) Z')
+      expect(scaleX).toBeDefined()
+      expect(scaleY).toBeDefined()
+      expect(scaleZ).toBeDefined()
+
+      // Unlock -> stretch Y independently to 200%
+      scaleLockBtn.dispatch('onClick', new Event('click'))
+      await nextTick()
+      expect(scaleLockBtn.props['aria-pressed']).toBe(false)
+      scaleY.dispatch('onFocus', new Event('focus'))
+      scaleY.dispatch('onInput', { target: { value: '200' } })
+      scaleY.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.transform.scale).toEqual({ x: 1, y: 2, z: 1 })
+
+      // Re-lock -> changing X to 150% proportionally scales Y/Z to 300% / 150%
+      scaleLockBtn.dispatch('onClick', new Event('click'))
+      await nextTick()
+      expect(scaleLockBtn.props['aria-pressed']).toBe(true)
+      scaleX.dispatch('onFocus', new Event('focus'))
+      scaleX.dispatch('onInput', { target: { value: '150' } })
+      scaleX.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.transform.scale).toEqual({ x: 1.5, y: 3, z: 1.5 })
+
       store.sliceSubmitting = true
       await nextTick()
       expect(inputByLabel(host, '位置 (mm) X').props.disabled).toBe(true)
+      expect(inputByLabel(host, '缩放 (%) X').props.disabled).toBe(true)
+      expect(scaleLockBtn.props.disabled).toBe(true)
       expect(inputByLabel(host, '层厚').props.disabled).toBe(true)
       const mirrorX = nodesOf(host).find(
         (node) => node.tag === 'button' && textOf(node).includes('X 轴镜像'),

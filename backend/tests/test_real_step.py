@@ -18,7 +18,7 @@ from app.schemas import SliceJobRequest
 
 from .conftest import layer_array, make_slice_request, wait_for_job
 
-STEP_FILE = Path("/home/xiang/BJAM/A1侧吹挤出机固定.STEP")
+STEP_FILE = Path(__file__).resolve().parents[2] / "A1侧吹挤出机固定.STEP"
 
 pytestmark = pytest.mark.real_cad
 

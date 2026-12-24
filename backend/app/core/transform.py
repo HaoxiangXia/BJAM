@@ -1,9 +1,9 @@
-"""Frozen V2.0 transform math: the four-step matrix, AABB and layer geometry.
+"""Frozen V3.0 transform math: the four-step matrix, AABB and layer geometry.
 
-Convention (brief-v2 §1, PRD_v2 §5):
-    v_world = t + s ⊙ ( R_xyz · ( u · v_local ) )
+Convention (PRD_v3 §4):
+    v_world = t + s ⊙ ( R_xyz · ( k ⊙ v_local ) )
 
-1. uniform scale ``u`` (local axes)
+1. local 3-axis scale ``k = (kx, ky, kz)`` (local axes, before rotation)
 2. intrinsic XYZ Euler rotation ``R = Rx @ Ry @ Rz``
 3. world-axis shrinkage ``s`` applied *after* the rotation
 4. world translation ``t``
@@ -35,6 +35,13 @@ def _triple(value: Any) -> tuple[float, float, float]:
     return (float(value.x), float(value.y), float(value.z))
 
 
+def _scale_triple(value: Any) -> tuple[float, float, float]:
+    if isinstance(value, (int, float, np.floating, np.integer)):
+        u = float(value)
+        return (u, u, u)
+    return _triple(value)
+
+
 def rotation_matrix_xyz(rotation_deg: Any) -> np.ndarray:
     """3x3 intrinsic XYZ rotation, matching Three.js ``Euler('XYZ')``."""
     rx, ry, rz = (math.radians(v) for v in _triple(rotation_deg))
@@ -53,16 +60,25 @@ class TransformSpec:
 
     position_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    uniform_scale: float = 1.0
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     shrinkage: tuple[float, float, float] = (1.0, 1.0, 1.0)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "scale", _scale_triple(self.scale))
 
     @classmethod
     def from_payload(cls, payload: Any) -> "TransformSpec":
         """Build from the Pydantic ``Transform`` request object."""
+        raw_scale = getattr(payload, "scale", None)
+        if raw_scale is None:
+            uniform = getattr(payload, "uniform_scale", 1.0)
+            scale = _scale_triple(1.0 if uniform is None else uniform)
+        else:
+            scale = _scale_triple(raw_scale)
         return cls(
             position_mm=_triple(payload.position_mm),
             rotation_deg=_triple(payload.rotation_deg),
-            uniform_scale=float(payload.uniform_scale),
+            scale=scale,
             shrinkage=_triple(payload.shrinkage),
         )
 
@@ -70,7 +86,7 @@ class TransformSpec:
         return transform_matrix(
             self.position_mm,
             self.rotation_deg,
-            self.uniform_scale,
+            self.scale,
             self.shrinkage,
         )
 
@@ -78,13 +94,14 @@ class TransformSpec:
 def transform_matrix(
     position_mm: Any,
     rotation_deg: Any,
-    uniform_scale: float,
+    scale: Any,
     shrinkage: Any,
 ) -> np.ndarray:
-    """4x4 affine matrix for ``t + s ⊙ (R · (u · v))``."""
+    """4x4 affine matrix for ``t + s ⊙ (R · (k ⊙ v))``."""
     rotation = rotation_matrix_xyz(rotation_deg)
-    scale = np.asarray(_triple(shrinkage), dtype=np.float64)
-    linear = np.diag(scale) @ rotation * float(uniform_scale)
+    local_scale = np.asarray(_scale_triple(scale), dtype=np.float64)
+    world_shrink = np.asarray(_triple(shrinkage), dtype=np.float64)
+    linear = np.diag(world_shrink) @ rotation @ np.diag(local_scale)
     matrix = np.eye(4, dtype=np.float64)
     matrix[:3, :3] = linear
     matrix[:3, 3] = _triple(position_mm)

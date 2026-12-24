@@ -52,7 +52,7 @@ const POLL_INTERVAL_MS = 350
 const POLL_RETRIES = 3
 const LAYER_CACHE_CAPACITY = 30
 const PREFETCH_RADIUS = 3
-const PREFETCH_DEBOUNCE_MS = 70
+const PREFETCH_DEBOUNCE_MS = 120
 
 interface SliceSnapshot extends SliceJobCreateRequest {
   readonly revision: number
@@ -96,18 +96,19 @@ export const useSlicerStore = defineStore('slicer', () => {
   })
   let activeUploadController: AbortController | null = null
 
-  // Transform state (4-step: u -> R_xyz -> shrinkage -> position)
+  // Transform state (4-step: local scale k -> R_xyz -> shrinkage s -> position t)
   const transform = reactive<ModelTransform>({
     position_mm: { x: buildVolume.x / 2, y: buildVolume.y / 2, z: 0 },
     rotation_deg: { x: 0, y: 0, z: 0 },
-    uniform_scale: 1.0,
+    scale: { x: 1.0, y: 1.0, z: 1.0 },
     shrinkage: { ...SINTERING_IDENTITY },
   })
+  const scaleUniformLock = ref(true)
 
   interface TransformSnapshot {
     position_mm: Vec3
     rotation_deg: Vec3
-    uniform_scale: number
+    scale: Vec3
   }
   const gizmoSnapshot = shallowRef<TransformSnapshot | null>(null)
 
@@ -149,8 +150,12 @@ export const useSlicerStore = defineStore('slicer', () => {
   const displayedLayer = shallowRef<DisplayedLayer | null>(null)
   const activeLayerBitmap = computed(() => displayedLayer.value?.bitmap ?? null)
   const activeLayerTexture = computed(() => displayedLayer.value?.texture ?? null)
-  const currentLayerMeta = computed(() => displayedLayer.value?.meta ?? null)
-  const currentLayerZMm = computed(() => displayedLayer.value?.zMm ?? null)
+  const targetLayerMeta = computed<LayerMeta | null>(() => {
+    if (!clipPreviewEnabled.value || !hasCompletedSlice.value) return null
+    return sliceJob.value?.layers_meta[currentLayerIndex.value] ?? null
+  })
+  const currentLayerMeta = computed(() => targetLayerMeta.value ?? displayedLayer.value?.meta ?? null)
+  const currentLayerZMm = computed(() => currentLayerMeta.value?.z_mm ?? null)
   const layerDownsampled = computed(() => {
     const layer = displayedLayer.value
     return Boolean(layer?.texture && layer.texture.image !== layer.bitmap)
@@ -159,6 +164,7 @@ export const useSlicerStore = defineStore('slicer', () => {
   let activeLayerFetchController: AbortController | null = null
   let prefetchController: AbortController | null = null
   let prefetchDebounceTimer: number | null = null
+  let lastStepDirection: 1 | -1 = 1
 
   const rawBounds = computed(() => {
     if (!uploadedModel.value) return null
@@ -262,15 +268,23 @@ export const useSlicerStore = defineStore('slicer', () => {
     }
   }
 
-  function stopLayerRequests() {
-    activeLayerFetchController?.abort()
-    activeLayerFetchController = null
+  function cancelPrefetch() {
     prefetchController?.abort()
     prefetchController = null
     if (prefetchDebounceTimer !== null) {
       window.clearTimeout(prefetchDebounceTimer)
       prefetchDebounceTimer = null
     }
+  }
+
+  function abortActiveLayerFetch() {
+    activeLayerFetchController?.abort()
+    activeLayerFetchController = null
+  }
+
+  function stopLayerRequests() {
+    abortActiveLayerFetch()
+    cancelPrefetch()
   }
 
   function releaseDisplayedLayer(keepBitmap: boolean) {
@@ -310,11 +324,7 @@ export const useSlicerStore = defineStore('slicer', () => {
   }
 
   function schedulePrefetch(jobId: string, centerIndex: number) {
-    if (prefetchDebounceTimer !== null) {
-      window.clearTimeout(prefetchDebounceTimer)
-      prefetchDebounceTimer = null
-    }
-    prefetchController?.abort()
+    cancelPrefetch()
     const bitmap = displayedLayer.value?.bitmap
     const capacity = bitmap ? layerCache.availableEntries(imageBytes(bitmap)) : 0
     if (capacity === 0) return
@@ -323,15 +333,26 @@ export const useSlicerStore = defineStore('slicer', () => {
       prefetchDebounceTimer = null
       const job = sliceJob.value
       const total = job?.total_layers ?? 0
-      if (!job || job.job_id !== jobId || job.status !== 'completed' || total <= 0) return
+      if (
+        !job ||
+        job.job_id !== jobId ||
+        job.status !== 'completed' ||
+        !clipPreviewEnabled.value ||
+        activeLayerFetchController !== null ||
+        total <= 0
+      ) {
+        return
+      }
 
       const controller = new AbortController()
       prefetchController = controller
 
       const targets: number[] = []
       for (let d = 1; d <= PREFETCH_RADIUS; d++) {
-        if (centerIndex + d < total) targets.push(centerIndex + d)
-        if (centerIndex - d >= 0) targets.push(centerIndex - d)
+        const forward = centerIndex + d * lastStepDirection
+        const backward = centerIndex - d * lastStepDirection
+        if (forward >= 0 && forward < total) targets.push(forward)
+        if (backward >= 0 && backward < total) targets.push(backward)
       }
 
       void (async () => {
@@ -345,7 +366,7 @@ export const useSlicerStore = defineStore('slicer', () => {
               return
             }
             layerCache.set(idx, bmp)
-            cacheCount.value = layerCache.size + 1
+            cacheCount.value = layerCache.size + (displayedLayer.value ? 1 : 0)
           } catch {
             if (controller.signal.aborted) return
           }
@@ -362,6 +383,33 @@ export const useSlicerStore = defineStore('slicer', () => {
   function publishLayer(layer: DisplayedLayer) {
     layerCache.reserve(imageBytes(layer.bitmap) + textureBytes(layer.texture, layer.bitmap))
     displayedLayer.value = layer
+    cacheCount.value = layerCache.size + 1
+  }
+
+  function showDisplayedLayer(
+    jobId: string,
+    index: number,
+    meta: LayerMeta,
+    bitmap: ImageBitmap,
+  ) {
+    const previous = displayedLayer.value
+    const texture = needs3DSliceTexture.value ? createLayerTexture(bitmap) : null
+    publishLayer({
+      jobId,
+      index,
+      meta,
+      zMm: meta.z_mm,
+      bitmap,
+      texture,
+    })
+    if (previous) {
+      previous.texture?.dispose()
+      if (previous.jobId === jobId && previous.index !== index) {
+        layerCache.set(previous.index, previous.bitmap)
+      } else if (previous.bitmap !== bitmap) {
+        previous.bitmap.close()
+      }
+    }
     cacheCount.value = layerCache.size + 1
   }
 
@@ -383,48 +431,107 @@ export const useSlicerStore = defineStore('slicer', () => {
   async function requestLayer(index: number) {
     const job = sliceJob.value
     const meta = job?.layers_meta[index]
-    if (!job || job.status !== 'completed' || !meta || index !== currentLayerIndex.value) return
-    if (displayedLayer.value?.index === index) return
-    stopLayerRequests()
-    const cached = layerCache.take(index)
-    releaseDisplayedLayer(true)
-    cacheCount.value = layerCache.size
-    layerLoadError.value = null
-    const showBitmap = (bitmap: ImageBitmap) => {
-      publishLayer({
-        jobId: job.job_id,
-        index,
-        meta,
-        zMm: meta.z_mm,
-        bitmap,
-        texture: needs3DSliceTexture.value ? createLayerTexture(bitmap) : null,
-      })
-      schedulePrefetch(job.job_id, index)
-    }
-    if (cached) {
+    if (!job || job.status !== 'completed' || !meta || !clipPreviewEnabled.value) return
+    if (index !== currentLayerIndex.value) return
+
+    // Never let background prefetch compete with active scrubbing on low-core CPUs.
+    cancelPrefetch()
+
+    if (displayedLayer.value?.jobId === job.job_id && displayedLayer.value.index === index) {
+      abortActiveLayerFetch()
       loadingLayer.value = false
-      showBitmap(cached)
+      layerLoadError.value = null
+      schedulePrefetch(job.job_id, index)
       return
     }
 
-    const controller = new AbortController()
-    activeLayerFetchController = controller
+    const cached = layerCache.take(index)
+    if (cached) {
+      abortActiveLayerFetch()
+      loadingLayer.value = false
+      layerLoadError.value = null
+      showDisplayedLayer(job.job_id, index, meta, cached)
+      schedulePrefetch(job.job_id, index)
+      return
+    }
+
+    // Keep the single in-flight decode alive so rapid key-repeat / slider scrubbing
+    // renders live frames continuously instead of starving via per-tick abort.
+    if (activeLayerFetchController) {
+      loadingLayer.value = true
+      return
+    }
+
+    layerLoadError.value = null
     loadingLayer.value = true
 
-    try {
-      const bmp = await fetchAndDecodeBitmap(job.job_id, index, controller.signal)
-      if (controller.signal.aborted || sliceJob.value?.job_id !== job.job_id) {
-        bmp.close()
+    while (true) {
+      const liveJob = sliceJob.value
+      const targetIndex = currentLayerIndex.value
+      const targetMeta = liveJob?.layers_meta[targetIndex]
+      if (
+        !liveJob ||
+        liveJob.job_id !== job.job_id ||
+        liveJob.status !== 'completed' ||
+        !clipPreviewEnabled.value ||
+        !targetMeta
+      ) {
+        loadingLayer.value = false
         return
       }
-      showBitmap(bmp)
-    } catch (err) {
-      if (controller.signal.aborted) return
-      layerLoadError.value = err instanceof Error ? err.message : '切片图像加载失败'
-    } finally {
-      if (activeLayerFetchController === controller) {
-        activeLayerFetchController = null
+
+      if (displayedLayer.value?.jobId === liveJob.job_id && displayedLayer.value.index === targetIndex) {
         loadingLayer.value = false
+        layerLoadError.value = null
+        schedulePrefetch(liveJob.job_id, targetIndex)
+        return
+      }
+
+      const cachedTarget = layerCache.take(targetIndex)
+      if (cachedTarget) {
+        loadingLayer.value = false
+        layerLoadError.value = null
+        showDisplayedLayer(liveJob.job_id, targetIndex, targetMeta, cachedTarget)
+        schedulePrefetch(liveJob.job_id, targetIndex)
+        return
+      }
+
+      const controller = new AbortController()
+      activeLayerFetchController = controller
+      loadingLayer.value = true
+
+      try {
+        const bmp = await fetchAndDecodeBitmap(liveJob.job_id, targetIndex, controller.signal)
+        if (
+          controller.signal.aborted ||
+          sliceJob.value?.job_id !== liveJob.job_id ||
+          !clipPreviewEnabled.value
+        ) {
+          bmp.close()
+          return
+        }
+        layerLoadError.value = null
+        showDisplayedLayer(liveJob.job_id, targetIndex, targetMeta, bmp)
+      } catch (err) {
+        if (controller.signal.aborted) return
+        if (sliceJob.value?.job_id !== liveJob.job_id || !clipPreviewEnabled.value) return
+        if (currentLayerIndex.value === targetIndex) {
+          releaseDisplayedLayer(true)
+          cacheCount.value = layerCache.size
+          layerLoadError.value = err instanceof Error ? err.message : '切片图像加载失败'
+          loadingLayer.value = false
+          return
+        }
+      } finally {
+        if (activeLayerFetchController === controller) {
+          activeLayerFetchController = null
+        }
+      }
+
+      if (currentLayerIndex.value === targetIndex) {
+        loadingLayer.value = false
+        schedulePrefetch(liveJob.job_id, targetIndex)
+        return
       }
     }
   }
@@ -436,6 +543,9 @@ export const useSlicerStore = defineStore('slicer', () => {
       return
     }
     const clamped = Math.max(0, Math.min(total - 1, Math.round(index)))
+    if (clamped !== currentLayerIndex.value) {
+      lastStepDirection = clamped > currentLayerIndex.value ? 1 : -1
+    }
     if (clamped === currentLayerIndex.value && loadingLayer.value) return
     currentLayerIndex.value = clamped
     if (hasCompletedSlice.value && clipPreviewEnabled.value) {
@@ -510,7 +620,11 @@ export const useSlicerStore = defineStore('slicer', () => {
 
   function applyLayOnFace(face: CandidateFace) {
     if (!uploadedModel.value || !rawBounds.value) return
-    const nextRot = computeLayOnFaceRotationDeg(face.normal, transform.rotation_deg)
+    const nextRot = computeLayOnFaceRotationDeg(
+      face.normal,
+      transform.rotation_deg,
+      transform.scale,
+    )
     transform.rotation_deg.x = nextRot.x
     transform.rotation_deg.y = nextRot.y
     transform.rotation_deg.z = nextRot.z
@@ -568,7 +682,9 @@ export const useSlicerStore = defineStore('slicer', () => {
     transform.rotation_deg.x = 0
     transform.rotation_deg.y = 0
     transform.rotation_deg.z = 0
-    transform.uniform_scale = 1.0
+    transform.scale.x = 1.0
+    transform.scale.y = 1.0
+    transform.scale.z = 1.0
     centerXY()
     dropToBed()
     markSliceDirty()
@@ -599,11 +715,65 @@ export const useSlicerStore = defineStore('slicer', () => {
     markSliceDirty()
   }
 
-  function setUniformScalePct(pct: number) {
+  function setScaleUniformLock(locked: boolean) {
+    scaleUniformLock.value = locked
+  }
+
+  function toggleScaleUniformLock() {
+    scaleUniformLock.value = !scaleUniformLock.value
+  }
+
+  const MIN_SCALE = 0.01
+  const MAX_SCALE = 10
+
+  function setScaleAxisPct(axis: 'x' | 'y' | 'z', pct: number) {
     if (!Number.isFinite(pct) || pct <= 0) return
-    const nextScale = Math.max(0.01, Math.min(100, roundTo(pct / 100, 6)))
-    if (Math.abs(nextScale - transform.uniform_scale) <= 1e-6) return
-    transform.uniform_scale = nextScale
+    const target = Math.max(MIN_SCALE, Math.min(MAX_SCALE, roundTo(pct / 100, 6)))
+    const prev = transform.scale[axis]
+    if (Math.abs(target - prev) <= 1e-6) return
+
+    let nx = transform.scale.x
+    let ny = transform.scale.y
+    let nz = transform.scale.z
+
+    if (scaleUniformLock.value && prev > 0) {
+      const rawFactor = target / prev
+      const minFactor = Math.max(
+        MIN_SCALE / transform.scale.x,
+        MIN_SCALE / transform.scale.y,
+        MIN_SCALE / transform.scale.z,
+      )
+      const maxFactor = Math.min(
+        MAX_SCALE / transform.scale.x,
+        MAX_SCALE / transform.scale.y,
+        MAX_SCALE / transform.scale.z,
+      )
+      const factor = Math.max(minFactor, Math.min(maxFactor, rawFactor))
+      nx = Math.max(MIN_SCALE, Math.min(MAX_SCALE, roundTo(transform.scale.x * factor, 6)))
+      ny = Math.max(MIN_SCALE, Math.min(MAX_SCALE, roundTo(transform.scale.y * factor, 6)))
+      nz = Math.max(MIN_SCALE, Math.min(MAX_SCALE, roundTo(transform.scale.z * factor, 6)))
+      if (Math.abs(factor - rawFactor) <= 1e-9) {
+        if (axis === 'x') nx = target
+        else if (axis === 'y') ny = target
+        else nz = target
+      }
+    } else {
+      if (axis === 'x') nx = target
+      else if (axis === 'y') ny = target
+      else nz = target
+    }
+
+    if (
+      Math.abs(nx - transform.scale.x) <= 1e-6 &&
+      Math.abs(ny - transform.scale.y) <= 1e-6 &&
+      Math.abs(nz - transform.scale.z) <= 1e-6
+    ) {
+      return
+    }
+
+    transform.scale.x = nx
+    transform.scale.y = ny
+    transform.scale.z = nz
     dropToBed()
     markSliceDirty()
   }
@@ -640,7 +810,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     gizmoSnapshot.value = {
       position_mm: { ...transform.position_mm },
       rotation_deg: { ...transform.rotation_deg },
-      uniform_scale: transform.uniform_scale,
+      scale: { ...transform.scale },
     }
   }
 
@@ -652,7 +822,9 @@ export const useSlicerStore = defineStore('slicer', () => {
       snap.rotation_deg.x !== transform.rotation_deg.x ||
       snap.rotation_deg.y !== transform.rotation_deg.y ||
       snap.rotation_deg.z !== transform.rotation_deg.z ||
-      snap.uniform_scale !== transform.uniform_scale
+      snap.scale.x !== transform.scale.x ||
+      snap.scale.y !== transform.scale.y ||
+      snap.scale.z !== transform.scale.z
     )
   }
 
@@ -682,7 +854,9 @@ export const useSlicerStore = defineStore('slicer', () => {
     transform.rotation_deg.x = snap.rotation_deg.x
     transform.rotation_deg.y = snap.rotation_deg.y
     transform.rotation_deg.z = snap.rotation_deg.z
-    transform.uniform_scale = snap.uniform_scale
+    transform.scale.x = snap.scale.x
+    transform.scale.y = snap.scale.y
+    transform.scale.z = snap.scale.z
   }
 
   /**
@@ -737,7 +911,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     meshVertices.value = null
     uploadedModel.value = model
     transform.rotation_deg = { x: 0, y: 0, z: 0 }
-    transform.uniform_scale = 1.0
+    transform.scale = { x: 1.0, y: 1.0, z: 1.0 }
     transform.shrinkage = { ...SINTERING_IDENTITY }
     layOnFaceActive.value = false
     sliceError.value = null
@@ -932,7 +1106,7 @@ export const useSlicerStore = defineStore('slicer', () => {
       transform: Object.freeze({
         position_mm: Object.freeze({ ...transform.position_mm }),
         rotation_deg: Object.freeze({ ...transform.rotation_deg }),
-        uniform_scale: transform.uniform_scale,
+        scale: Object.freeze({ ...transform.scale }),
         shrinkage: Object.freeze({ ...transform.shrinkage }),
       }),
       slice_params: Object.freeze({ ...sliceParams }),
@@ -1016,6 +1190,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     clearUploadError,
     onPreviewMeshLoaded,
     transform,
+    scaleUniformLock,
     worldBounds,
     bottomZ,
     boundsValidation,
@@ -1024,7 +1199,9 @@ export const useSlicerStore = defineStore('slicer', () => {
     setPositionAxis,
     setBottomZ,
     setRotationDeg,
-    setUniformScalePct,
+    setScaleUniformLock,
+    toggleScaleUniformLock,
+    setScaleAxisPct,
     setShrinkageAxis,
     applyShrinkagePreset,
     beginGizmoTransform,

@@ -4,7 +4,12 @@ import { TransformControls } from 'three/examples/jsm/controls/TransformControls
 import { describe, expect, it, vi } from 'vitest'
 import { useSlicerStore } from '../../stores/slicerStore'
 import { ModelRig, ensureGeometryNormals } from '../../three/ModelRig'
-import { OnDemandRenderLoop, restrictRotateGizmoToSingleAxes } from '../../three/SceneManager'
+import {
+  OnDemandRenderLoop,
+  SceneManager,
+  disposeObjectHierarchy,
+  restrictRotateGizmoToSingleAxes,
+} from '../../three/SceneManager'
 import { LayOnFaceOverlay } from '../../three/LayOnFaceOverlay'
 import { SliceClipPreview } from '../../three/SliceClipPreview'
 import type { ModelTransform } from '../../types/slicer'
@@ -38,7 +43,7 @@ describe('V2 4-step transform & dual-layer Three.js AABB parity', () => {
     const transform: ModelTransform = {
       position_mm: { x: 112.5, y: 88.25, z: 24.1 },
       rotation_deg: { x: 35, y: -22.5, z: 48 },
-      uniform_scale: 1.25,
+      scale: { x: 1.5, y: 0.85, z: 1.9 },
       shrinkage: { x: 1.15, y: 1.18, z: 1.35 },
     }
 
@@ -53,7 +58,7 @@ describe('V2 4-step transform & dual-layer Three.js AABB parity', () => {
     const mesh = new THREE.Mesh(geo)
     modelNode.add(mesh)
 
-    modelNode.scale.setScalar(transform.uniform_scale)
+    modelNode.scale.set(transform.scale.x, transform.scale.y, transform.scale.z)
     modelNode.rotation.order = 'XYZ'
     modelNode.rotation.set(
       THREE.MathUtils.degToRad(transform.rotation_deg.x),
@@ -90,7 +95,7 @@ describe('V2 4-step transform & dual-layer Three.js AABB parity', () => {
     const rotScaled = computeRotatedScaledBounds(
       {
         rotation_deg: { x: 90, y: 0, z: 0 },
-        uniform_scale: 1.0,
+        scale: { x: 1.0, y: 1.0, z: 1.0 },
         shrinkage: { x: 1.18, y: 1.18, z: 1.22 },
       },
       rawVertices,
@@ -321,6 +326,31 @@ describe('Lay on Face quaternion alignment', () => {
       radians(rotation.x), radians(rotation.y), radians(rotation.z),
     ))
     expect(aligned.distanceTo(new THREE.Vector3(0, 0, -1))).toBeLessThan(0.00002)
+  })
+
+  it('corrects local normal by normalize(n_local / k) so non-uniformly scaled oblique faces lay flat on bed', () => {
+    // Oblique face with local normal (1, 1, 1) passing through (10, 0, 0), (0, 10, 0), (0, 0, 10)
+    const localNormal: [number, number, number] = [1, 1, 1]
+    const localScale = { x: 2.0, y: 0.75, z: 1.5 }
+    const currentRot = { x: 18, y: -27, z: 40 }
+    const nextRot = computeLayOnFaceRotationDeg(localNormal, currentRot, localScale)
+
+    const transform: ModelTransform = {
+      position_mm: { x: 100, y: 100, z: 50 },
+      rotation_deg: nextRot,
+      scale: localScale,
+      shrinkage: { x: 1.12, y: 1.18, z: 1.25 },
+    }
+    const p1 = transformPointFourStep(10, 0, 0, transform)
+    const p2 = transformPointFourStep(0, 10, 0, transform)
+    const p3 = transformPointFourStep(0, 0, 10, transform)
+    // All three vertices of the stretched oblique face must share the exact same world Z height.
+    expect(p1[2]).toBeCloseTo(p2[2], 3)
+    expect(p2[2]).toBeCloseTo(p3[2], 3)
+
+    // And an interior point (0, 0, 0) on the opposite side of the normal must sit strictly ABOVE the face.
+    const interior = transformPointFourStep(0, 0, 0, transform)
+    expect(interior[2]).toBeGreaterThan(p1[2] + 1)
   })
 
   it('rejects a back candidate occluded by the model surface', () => {
@@ -555,7 +585,7 @@ describe('3D slice preview', () => {
       const transform: ModelTransform = {
         position_mm: { x: 115, y: 90, z: 10 },
         rotation_deg: { x: 15, y: -20, z: 35 },
-        uniform_scale: 1.2,
+        scale: { x: 1.2, y: 0.9, z: 1.4 },
         shrinkage: { x: 1.05, y: 1.3, z: 1.1 },
       }
       const localPoint = new THREE.Vector3(2, -3, 1)
@@ -762,8 +792,9 @@ describe('Operation-end bed drop & free Z translate regressions', () => {
 
     store.setBottomZ(12)
     expect(store.bottomZ).toBeCloseTo(12, 3)
-    store.setUniformScalePct(150)
+    store.setScaleAxisPct('x', 150)
     expect(store.bottomZ).toBeCloseTo(0, 3)
+    expect(store.transform.scale).toEqual({ x: 1.5, y: 1.5, z: 1.5 })
 
     store.setBottomZ(8)
     store.setShrinkageAxis('z', 1.2)
@@ -807,10 +838,113 @@ describe('Operation-end bed drop & free Z translate regressions', () => {
 
     // Unchanged numeric confirmations for rotation, scale, shrinkage
     store.setRotationDeg('x', 0)
-    store.setUniformScalePct(100)
+    store.setScaleAxisPct('x', 100)
     store.setShrinkageAxis('x', 1.0)
     store.applyShrinkagePreset({ x: 1.0, y: 1.0, z: 1.0 })
     expect(store.bottomZ).toBeCloseTo(15, 3)
     expect(store.sliceDirty).toBe(false)
+  })
+
+  it('supports 3-axis independent scaling and proportional lock ratio preservation', () => {
+    const store = setupStoreWithBoxModel()
+    expect(store.scaleUniformLock).toBe(true)
+    expect(store.transform.scale).toEqual({ x: 1, y: 1, z: 1 })
+
+    // Unlock -> independent Y stretch to 200%
+    store.setScaleUniformLock(false)
+    store.setBottomZ(10)
+    store.setScaleAxisPct('y', 200)
+    expect(store.transform.scale).toEqual({ x: 1, y: 2, z: 1 })
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+
+    // Re-lock -> changing X from 100% to 150% scales Y/Z proportionally to 300% / 150%
+    store.setScaleUniformLock(true)
+    store.setScaleAxisPct('x', 150)
+    expect(store.transform.scale.x).toBeCloseTo(1.5, 6)
+    expect(store.transform.scale.y).toBeCloseTo(3.0, 6)
+    expect(store.transform.scale.z).toBeCloseTo(1.5, 6)
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+
+    // Locked boundary clamping preserves 1:2:1 ratio without exceeding 1000% on Y
+    store.setScaleAxisPct('x', 600)
+    expect(store.transform.scale.x).toBeCloseTo(5.0, 6)
+    expect(store.transform.scale.y).toBeCloseTo(10.0, 6)
+    expect(store.transform.scale.z).toBeCloseTo(5.0, 6)
+  })
+})
+
+describe('V3 build chamber -Z transparent grid & billboard axis sprites', () => {
+  it('uses FrontSide plate, gl_FrontFacing transparent grid shader, Sprite X/Y/Z labels, and flat scale labels', () => {
+    const mockCtx = {
+      font: '',
+      textAlign: '',
+      textBaseline: '',
+      fillStyle: '',
+      measureText: () => ({ width: 24 }),
+      scale: vi.fn(),
+      clearRect: vi.fn(),
+      fillText: vi.fn(),
+    }
+    vi.stubGlobal('document', {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => mockCtx,
+      }),
+    })
+    try {
+      const bedGroup = new THREE.Group()
+      const fakeMgr = {
+        bedGroup,
+        keyLight: new THREE.DirectionalLight(),
+        keyLightTarget: new THREE.Object3D(),
+        rimLight: new THREE.DirectionalLight(),
+        fillLight: new THREE.DirectionalLight(),
+        requestRender: vi.fn(),
+      }
+
+      SceneManager.prototype.rebuildBuildChamber.call(fakeMgr, { x: 200, y: 200, z: 200 })
+
+      const plate = bedGroup.getObjectByName('bed-plate') as THREE.Mesh<
+        THREE.PlaneGeometry,
+        THREE.MeshStandardMaterial
+      >
+      expect(plate).toBeDefined()
+      expect(plate.material.side).toBe(THREE.FrontSide)
+
+      const grid = bedGroup.getObjectByName('bed-grid') as THREE.Mesh<
+        THREE.PlaneGeometry,
+        THREE.ShaderMaterial
+      >
+      expect(grid).toBeDefined()
+      expect(grid.material.side).toBe(THREE.DoubleSide)
+      expect(grid.material.transparent).toBe(true)
+      expect(grid.material.fragmentShader).toContain('gl_FrontFacing')
+      expect(grid.material.fragmentShader).toContain('discard')
+
+      const sprites = bedGroup.children.filter((child) => (child as THREE.Sprite).isSprite)
+      expect(sprites.map((s) => s.name).sort()).toEqual([
+        'axis-label-X',
+        'axis-label-Y',
+        'axis-label-Z',
+      ])
+
+      // Scale ticks numbers and dimension caption remain flat PlaneGeometry meshes (not sprites)
+      const flatLabelMeshes = bedGroup.children.filter(
+        (child) =>
+          (child as THREE.Mesh).isMesh &&
+          ((child as THREE.Mesh).material as THREE.MeshBasicMaterial).isMeshBasicMaterial &&
+          Boolean(((child as THREE.Mesh).material as THREE.MeshBasicMaterial).map),
+      )
+      expect(flatLabelMeshes.length).toBeGreaterThanOrEqual(7) // 3 X ticks + 3 Y ticks + 1 dimension caption
+
+      // Rebuilding chamber disposes sprite materials without disposing Three.js's shared Sprite geometry
+      const sharedSpriteGeo = (sprites[0] as THREE.Sprite).geometry
+      const geoDisposeSpy = vi.spyOn(sharedSpriteGeo, 'dispose')
+      disposeObjectHierarchy(bedGroup)
+      expect(geoDisposeSpy).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

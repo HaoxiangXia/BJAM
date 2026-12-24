@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { AlertTriangle, ChevronLeft, ChevronRight } from 'lucide-vue-next'
+import { AlertTriangle, ChevronLeft, ChevronRight, Lock, LockOpen } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import { useSlicerStore } from '../stores/slicerStore'
 import type { PolarityMode } from '../types/slicer'
@@ -65,9 +65,29 @@ const totalLayers = computed(() => {
   return store.sliceEstimates.estimatedLayers
 })
 
-const uniformScalePct = computed(
-  () => Math.round(store.transform.uniform_scale * 1000) / 10,
-)
+const scaleAxes = computed<UiAxisField[]>(() => {
+  const { x, y, z } = store.transform.scale
+  const minFactor = store.scaleUniformLock
+    ? Math.max(0.01 / x, 0.01 / y, 0.01 / z)
+    : null
+  const maxFactor = store.scaleUniformLock
+    ? Math.min(10 / x, 10 / y, 10 / z)
+    : null
+  const axisField = (key: 'x' | 'y' | 'z', prefix: string, value: number): UiAxisField => ({
+    key,
+    prefix,
+    value: Math.round(value * 1000) / 10,
+    min: minFactor !== null ? Math.ceil(value * minFactor * 1000) / 10 : 1,
+    max: maxFactor !== null ? Math.floor(value * maxFactor * 1000) / 10 : 1000,
+    step: 1,
+    precision: 1,
+  })
+  return [
+    axisField('x', 'X', x),
+    axisField('y', 'Y', y),
+    axisField('z', 'Z', z),
+  ]
+})
 
 const positionAxes = computed<UiAxisField[]>(() => [
   { key: 'x', prefix: 'X', value: store.transform.position_mm.x, step: 1, precision: 1 },
@@ -274,17 +294,28 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
           :disabled="locked"
           @commit="(payload) => commitAxis(payload, store.setRotationDeg)"
         />
-        <UiNumberInput
-          label="统一缩放"
-          :model-value="uniformScalePct"
-          unit="%"
-          :min="1"
-          :max="1000"
-          :step="1"
-          :precision="1"
+        <UiJoinedAxisInput
+          label="缩放 (%)"
+          :axes="scaleAxes"
           :disabled="locked"
-          @commit="(value) => store.setUniformScalePct(value)"
-        />
+          @commit="(payload) => commitAxis(payload, store.setScaleAxisPct)"
+        >
+          <template #label-extra>
+            <UiButton
+              variant="toggle"
+              class="scale-lock-btn"
+              :active="store.scaleUniformLock"
+              :disabled="locked"
+              :title="store.scaleUniformLock ? '等比缩放已锁定（点击解锁三轴独立拉伸）' : '三轴独立缩放（点击锁定等比）'"
+              aria-label="等比缩放锁定"
+              @click="store.toggleScaleUniformLock()"
+            >
+              <Lock v-if="store.scaleUniformLock" :size="10" />
+              <LockOpen v-else :size="10" />
+              <span>等比</span>
+            </UiButton>
+          </template>
+        </UiJoinedAxisInput>
       </UiSection>
 
       <UiSection title="打印缸尺寸">
@@ -572,6 +603,14 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
 .mirror-btn {
   padding: 0 7px;
   font-size: var(--font-size-caption);
+}
+
+.scale-lock-btn {
+  height: 18px;
+  padding: 0 5px;
+  gap: 3px;
+  font-size: 10px;
+  line-height: 1;
 }
 
 .layer-range {

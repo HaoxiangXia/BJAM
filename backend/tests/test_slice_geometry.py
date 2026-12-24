@@ -14,7 +14,7 @@ from .conftest import layer_array, make_slice_request, upload_file, wait_for_job
 
 
 def _expected_matrix(position, rotation, scale, shrinkage):
-    """V2 order: world shrink after rotation, uniform scale before it."""
+    """V3 order: world shrink after rotation, 3-axis local scale before it."""
     rx, ry, rz = np.deg2rad(rotation)
     cx, sx = math.cos(rx), math.sin(rx)
     cy, sy = math.cos(ry), math.sin(ry)
@@ -22,8 +22,9 @@ def _expected_matrix(position, rotation, scale, shrinkage):
     rot_x = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
     rot_y = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
     rot_z = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
+    local_scale = (scale, scale, scale) if isinstance(scale, (int, float)) else scale
     matrix = np.eye(4)
-    matrix[:3, :3] = np.diag(shrinkage) @ (rot_x @ rot_y @ rot_z) * scale
+    matrix[:3, :3] = np.diag(shrinkage) @ (rot_x @ rot_y @ rot_z) @ np.diag(local_scale)
     matrix[:3, 3] = position
     return matrix
 
@@ -211,6 +212,66 @@ def test_float_tolerance_allows_submicron_edge(client, fixture_dir):
     assert client.delete(f"/api/slice/jobs/{response.json()['job_id']}").status_code == 200
 
 
+def test_anisotropic_scale_bounds_and_legacy_uniform_scale(client, fixture_dir, fixture_meshes):
+    response = upload_file(client, fixture_dir / "box.stl")
+    assert response.status_code == 200
+    model_id = response.json()["model_id"]
+
+    position = (150.0, 150.0, 100.0)
+    rotation = (20.0, 15.0, 35.0)
+    scale = (1.5, 0.8, 2.0)
+    shrinkage = (1.1, 1.15, 1.2)
+    payload = {
+        "model_id": model_id,
+        "bed_size_mm": {"x": 300.0, "y": 300.0, "z": 300.0},
+        "transform": {
+            "position_mm": {"x": position[0], "y": position[1], "z": position[2]},
+            "rotation_deg": {"x": rotation[0], "y": rotation[1], "z": rotation[2]},
+            "scale": {"x": scale[0], "y": scale[1], "z": scale[2]},
+            "shrinkage": {"x": shrinkage[0], "y": shrinkage[1], "z": shrinkage[2]},
+        },
+        "slice_params": {"layer_height_um": 500.0, "dpi": 50},
+    }
+    post = client.post("/api/slice/jobs", json=payload)
+    assert post.status_code == 202, post.text
+    job = wait_for_job(client, post.json()["job_id"])
+    assert job["status"] == "completed", job
+
+    mesh = fixture_meshes["box"].copy()
+    mesh.apply_translation(-mesh.bounds.mean(axis=0))
+    matrix = _expected_matrix(position, rotation, scale, shrinkage)
+    world = np.asarray(mesh.vertices) @ matrix[:3, :3].T + matrix[:3, 3]
+    expected_bounds = np.vstack([world.min(axis=0), world.max(axis=0)])
+
+    actual = job["transformed_bounds_mm"]
+    assert np.allclose(actual["min"], expected_bounds[0], atol=2e-3)
+    assert np.allclose(actual["max"], expected_bounds[1], atol=2e-3)
+    assert np.allclose(actual["size"], expected_bounds[1] - expected_bounds[0], atol=2e-3)
+    assert client.delete(f"/api/slice/jobs/{job['job_id']}").status_code == 200
+
+    # Legacy uniform_scale without scale must still work and expand to all 3 axes.
+    legacy_payload = make_slice_request(
+        model_id,
+        bed=(300.0, 300.0, 300.0),
+        position=position,
+        rotation=rotation,
+        scale=1.2,
+        shrinkage=shrinkage,
+        layer_height_um=500.0,
+        dpi=50,
+    )
+    legacy_post = client.post("/api/slice/jobs", json=legacy_payload)
+    assert legacy_post.status_code == 202, legacy_post.text
+    legacy_job = wait_for_job(client, legacy_post.json()["job_id"])
+    assert legacy_job["status"] == "completed", legacy_job
+    legacy_matrix = _expected_matrix(position, rotation, (1.2, 1.2, 1.2), shrinkage)
+    legacy_world = np.asarray(mesh.vertices) @ legacy_matrix[:3, :3].T + legacy_matrix[:3, 3]
+    legacy_bounds = np.vstack([legacy_world.min(axis=0), legacy_world.max(axis=0)])
+    assert np.allclose(legacy_job["transformed_bounds_mm"]["min"], legacy_bounds[0], atol=2e-3)
+    assert np.allclose(legacy_job["transformed_bounds_mm"]["max"], legacy_bounds[1], atol=2e-3)
+    assert client.delete(f"/api/slice/jobs/{legacy_job['job_id']}").status_code == 200
+
+
 @pytest.mark.parametrize(
     "mutate",
     [
@@ -219,6 +280,8 @@ def test_float_tolerance_allows_submicron_edge(client, fixture_dir):
         lambda p: p["slice_params"].update({"dpi": 49}),
         lambda p: p["slice_params"].update({"dpi": 2401}),
         lambda p: p["transform"].update({"uniform_scale": 0}),
+        lambda p: p["transform"].update({"scale": {"x": 0, "y": 1, "z": 1}}),
+        lambda p: p["transform"].update({"scale": {"x": 1, "y": -0.5, "z": 1}}),
         lambda p: p["transform"]["shrinkage"].update({"x": 0.49}),
         lambda p: p["transform"]["shrinkage"].update({"z": 2.01}),
         lambda p: p["bed_size_mm"].update({"x": 0}),

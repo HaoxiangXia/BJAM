@@ -8,7 +8,7 @@ THREE.Object3D.DEFAULT_UP.set(0, 0, 1)
 
 const DAMPING_CONVERGENCE_EPS = 1e-4
 
-/** Default isometric offset (target -> camera); also orients the upright bed axis tags. */
+/** Default isometric offset (target -> camera). */
 const ISO_CAMERA_OFFSET = new THREE.Vector3(0.95, -1.05, 0.85)
 
 export interface RenderLoopHost {
@@ -96,7 +96,7 @@ export class OnDemandRenderLoop {
 export function disposeObjectHierarchy(root: THREE.Object3D): void {
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh
-    if (mesh.geometry) {
+    if (mesh.geometry && !(obj as THREE.Sprite).isSprite) {
       mesh.geometry.dispose()
     }
     const mat = mesh.material
@@ -133,12 +133,10 @@ interface FlatLabelOptions {
   rotationZ?: number
 }
 
-function createFlatLabelMesh(
+function createLabelTexture(
   text: string,
   color: string,
-  worldHeight: number,
-  options: FlatLabelOptions = {},
-): THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial> {
+): { texture: THREE.CanvasTexture; aspect: number } {
   const fontSize = 48
   const paddingX = 10
   const paddingY = 8
@@ -171,6 +169,16 @@ function createFlatLabelMesh(
   texture.magFilter = THREE.LinearFilter
   texture.generateMipmaps = false
 
+  return { texture, aspect: logicalWidth / logicalHeight }
+}
+
+function createFlatLabelMesh(
+  text: string,
+  color: string,
+  worldHeight: number,
+  options: FlatLabelOptions = {},
+): THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial> {
+  const { texture, aspect } = createLabelTexture(text, color)
   const material = new THREE.MeshBasicMaterial({
     map: texture,
     transparent: true,
@@ -180,15 +188,32 @@ function createFlatLabelMesh(
     toneMapped: false,
     side: THREE.DoubleSide,
   })
-  const geometry = new THREE.PlaneGeometry(
-    worldHeight * (logicalWidth / logicalHeight),
-    worldHeight,
-  )
+  const geometry = new THREE.PlaneGeometry(worldHeight * aspect, worldHeight)
   const mesh = new THREE.Mesh(geometry, material)
   if (options.rotationX) mesh.rotation.x = options.rotationX
   if (options.rotationZ) mesh.rotation.z = options.rotationZ
   mesh.renderOrder = 3
   return mesh
+}
+
+function createAxisLabelSprite(
+  text: string,
+  color: string,
+  worldHeight: number,
+): THREE.Sprite {
+  const { texture, aspect } = createLabelTexture(text, color)
+  const material = new THREE.SpriteMaterial({
+    map: texture,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    toneMapped: false,
+  })
+  const sprite = new THREE.Sprite(material)
+  sprite.name = `axis-label-${text}`
+  sprite.scale.set(worldHeight * aspect, worldHeight, 1)
+  sprite.renderOrder = 3
+  return sprite
 }
 
 /**
@@ -560,20 +585,22 @@ export class SceneManager {
       maxDim * 0.58,
     )
 
-    // Powder bed plate at z = -0.05
+    // Powder bed plate at z = -0.05 (FrontSide culls the plate when inspecting from -Z)
     const plateGeo = new THREE.PlaneGeometry(bx, by)
     const plateMat = new THREE.MeshStandardMaterial({
       color: 0x111419,
       roughness: 0.96,
       metalness: 0.04,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
     })
     const plate = new THREE.Mesh(plateGeo, plateMat)
+    plate.name = 'bed-plate'
     plate.position.set(bx / 2, by / 2, -0.05)
     plate.receiveShadow = true
     this.bedGroup.add(plate)
 
     // Precision grid: 10 mm minor, 50 mm major, and a crisp bed-center crosshair.
+    // From +Z keeps solid dark base + grid; from -Z discards base fill to keep transparent grid lines.
     const gridGeo = new THREE.PlaneGeometry(bx, by)
     const gridMat = new THREE.ShaderMaterial({
       uniforms: {
@@ -618,6 +645,14 @@ export class SceneManager {
             axisLine(p.x, uBed.x * 0.5, 0.24),
             axisLine(p.y, uBed.y * 0.5, 0.24)
           );
+          if (!gl_FrontFacing) {
+            float lineAlpha = max(max(minor * 0.52, major * 0.78), center * 0.88);
+            if (lineAlpha < 0.01) discard;
+            vec3 lineColor = mix(uMinorLine, uMajorLine, major);
+            lineColor = mix(lineColor, uCenterLine, center);
+            gl_FragColor = vec4(lineColor, lineAlpha);
+            return;
+          }
           vec3 color = mix(uBase, uMinorLine, minor * 0.44);
           color = mix(color, uMajorLine, major * 0.74);
           color = mix(color, uCenterLine, center * 0.88);
@@ -631,6 +666,7 @@ export class SceneManager {
       side: THREE.DoubleSide,
     })
     const grid = new THREE.Mesh(gridGeo, gridMat)
+    grid.name = 'bed-grid'
     grid.position.set(bx / 2, by / 2, 0.02)
     grid.renderOrder = 0
     this.bedGroup.add(grid)
@@ -781,28 +817,21 @@ export class SceneManager {
       new THREE.Euler(Math.PI / 2, 0, 0),
     )
 
-    // Axis tags stand upright and face the default isometric view direction so they stay legible.
+    // Axis tags use billboarded THREE.Sprite so X/Y/Z always face perspective & ortho cameras upright.
     const axisLabelHeight = THREE.MathUtils.clamp(triadLen * 0.3, 6.5, 11)
-    const axisLabelGap = axisLabelHeight * 0.8
-    const standQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0))
-    const yawQuat = new THREE.Quaternion().setFromAxisAngle(
-      new THREE.Vector3(0, 0, 1),
-      Math.atan2(ISO_CAMERA_OFFSET.x, -ISO_CAMERA_OFFSET.y),
-    )
+    const axisLabelGap = axisLabelHeight * 0.75
     const addAxisLabel = (text: string, color: string, position: THREE.Vector3) => {
-      const label = createFlatLabelMesh(text, color, axisLabelHeight)
-      label.quaternion.copy(yawQuat).multiply(standQuat)
-      label.position.copy(position)
-      this.bedGroup.add(label)
+      const sprite = createAxisLabelSprite(text, color, axisLabelHeight)
+      sprite.position.copy(position)
+      this.bedGroup.add(sprite)
     }
-    const labelLift = axisLabelHeight * 0.5 + 0.1
     addAxisLabel(
       'X',
       '#b6c0cc',
       new THREE.Vector3(
         triadOrigin.x + triadLen + axisLabelGap,
         triadOrigin.y,
-        triadOrigin.z + labelLift,
+        triadOrigin.z,
       ),
     )
     addAxisLabel(
@@ -811,7 +840,7 @@ export class SceneManager {
       new THREE.Vector3(
         triadOrigin.x,
         triadOrigin.y + triadLen + axisLabelGap,
-        triadOrigin.z + labelLift,
+        triadOrigin.z,
       ),
     )
     addAxisLabel(
@@ -820,7 +849,7 @@ export class SceneManager {
       new THREE.Vector3(
         triadOrigin.x,
         triadOrigin.y,
-        triadOrigin.z + triadLen + axisLabelGap + labelLift,
+        triadOrigin.z + triadLen + axisLabelGap,
       ),
     )
     const dimensions = `${formatDimensionValue(bx)} × ${formatDimensionValue(by)} × ${formatDimensionValue(bz)} mm`
