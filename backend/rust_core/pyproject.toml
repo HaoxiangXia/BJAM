@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "bjam-rust-core"
-version = "3.0.0"
+version = "3.1.0"
 description = "Rust/PyO3 1-bit slicing engine core for BJAM V3.0"
 requires-python = ">=3.12"
 

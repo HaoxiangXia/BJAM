@@ -1,6 +1,6 @@
 [project]
 name = "bjam-backend"
-version = "3.0.0"
+version = "3.1.0"
 description = "BJAM 3D 排版与切片预览系统 V3.0 后端"
 requires-python = ">=3.12"
 dependencies = [

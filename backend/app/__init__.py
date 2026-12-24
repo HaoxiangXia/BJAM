@@ -1,2 +1,2 @@
-"""BJAM V3.0 backend package."""
-__version__ = "3.0.0"
+"""BJAM V3.1 backend package."""
+__version__ = "3.1.0"

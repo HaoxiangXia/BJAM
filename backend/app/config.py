@@ -7,7 +7,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache"
 
 BASE_CORS_ORIGINS: tuple[str, ...] = (
