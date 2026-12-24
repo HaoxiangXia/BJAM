@@ -110,17 +110,17 @@ impl SliceGraph {
     }
 }
 
-/// Packed 1-bit solid mask (`row_bytes` per row, no PNG filter byte) together
-/// with its tight non-empty bounding box `(r0, r1, c0, c1)` (end exclusive).
+/// Byte-aligned tight bounding-box 1-bit solid mask (`crop_bits` covers only
+/// rows `r0..r1` and byte columns `b0..b1` where `b0 = c0 >> 3`, `b1 = (c1 + 7) >> 3`).
 struct PackedMask {
-    bits: Vec<u8>,
+    crop_bits: Vec<u8>,
     bbox: Option<(usize, usize, usize, usize)>,
 }
 
 impl PackedMask {
     fn empty() -> Self {
         Self {
-            bits: Vec::new(),
+            crop_bits: Vec::new(),
             bbox: None,
         }
     }
@@ -569,28 +569,30 @@ impl EdtGrid {
 /// of `solid`. Matches `scipy.ndimage.distance_transform_edt(np.pad(mask, 1, False))[1:-1, 1:-1]`.
 fn compute_edt_and_erode(
     solid: &PackedMask,
-    row_bytes: usize,
     wall_thickness_mm: f64,
     mm_per_px: f64,
     keep_edt: bool,
 ) -> (Vec<u8>, Option<EdtGrid>) {
     if wall_thickness_mm <= 0.0 && !keep_edt {
-        return (solid.bits.clone(), None);
+        return (solid.crop_bits.clone(), None);
     }
     let Some((r0, r1, c0, c1)) = solid.bbox else {
-        return (solid.bits.clone(), None);
+        return (Vec::new(), None);
     };
 
+    let b0 = c0 >> 3;
+    let b1 = (c1 + 7) >> 3;
+    let crop_rb = b1 - b0;
     let bh = (r1 - r0) + 2;
     let bw = (c1 - c0) + 2;
     let mut grid = vec![0.0f64; bh * bw];
 
     for r in r0..r1 {
-        let row_slice = &solid.bits[r * row_bytes..(r + 1) * row_bytes];
+        let row_slice = &solid.crop_bits[(r - r0) * crop_rb..(r - r0 + 1) * crop_rb];
         let gy = (r - r0) + 1;
         let row_dst = &mut grid[gy * bw..(gy + 1) * bw];
         for c in c0..c1 {
-            if ((row_slice[c >> 3] >> (7 - (c & 7))) & 1) != 0 {
+            if ((row_slice[(c >> 3) - b0] >> (7 - (c & 7))) & 1) != 0 {
                 row_dst[(c - c0) + 1] = f64::INFINITY;
             }
         }
@@ -623,20 +625,20 @@ fn compute_edt_and_erode(
     let eroded = if wall_thickness_mm > 0.0 {
         let r_px = wall_thickness_mm / mm_per_px;
         let r_px_sq = r_px * r_px;
-        let mut out = vec![0u8; solid.bits.len()];
+        let mut out = vec![0u8; solid.crop_bits.len()];
         for r in r0..r1 {
             let gy = (r - r0) + 1;
             let row_src = &grid[gy * bw..(gy + 1) * bw];
-            let row_dst = &mut out[r * row_bytes..(r + 1) * row_bytes];
+            let row_dst = &mut out[(r - r0) * crop_rb..(r - r0 + 1) * crop_rb];
             for c in c0..c1 {
                 if row_src[(c - c0) + 1] > r_px_sq {
-                    row_dst[c >> 3] |= 0x80u8 >> (c & 7);
+                    row_dst[(c >> 3) - b0] |= 0x80u8 >> (c & 7);
                 }
             }
         }
         out
     } else {
-        solid.bits.clone()
+        solid.crop_bits.clone()
     };
 
     let edt_grid = if keep_edt {
@@ -646,6 +648,46 @@ fn compute_edt_and_erode(
     };
 
     (eroded, edt_grid)
+}
+
+fn intersect_cropped_mask(
+    interior: &mut [u8],
+    r0: usize,
+    r1: usize,
+    b0: usize,
+    b1: usize,
+    neighbor: &PackedMask,
+) -> bool {
+    let crop_rb = b1 - b0;
+    let Some((nr0, nr1, nc0, nc1)) = neighbor.bbox else {
+        interior.fill(0);
+        return false;
+    };
+    let nb0 = nc0 >> 3;
+    let nb1 = (nc1 + 7) >> 3;
+    let n_rb = nb1 - nb0;
+    let mut any_nonzero = false;
+
+    for r in r0..r1 {
+        let row = &mut interior[(r - r0) * crop_rb..(r - r0 + 1) * crop_rb];
+        if r < nr0 || r >= nr1 {
+            row.fill(0);
+            continue;
+        }
+        let n_row = &neighbor.crop_bits[(r - nr0) * n_rb..(r - nr0 + 1) * n_rb];
+        for b in b0..b1 {
+            if b < nb0 || b >= nb1 {
+                row[b - b0] = 0;
+            } else {
+                let v = row[b - b0] & n_row[b - nb0];
+                row[b - b0] = v;
+                if v != 0 {
+                    any_nonzero = true;
+                }
+            }
+        }
+    }
+    any_nonzero
 }
 
 #[inline]
@@ -869,12 +911,22 @@ fn encode_1bit_png(raw: &[u8], width: usize, height: usize) -> std::io::Result<V
     Ok(png)
 }
 
-fn pack_bits_to_raw(bits: &[u8], row_bytes: usize, height: usize) -> Vec<u8> {
+fn pack_crop_bits_to_raw(
+    crop_bits: &[u8],
+    r0: usize,
+    r1: usize,
+    b0: usize,
+    b1: usize,
+    row_bytes: usize,
+    height: usize,
+) -> Vec<u8> {
     let stride = 1 + row_bytes;
+    let crop_rb = b1 - b0;
     let mut raw = vec![0u8; height * stride];
-    for r in 0..height {
-        raw[r * stride + 1..(r + 1) * stride]
-            .copy_from_slice(&bits[r * row_bytes..(r + 1) * row_bytes]);
+    for r in r0..r1 {
+        let src = &crop_bits[(r - r0) * crop_rb..(r - r0 + 1) * crop_rb];
+        let dst_start = r * stride + 1 + b0;
+        raw[dst_start..dst_start + crop_rb].copy_from_slice(src);
     }
     raw
 }
@@ -1115,6 +1167,40 @@ impl RustSliceSession {
         })
     }
 
+    fn prewarm_masks(&self, py: Python<'_>, targets: Vec<(usize, f64)>) -> PyResult<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        py.allow_threads(|| {
+            let missing: Vec<(usize, f64)> = {
+                let cache = self
+                    .mask_cache
+                    .lock()
+                    .map_err(|_| "mask cache mutex poisoned".to_string())?;
+                targets
+                    .into_iter()
+                    .filter(|(idx, _)| !cache.contains_key(idx))
+                    .collect()
+            };
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let computed: Vec<(usize, Arc<PackedMask>)> = missing
+                .into_par_iter()
+                .map(|(idx, z)| (idx, Arc::new(self.compute_solid_mask(z))))
+                .collect();
+            let mut cache = self
+                .mask_cache
+                .lock()
+                .map_err(|_| "mask cache mutex poisoned".to_string())?;
+            for (idx, mask) in computed {
+                cache.entry(idx).or_insert(mask);
+            }
+            Ok::<(), String>(())
+        })
+        .map_err(PyRuntimeError::new_err)
+    }
+
     fn slice_chunk(
         &self,
         py: Python<'_>,
@@ -1172,10 +1258,22 @@ impl RustSliceSession {
             );
             bbox = merge_bbox(bbox, body_bbox);
         }
-        if bbox.is_none() {
+        let Some((r0, r1, c0, c1)) = bbox else {
             return PackedMask::empty();
+        };
+        let b0 = c0 >> 3;
+        let b1 = (c1 + 7) >> 3;
+        let crop_rb = b1 - b0;
+        let mut crop_bits = vec![0u8; (r1 - r0) * crop_rb];
+        for r in r0..r1 {
+            let src = &bits[r * row_bytes + b0..r * row_bytes + b1];
+            let dst_start = (r - r0) * crop_rb;
+            crop_bits[dst_start..dst_start + crop_rb].copy_from_slice(src);
         }
-        PackedMask { bits, bbox }
+        PackedMask {
+            crop_bits,
+            bbox: Some((r0, r1, c0, c1)),
+        }
     }
 
     fn slice_solid_single(&self, index: usize, z_mm: f64) -> Result<(usize, f64, f64), String> {
@@ -1311,42 +1409,41 @@ impl RustSliceSession {
                         .map_err(|e| format!("failed to write blank layer {index}: {e}"))?;
                     return Ok((index, z_mm, 0.0));
                 };
+                let b0 = c0 >> 3;
+                let b1 = (c1 + 7) >> 3;
+                let crop_rb = b1 - b0;
 
                 // Fast path: entire layer is guaranteed bottom or top shell.
                 let full_bottom_cap = self.bottom_layers > 0 && index < self.bottom_layers;
                 let full_top_cap =
                     self.top_layers > 0 && index + self.top_layers >= total_layers;
-                let final_bits = if full_bottom_cap || full_top_cap {
-                    solid.bits.clone()
+                let final_crop_bits = if full_bottom_cap || full_top_cap {
+                    solid.crop_bits.clone()
                 } else {
                     let need_edt = self.infill_params.pattern == InfillPattern::Concentric
                         && self.infill_density_pct > 0.0;
                     let (mut interior, edt_grid) = compute_edt_and_erode(
                         solid,
-                        row_bytes,
                         self.wall_thickness_mm,
                         self.mm_per_px,
                         need_edt,
                     );
 
                     // Intersect with upper layers for exposed top shell caps.
-                    let mut has_interior = true;
-                    for k in 1..=self.top_layers {
-                        let neighbor = window_masks.get(&(index + k));
-                        match neighbor {
-                            Some(m) if !m.is_empty() => {
-                                let nb = &m.bits;
-                                for r in r0..r1 {
-                                    let row_start = r * row_bytes + (c0 >> 3);
-                                    let row_end = r * row_bytes + ((c1 + 7) >> 3);
-                                    for b in row_start..row_end {
-                                        interior[b] &= nb[b];
+                    let mut has_interior = interior.iter().any(|&v| v != 0);
+                    if has_interior {
+                        for k in 1..=self.top_layers {
+                            match window_masks.get(&(index + k)) {
+                                Some(m) if !m.is_empty() => {
+                                    if !intersect_cropped_mask(&mut interior, r0, r1, b0, b1, m) {
+                                        has_interior = false;
+                                        break;
                                     }
                                 }
-                            }
-                            _ => {
-                                has_interior = false;
-                                break;
+                                _ => {
+                                    has_interior = false;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1359,13 +1456,9 @@ impl RustSliceSession {
                                 .and_then(|ni| window_masks.get(&ni));
                             match neighbor {
                                 Some(m) if !m.is_empty() => {
-                                    let nb = &m.bits;
-                                    for r in r0..r1 {
-                                        let row_start = r * row_bytes + (c0 >> 3);
-                                        let row_end = r * row_bytes + ((c1 + 7) >> 3);
-                                        for b in row_start..row_end {
-                                            interior[b] &= nb[b];
-                                        }
+                                    if !intersect_cropped_mask(&mut interior, r0, r1, b0, b1, m) {
+                                        has_interior = false;
+                                        break;
                                     }
                                 }
                                 _ => {
@@ -1377,10 +1470,10 @@ impl RustSliceSession {
                     }
 
                     if !has_interior {
-                        solid.bits.clone()
+                        solid.crop_bits.clone()
                     } else {
                         // shell = solid & !interior; final = shell | (interior & pattern)
-                        let mut out = solid.bits.clone();
+                        let mut out = solid.crop_bits.clone();
                         let h_f = self.image_height_px as f64;
                         let is_gyroid = self.infill_params.pattern == InfillPattern::Gyroid;
                         let gk = self.infill_params.gyroid_k;
@@ -1399,23 +1492,23 @@ impl RustSliceSession {
                             };
 
                         for r in r0..r1 {
-                            let base = r * row_bytes;
+                            let base = (r - r0) * crop_rb;
                             let y_mm = (h_f - (r as f64 + 0.5)) * self.mm_per_px;
                             let gyroid_y = if is_gyroid && self.infill_density_pct > 0.0 {
                                 (gk * y_mm).sin_cos()
                             } else {
                                 (0.0, 1.0)
                             };
-                            let byte_lo = c0 >> 3;
-                            let byte_hi = (c1 + 7) >> 3;
 
                             if self.infill_density_pct <= 0.0 {
-                                for b in byte_lo..byte_hi {
-                                    out[base + b] &= !interior[base + b];
+                                for b in b0..b1 {
+                                    let lb = b - b0;
+                                    out[base + lb] &= !interior[base + lb];
                                 }
                             } else {
-                                for b in byte_lo..byte_hi {
-                                    let ib = interior[base + b];
+                                for b in b0..b1 {
+                                    let lb = b - b0;
+                                    let ib = interior[base + lb];
                                     if ib == 0 {
                                         continue;
                                     }
@@ -1447,7 +1540,7 @@ impl RustSliceSession {
                                             pat_byte |= mask;
                                         }
                                     }
-                                    out[base + b] = (out[base + b] & !ib) | pat_byte;
+                                    out[base + lb] = (out[base + lb] & !ib) | pat_byte;
                                 }
                             }
                         }
@@ -1455,8 +1548,10 @@ impl RustSliceSession {
                     }
                 };
 
-                let solid_pixels: u64 =
-                    final_bits.iter().map(|b| b.count_ones() as u64).sum();
+                let solid_pixels: u64 = final_crop_bits
+                    .iter()
+                    .map(|b| b.count_ones() as u64)
+                    .sum();
                 if solid_pixels == 0 {
                     write_atomic(&png_path, &self.blank_png)
                         .map_err(|e| format!("failed to write blank layer {index}: {e}"))?;
@@ -1464,7 +1559,15 @@ impl RustSliceSession {
                 }
 
                 let coverage_pct = (solid_pixels as f64) / (total_pixels as f64) * 100.0;
-                let raw = pack_bits_to_raw(&final_bits, row_bytes, self.image_height_px);
+                let raw = pack_crop_bits_to_raw(
+                    &final_crop_bits,
+                    r0,
+                    r1,
+                    b0,
+                    b1,
+                    row_bytes,
+                    self.image_height_px,
+                );
                 let png = encode_1bit_png(&raw, self.image_width_px, self.image_height_px)
                     .map_err(|e| format!("failed to encode PNG for layer {index}: {e}"))?;
                 write_atomic(&png_path, &png)

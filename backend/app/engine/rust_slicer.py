@@ -19,11 +19,13 @@ import trimesh
 
 from ..core.transform import TransformSpec, layer_z
 from .base import LayerSlice, SliceSpec, SlicerEngine
+from .infill import clean_ceil_layers
 from .python_slicer import PythonSlicer
 
 logger = logging.getLogger(__name__)
 
 RUST_CHUNK_LAYERS = 16
+RUST_PREWARM_BATCH = 32
 
 
 def _load_rust_module():
@@ -92,10 +94,28 @@ class RustSlicer:
             heights,
         )
 
+        use_shell_infill = spec.infill_density_pct < 100.0
+        top_layers = clean_ceil_layers(spec.top_thickness_mm, spec.layer_height_mm)
+        bottom_layers = clean_ceil_layers(spec.bottom_thickness_mm, spec.layer_height_mm)
+        warmed_max = -1
+
         for chunk_start in range(0, spec.total_layers, self.chunk_layers):
             if spec.cancel_event.is_set():
                 return
             chunk_end = min(spec.total_layers, chunk_start + self.chunk_layers)
+            if use_shell_infill:
+                win_start = max(0, chunk_start - bottom_layers)
+                win_end = min(spec.total_layers, chunk_end + top_layers)
+                prewarm_from = max(win_start, warmed_max + 1)
+                if prewarm_from < win_end:
+                    targets = [(idx, heights[idx]) for idx in range(prewarm_from, win_end)]
+                    for offset in range(0, len(targets), RUST_PREWARM_BATCH):
+                        if spec.cancel_event.is_set():
+                            return
+                        session.prewarm_masks(targets[offset : offset + RUST_PREWARM_BATCH])
+                    warmed_max = win_end - 1
+                if spec.cancel_event.is_set():
+                    return
             chunk_heights = heights[chunk_start:chunk_end]
             results = session.slice_chunk(chunk_start, chunk_heights)
             for index, z_mm, coverage_pct in results:

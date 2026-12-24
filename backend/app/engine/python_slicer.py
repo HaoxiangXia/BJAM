@@ -159,7 +159,51 @@ class PythonSlicer:
         use_shell_infill = spec.infill_density_pct < 100.0
         top_layers = clean_ceil_layers(spec.top_thickness_mm, spec.layer_height_mm)
         bottom_layers = clean_ceil_layers(spec.bottom_thickness_mm, spec.layer_height_mm)
-        mask_cache: dict[int, np.ndarray | None] = {}
+        CroppedMask = tuple[int, int, int, int, np.ndarray]
+        mask_cache: dict[int, CroppedMask | None] = {}
+
+        def pack_cropped(arr: np.ndarray | None) -> CroppedMask | None:
+            if arr is None or not arr.any():
+                return None
+            rows_any = np.flatnonzero(arr.any(axis=1))
+            cols_any = np.flatnonzero(arr.any(axis=0))
+            r0 = int(rows_any[0])
+            r1 = int(rows_any[-1]) + 1
+            c0 = int(cols_any[0])
+            c1 = int(cols_any[-1]) + 1
+            b0 = c0 >> 3
+            b1 = (c1 + 7) >> 3
+            sub = arr[r0:r1, b0 * 8 : min(arr.shape[1], b1 * 8)]
+            packed = np.packbits(sub, axis=1)
+            return (r0, r1, b0, b1, packed)
+
+        def intersect_with_cached(
+            interior: np.ndarray, cached: CroppedMask | None
+        ) -> bool:
+            if cached is None:
+                interior[:] = False
+                return False
+            nr0, nr1, nb0, nb1, npacked = cached
+            h, w = interior.shape
+            if nr0 >= h or nr1 <= 0:
+                interior[:] = False
+                return False
+            nc0 = nb0 * 8
+            nc1 = min(w, nb1 * 8)
+            if nc0 >= w or nc1 <= nc0:
+                interior[:] = False
+                return False
+            unpacked = np.unpackbits(npacked, axis=1, count=nc1 - nc0).astype(bool)
+            if nr0 > 0:
+                interior[:nr0, :] = False
+            if nr1 < h:
+                interior[nr1:, :] = False
+            if nc0 > 0:
+                interior[nr0:nr1, :nc0] = False
+            if nc1 < w:
+                interior[nr0:nr1, nc1:] = False
+            interior[nr0:nr1, nc0:nc1] &= unpacked
+            return bool(interior.any())
 
         def get_blank() -> bytes:
             nonlocal blank_png
@@ -169,7 +213,7 @@ class PythonSlicer:
                 )
             return blank_png
 
-        def section_mask_for_index(idx: int) -> np.ndarray | None:
+        def section_mask_for_index(idx: int) -> CroppedMask | None:
             if idx in mask_cache:
                 return mask_cache[idx]
             z_val = heights[idx]
@@ -183,8 +227,9 @@ class PythonSlicer:
             ]
             img, _ = rasterize_layer(sec_paths[0], spec, other_paths=sec_paths[1:])
             arr = np.asarray(img, dtype=bool) if img is not None else None
-            mask_cache[idx] = arr
-            return arr
+            packed = pack_cropped(arr)
+            mask_cache[idx] = packed
+            return packed
 
         for chunk_start in range(0, spec.total_layers, self.chunk_layers):
             if spec.cancel_event.is_set():
@@ -214,7 +259,7 @@ class PythonSlicer:
                     _write_atomic(png_path, encode_1bit_png(image))
                 else:
                     solid = np.asarray(image, dtype=bool)
-                    mask_cache[index] = solid
+                    mask_cache[index] = pack_cropped(solid)
                     full_bottom = bottom_layers > 0 and index < bottom_layers
                     full_top = top_layers > 0 and (index + top_layers) >= spec.total_layers
                     if full_bottom or full_top:
@@ -238,21 +283,17 @@ class PythonSlicer:
                             )
                         if interior.any():
                             for k in range(1, top_layers + 1):
+                                if spec.cancel_event.is_set():
+                                    return
                                 upper = section_mask_for_index(index + k)
-                                if upper is None:
-                                    interior[:] = False
-                                    break
-                                interior &= upper
-                                if not interior.any():
+                                if not intersect_with_cached(interior, upper):
                                     break
                         if interior.any():
                             for k in range(1, bottom_layers + 1):
+                                if spec.cancel_event.is_set():
+                                    return
                                 lower = section_mask_for_index(index - k)
-                                if lower is None:
-                                    interior[:] = False
-                                    break
-                                interior &= lower
-                                if not interior.any():
+                                if not intersect_with_cached(interior, lower):
                                     break
                         if not interior.any():
                             final_mask = solid
