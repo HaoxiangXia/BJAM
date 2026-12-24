@@ -27,7 +27,9 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: 'src-tauri -> target'
+          workspaces: |
+            src-tauri -> target
+            backend/rust_core -> target
 
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
@@ -46,10 +48,21 @@ jobs:
         working-directory: backend
         run: uv sync --dev
 
+      - name: Build and install Rust slicer core (PyO3)
+        working-directory: backend
+        shell: pwsh
+        run: |
+          uv run maturin build --release --manifest-path rust_core/Cargo.toml --out rust_core/target/wheels
+          $wheel = (Get-ChildItem rust_core/target/wheels/bjam_rust_core-*.whl | Select-Object -First 1).FullName
+          if (-not $wheel) { throw "bjam_rust_core wheel was not produced" }
+          uv pip install --reinstall --no-deps $wheel
+          uv run python -c "import bjam_rust_core; from app.engine.rust_slicer import create_slicer_engine; print(type(create_slicer_engine('rust')).__name__)"
+
       - name: Run fast backend tests
         working-directory: backend
         env:
           BJAM_CACHE_DIR: ${{ runner.temp }}\bjam-test-cache
+          BJAM_SLICER_ENGINE: rust
         run: uv run pytest -q -m "not real_cad"
 
       - name: Build frozen single-file sidecar
@@ -58,6 +71,8 @@ jobs:
 
       - name: Smoke test frozen Windows sidecar
         shell: pwsh
+        env:
+          BJAM_SLICER_ENGINE: rust
         run: ./scripts/ci-smoke-sidecar.ps1 -SidecarPath backend/dist/bjam-backend-x86_64-pc-windows-msvc.exe
 
       - name: Stage sidecar for Tauri external binary

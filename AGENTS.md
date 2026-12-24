@@ -20,8 +20,8 @@
   - `app/core/loader.py`：STL/STEP 解析、中心归零、GLB 与 `candidate_faces.json` 永久缓存
   - `app/core/lay_on_face.py`：凸包共面聚类候选底面（按统一法向逐顶点校验 `<= 0.05 mm`）
   - `app/core/job_manager.py`：异步任务队列、进度、取消与目录清理
-  - `app/engine/base.py` / `python_slicer.py`：`SlicerEngine` 协议与 Python 切片实现
-  - `rust_core/README.md`：PyO3 替换边界说明（当前不实现 Rust 计算核）
+  - `app/engine/base.py` / `rust_slicer.py` / `python_slicer.py`：`SlicerEngine` 协议、`RustSlicer`（默认 PyO3 加速核）与 `PythonSlicer` 参考回退实现
+  - `rust_core/`：`bjam_rust_core` PyO3 + `rayon` + `flate2` 1-bit PNG 切片加速内核（`abi3-py312`，通过 `BJAM_SLICER_ENGINE=auto|rust|python` 切换）
 - **前端（`frontend/`）**：Vue 3（Composition API + TypeScript）、Vite、Pinia、Three.js（`bun` 优先，亦支持 `npm`）。
   - `src/styles/`：`tokens.css`（唯一视觉变量源）、`native-feel.css`
   - `src/api/client.ts`：HTTP 请求封装（Tauri 动态端口解析与浏览器 `/api` 代理兼容）
@@ -40,11 +40,17 @@
 cd backend
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 
+# 构建并安装 Rust/PyO3 切片加速核（maturin）
+cd backend
+.venv/bin/maturin build --release --manifest-path rust_core/Cargo.toml --out rust_core/target/wheels
+uv pip install --python .venv/bin/python --reinstall --no-deps rust_core/target/wheels/bjam_rust_core-*.whl
+
 # 后端测试（含真实 STEP 用例，约 30s；隔离缓存避免污染本地 .cache）
 cd backend
 BJAM_CACHE_DIR=/tmp/bjam-test-cache .venv/bin/pytest -q
-# 仅跑快速测试（跳过真实 STEP）
-BJAM_CACHE_DIR=/tmp/bjam-test-cache .venv/bin/pytest -q -m "not real_cad"
+# 指定切片内核验证（默认 auto，有 bjam_rust_core 时优先走 rust）
+BJAM_CACHE_DIR=/tmp/bjam-test-cache BJAM_SLICER_ENGINE=rust .venv/bin/pytest -q
+BJAM_CACHE_DIR=/tmp/bjam-test-cache BJAM_SLICER_ENGINE=python .venv/bin/pytest -q -m "not real_cad"
 
 # 前端启动
 cd frontend

@@ -1,52 +1,51 @@
-# rust_core — PyO3 replacement boundary (V2.0, not implemented)
+# rust_core — PyO3 Slicer Engine Core (`bjam_rust_core`)
 
-`backend/rust_core/` is a placeholder for a future PyO3 + maturin accelerant.
-No Rust code exists in V2.0; the reference implementation is
-`backend/app/engine/python_slicer.py`.
+`backend/rust_core/` implements the high-throughput Rust/PyO3 replacement for
+`SlicerEngine` (`backend/app/engine/base.py`), wrapped by
+`backend/app/engine/rust_slicer.py` (`RustSlicer`).
+`backend/app/engine/python_slicer.py` (`PythonSlicer`) remains available as the
+reference implementation and automatic/configurable fallback.
 
-## What may be replaced
+## Engine selection
 
-Only the `SlicerEngine` implementation, defined by
-`backend/app/engine/base.py`:
+Controlled via the `BJAM_SLICER_ENGINE` environment variable (default `"auto"`):
 
-```python
-class SlicerEngine(Protocol):
-    def slice(
-        self,
-        model: trimesh.Trimesh,      # normalised, origin-centred GLB truth
-        transform: TransformSpec,    # four-step V2 matrix
-        spec: SliceSpec,             # layer plan, canvas size, output dir, cancel flag
-    ) -> Iterator[LayerSlice]:       # one written 1-bit PNG per iteration
-        ...
+- `auto`: uses `RustSlicer` when `bjam_rust_core` is importable, otherwise logs
+  a warning and falls back to `PythonSlicer`.
+- `rust`: requires `RustSlicer` (raises `RuntimeError` if `bjam_rust_core` is
+  missing).
+- `python`: forces `PythonSlicer`.
+
+The job manager, HTTP schema, and cache layer never import Rust internals; no
+HTTP response fields change between engines.
+
+## Responsibilities & guarantees
+
+- Applies the 4x4 affine matrix (`t + s ⊙ (R_xyz · (k ⊙ v_local))`) once in
+  Rust; never re-parses STL/STEP.
+- Accepts contiguous little-endian NumPy byte buffers (`float64` vertices,
+  `uint32` faces, `float64` 4×4 matrix) with zero `rust-numpy` ABI coupling
+  (`abi3-py312` works on Python 3.12 and 3.13+).
+- Releases the Python GIL (`py.allow_threads`) and slices chunks in parallel via
+  `rayon` (`RUST_CHUNK_LAYERS = 16` for responsive progress & cancellation).
+- Uses half-open vertex coloring (canonical edge order) and closed-loop cycle
+  filtering (drops open boundary chains on non-watertight meshes).
+- Rasterizes each STEP body (`bjam_body_face_ends`) independently with the exact
+  half-pixel scanline even-odd rule and bitwise-ORs spans directly into the
+  packed 1-bit PNG scanline buffer (`1 = jet`, `0 = no jet`, filter `0`,
+  zlib level 1 via `flate2` `zlib-rs`).
+- Atomically writes `layer_{index:06d}.png` before returning metadata and
+  reports exact `coverage_pct`.
+
+## Build & install
+
+```bash
+cd backend
+.venv/bin/maturin build --release --manifest-path rust_core/Cargo.toml --out rust_core/target/wheels
+uv pip install --python .venv/bin/python --reinstall --no-deps rust_core/target/wheels/bjam_rust_core-*.whl
 ```
 
-The job manager, HTTP schema and cache layer never import Rust internals;
-swapping `PythonSlicer` for `RustSlicer` must not change any HTTP field.
-
-## Frozen responsibilities of an engine
-
-- Apply `spec.transform.matrix` (`t + s ⊙ (R · (u · v))`) to the normalized
-  mesh; never re-parse STL/STEP.
-- Sample `spec.total_layers` heights with
-  `z_i = min((i + 0.5) * h, max(0, z_max - h / 2))`.
-- Rasterise a full bed canvas `spec.image_width_px × spec.image_height_px`
-  (`W = ceil(bedX / mm_per_px)`, `H = ceil(bedY / mm_per_px)`), row `0 = bedY`.
-- Write `layer_{index:06d}.png` under `spec.output_dir` **before** yielding:
-  1-bit grayscale, `1 = jet`, `0 = no jet`, zlib level 1.
-- Fill polygons largest-first, clear interior rings, keep nested islands solid.
-- Check `spec.cancel_event` between layers; stop yielding promptly.
-- Keep peak RSS below 2 GB for 2000 layers at 50 μm (chunk sections ≤64).
-- Report `coverage_pct` as the exact fraction of `1` pixels on the full canvas.
-
-## Packaging notes (when implemented)
-
-- Build with `maturin` into the Python wheel used by `backend/`; the PyO3
-  module should release the GIL during section/raster work.
-- Keep the Python toolchain importable as a fallback (`PythonSlicer`) until the
-  Rust engine passes the existing pytest suite unchanged.
-- The module only receives NumPy arrays / scalars; no file paths from Step,
-  no GLB decoding, no HTTP concerns.
-
-If the PRD's root-level `rust_core/` layout is required later, this document
-can be moved there by the coordinator; the backend write boundary for this
-task was `backend/**`.
+On Windows CI (`.github/workflows/build-windows.yml`), `maturin` compiles and
+installs `bjam_rust_core` before `pytest` and `PyInstaller`, and
+`backend/pyinstaller.spec` collects the compiled extension into the frozen
+sidecar executable.

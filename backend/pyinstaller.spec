@@ -6,6 +6,7 @@ The output name includes the Rust target triple because Tauri's
 """
 
 from pathlib import Path
+import importlib.util
 import os
 import platform
 
@@ -47,6 +48,14 @@ hiddenimports = list(cascadio_hiddenimports) + [
     "rtree",
     "manifold3d",
 ]
+
+if importlib.util.find_spec("bjam_rust_core") is not None:
+    rust_datas, rust_binaries, rust_hiddenimports = collect_all("bjam_rust_core")
+    datas += rust_datas
+    binaries += rust_binaries
+    hiddenimports += rust_hiddenimports
+    if "bjam_rust_core" not in hiddenimports:
+        hiddenimports.append("bjam_rust_core")
 
 a = Analysis(
     [str(backend_root / "app" / "cli.py")],
