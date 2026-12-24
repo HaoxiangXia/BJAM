@@ -304,8 +304,9 @@ try {
         if ($null -eq $opened.candidate_faces -or @($opened.candidate_faces).Count -le 0) {
             throw "$($model.Label) smoke test returned no candidate faces"
         }
-        $cachedGlb = Join-Path $workDir ".cache\models\$($opened.model_id)\mesh.glb"
-        $candidateJson = Join-Path $workDir ".cache\models\$($opened.model_id)\candidate_faces.json"
+        $exeDir = Split-Path -Parent $exePath
+        $cachedGlb = Join-Path $exeDir ".cache\models\$($opened.model_id)\mesh.glb"
+        $candidateJson = Join-Path $exeDir ".cache\models\$($opened.model_id)\candidate_faces.json"
         if (-not (Test-Path -LiteralPath $cachedGlb -PathType Leaf)) {
             throw "$($model.Label) smoke test did not create the frozen-sidecar GLB cache"
         }
