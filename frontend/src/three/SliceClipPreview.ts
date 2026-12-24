@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import type { DisplayOptions, Vec3 } from '../types/slicer'
+import type { Packed1BitTextureMeta } from '../utils/layerCache'
 import type { ModelRig } from './ModelRig'
 import { disposeObjectHierarchy } from './SceneManager'
 
@@ -12,8 +13,11 @@ const SLICE_VERTEX_SHADER = /* glsl */ `
 `
 
 const SLICE_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
   uniform sampler2D uTexture;
   uniform float uHasTexture;
+  uniform float uPackedMode;
+  uniform vec3 uPackedSize;
   uniform float uMirrorX;
   uniform float uMirrorY;
   uniform vec3 uColor;
@@ -25,7 +29,18 @@ const SLICE_FRAGMENT_SHADER = /* glsl */ `
     vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
     if (uMirrorX > 0.5) uv.x = 1.0 - uv.x;
     if (uMirrorY > 0.5) uv.y = 1.0 - uv.y;
-    float sampleVal = texture2D(uTexture, uv).r;
+    float sampleVal;
+    if (uPackedMode > 0.5) {
+      float px = clamp(floor(uv.x * uPackedSize.x), 0.0, uPackedSize.x - 1.0);
+      float py = clamp(floor(uv.y * uPackedSize.y), 0.0, uPackedSize.y - 1.0);
+      float byteCol = floor(px * 0.125) + 1.0;
+      float bitIndex = 7.0 - mod(px, 8.0);
+      vec2 packedUv = vec2((byteCol + 0.5) / uPackedSize.z, (py + 0.5) / uPackedSize.y);
+      float byteVal = floor(texture2D(uTexture, packedUv).r * 255.0 + 0.5);
+      sampleVal = mod(floor((byteVal + 0.5) / exp2(bitIndex)), 2.0);
+    } else {
+      sampleVal = texture2D(uTexture, uv).r;
+    }
     if (sampleVal < 0.5) discard;
     gl_FragColor = vec4(uColor, uOpacity);
   }
@@ -73,6 +88,8 @@ export class SliceClipPreview {
       uniforms: {
         uTexture: { value: null },
         uHasTexture: { value: 0.0 },
+        uPackedMode: { value: 0.0 },
+        uPackedSize: { value: new THREE.Vector3(1, 1, 1) },
         uMirrorX: { value: 0.0 },
         uMirrorY: { value: 0.0 },
         uColor: { value: new THREE.Color(SLICE_COLOR_NORMAL) },
@@ -133,9 +150,21 @@ export class SliceClipPreview {
     if (state.texture) {
       this.shaderMaterial.uniforms.uTexture.value = state.texture
       this.shaderMaterial.uniforms.uHasTexture.value = 1.0
+      const packed = state.texture.userData?.packed1Bit as Packed1BitTextureMeta | undefined
+      if (packed) {
+        this.shaderMaterial.uniforms.uPackedMode.value = 1.0
+        ;(this.shaderMaterial.uniforms.uPackedSize.value as THREE.Vector3).set(
+          packed.width,
+          packed.height,
+          packed.stride,
+        )
+      } else {
+        this.shaderMaterial.uniforms.uPackedMode.value = 0.0
+      }
     } else {
       this.shaderMaterial.uniforms.uTexture.value = null
       this.shaderMaterial.uniforms.uHasTexture.value = 0.0
+      this.shaderMaterial.uniforms.uPackedMode.value = 0.0
     }
 
     this.shaderMaterial.uniforms.uMirrorX.value = state.display.mirror_x ? 1.0 : 0.0
