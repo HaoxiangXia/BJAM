@@ -1,4 +1,4 @@
-"""Runtime configuration for the BJAM V3.0 backend."""
+"""Runtime configuration for the BJAM V4.0 backend."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "4.0.0"
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache"
 
 BASE_CORS_ORIGINS: tuple[str, ...] = (
