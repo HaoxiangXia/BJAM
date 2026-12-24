@@ -58,6 +58,7 @@
   --font-size-section: 13px;
   --font-size-body: 12px;
   --font-size-caption: 11px;
+  --font-size-micro: 10px;
 
   /* Radius ladder (no pill/circle controls) */
   --radius-none: 0px;

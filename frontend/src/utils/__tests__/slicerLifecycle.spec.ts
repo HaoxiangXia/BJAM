@@ -272,3 +272,63 @@ it('routes server out_of_bounds errors to ParamPanel diagnostics instead of the 
   expect(store.serverOutOfBoundsError).toBeNull()
   expect(store.canStartSlice).toBe(true)
 })
+
+it('uses compact R8 DataTexture lifecycle for standard 1-bit filter-0 PNG blobs', async () => {
+  const { DataTexture, RedFormat } = await import('three')
+  async function make1BitPngBlob(width: number, height: number): Promise<Blob> {
+    const chunk = (type: string, payload: Uint8Array) => {
+      const out = new Uint8Array(12 + payload.length)
+      const dv = new DataView(out.buffer)
+      dv.setUint32(0, payload.length)
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i)
+      out.set(payload, 8)
+      return out
+    }
+    const ihdr = new Uint8Array(13)
+    const dv = new DataView(ihdr.buffer)
+    dv.setUint32(0, width)
+    dv.setUint32(4, height)
+    ihdr[8] = 1
+    ihdr[9] = 0
+    const rowBytes = Math.ceil(width / 8)
+    const raw = new Uint8Array(height * (1 + rowBytes))
+    for (let r = 0; r < height; r++) {
+      raw[r * (1 + rowBytes)] = 0
+      raw[r * (1 + rowBytes) + 1] = 0b1100_1100
+    }
+    const idatBuf = await new Response(
+      new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate')),
+    ).arrayBuffer()
+    const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    return new Blob([sig, chunk('IHDR', ihdr), chunk('IDAT', new Uint8Array(idatBuf)), chunk('IEND', new Uint8Array(0))])
+  }
+
+  const store = readyStore()
+  const pngBlob = await make1BitPngBlob(20, 20)
+  const fetchLayer = vi.spyOn(api, 'fetchSliceLayerBlob').mockResolvedValue(pngBlob)
+  const bitmapSpy = vi.fn(async () => mockBitmap())
+  vi.stubGlobal('createImageBitmap', bitmapSpy)
+
+  store.sliceJob = completed
+  store.clipPreviewEnabled = true
+  await store.requestLayer(0)
+
+  expect(bitmapSpy).not.toHaveBeenCalled()
+  expect(store.activeLayerBitmap).toBeNull()
+  expect(store.activeLayerTexture).toBeInstanceOf(DataTexture)
+  const tex = store.activeLayerTexture as InstanceType<typeof DataTexture>
+  expect(tex.format).toBe(RedFormat)
+  expect(tex.unpackAlignment).toBe(1)
+  expect(tex.flipY).toBe(false)
+  expect(tex.userData.packed1Bit).toEqual({ width: 20, height: 20, stride: 4 })
+
+  const disposeSpy = vi.spyOn(tex, 'dispose')
+  store.setClipPreviewEnabled(false)
+  expect(disposeSpy).toHaveBeenCalledOnce()
+  expect(store.activeLayerTexture).toBeNull()
+
+  store.setClipPreviewEnabled(true)
+  expect(store.activeLayerTexture).toBeInstanceOf(DataTexture)
+  expect(store.activeLayerBitmap).toBeNull()
+  expect(fetchLayer).toHaveBeenCalledTimes(1)
+})

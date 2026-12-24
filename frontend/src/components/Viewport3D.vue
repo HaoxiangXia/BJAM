@@ -11,7 +11,10 @@ import {
   Layers3,
   MousePointer2,
   Move3d,
+  Redo2,
   Rotate3d,
+  Ruler,
+  Undo2,
   Upload,
   X,
 } from 'lucide-vue-next'
@@ -21,10 +24,11 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { fetchModelGlbBuffer } from '../api/client'
 import { useSlicerStore } from '../stores/slicerStore'
 import { LayOnFaceOverlay } from '../three/LayOnFaceOverlay'
+import { MeasureTool } from '../three/MeasureTool'
 import { ModelRig } from '../three/ModelRig'
 import { disposeObjectHierarchy, SceneManager } from '../three/SceneManager'
 import { SliceClipPreview } from '../three/SliceClipPreview'
-import type { CameraViewPreset, GizmoMode } from '../types/slicer'
+import type { CameraViewPreset, GizmoMode, Vec3 } from '../types/slicer'
 import { isTauriRuntime } from '../utils/tauriRuntime'
 import { UiButton } from './ui'
 
@@ -39,11 +43,52 @@ const hoveredFaceArea = ref<number | null>(null)
 const hoveredFaceId = ref<number | null>(null)
 const projectionMode = ref<'perspective' | 'orthographic'>('perspective')
 const wireframeEnabled = ref(false)
+const measureActive = ref(false)
+const measurePoints = ref<[Vec3 | null, Vec3 | null]>([null, null])
+const measureRaycaster = new THREE.Raycaster()
+
+const measureResult = computed(() => {
+  const [a, b] = measurePoints.value
+  if (!a || !b) return null
+  const dx = Math.abs(b.x - a.x)
+  const dy = Math.abs(b.y - a.y)
+  const dz = Math.abs(b.z - a.z)
+  return {
+    distance: Math.hypot(dx, dy, dz),
+    dx,
+    dy,
+    dz,
+  }
+})
 
 let sceneMgr: SceneManager | null = null
 let modelRig: ModelRig | null = null
 let layOnFaceOverlay: LayOnFaceOverlay | null = null
 let sliceClipPreview: SliceClipPreview | null = null
+let measureTool: MeasureTool | null = null
+
+function clearMeasurePoints() {
+  measurePoints.value = [null, null]
+  measureTool?.clear()
+  sceneMgr?.requestRender()
+}
+
+function toggleMeasureMode(force?: boolean) {
+  if (!store.uploadedModel) {
+    measureActive.value = false
+    clearMeasurePoints()
+    return
+  }
+  const next = force !== undefined ? force : !measureActive.value
+  measureActive.value = next
+  if (next) {
+    store.toggleLayOnFace(false)
+    store.setClipPreviewEnabled(false)
+    store.setGizmoMode('view')
+  } else {
+    clearMeasurePoints()
+  }
+}
 let isGizmoDragging = false
 let isCancellingGizmo = false
 let activeGizmoDragMode: GizmoMode | null = null
@@ -148,7 +193,18 @@ function updateSliceClipState() {
 function syncRigFromStore() {
   if (!modelRig) return
   if (!isGizmoDragging) modelRig.applyTransform(store.viewTransform)
-  modelRig.setOutOfBounds(!isPreviewSliceActive.value && store.boundsBlocked)
+  const diag = store.instanceDiagnostics
+  const selectedId = store.selectedInstanceId
+  const selectedOut = selectedId ? diag.outOfBoundsIds.has(selectedId) : store.boundsBlocked
+  const selectedColliding = selectedId ? diag.collidingIds.has(selectedId) : false
+  modelRig.setOutOfBounds(!isPreviewSliceActive.value && selectedOut, !isPreviewSliceActive.value && selectedColliding)
+  const extras = store.viewExtraInstances.map((inst) => ({
+    id: inst.id,
+    transform: inst.transform,
+    outOfBounds: !isPreviewSliceActive.value && diag.outOfBoundsIds.has(inst.id),
+    colliding: !isPreviewSliceActive.value && diag.collidingIds.has(inst.id),
+  }))
+  modelRig.syncExtraInstances(extras)
   sceneMgr?.requestRender()
 }
 
@@ -273,10 +329,48 @@ function onViewportPointerUp(e: PointerEvent) {
   pointerDownPos = null
   if (Math.hypot(dx, dy) > 5) return
   const model = modelRig?.getModelObject()
-  if (!sceneMgr || !layOnFaceOverlay || !store.layOnFaceActive || !model) return
+  if (!sceneMgr || !model) return
 
   const ndc = getPointerNdc(e)
   if (!ndc) return
+
+  if (measureActive.value) {
+    measureRaycaster.setFromCamera(ndc, sceneMgr.camera)
+    const targets: THREE.Object3D[] = [model]
+    if (modelRig) {
+      const extrasRoot = modelRig.getExtraInstancesRoot()
+      if (extrasRoot.children.length > 0) targets.push(extrasRoot)
+    }
+    const hits = measureRaycaster.intersectObjects(targets, true)
+    if (hits.length === 0) return
+    const pt = hits[0].point
+    const vec: Vec3 = { x: pt.x, y: pt.y, z: pt.z }
+    const [p1, p2] = measurePoints.value
+    if (!p1 || p2) {
+      measurePoints.value = [vec, null]
+      measureTool?.setPoints(pt.clone(), null)
+    } else {
+      measurePoints.value = [p1, vec]
+      measureTool?.setPoints(new THREE.Vector3(p1.x, p1.y, p1.z), pt.clone())
+    }
+    sceneMgr.requestRender()
+    return
+  }
+
+  if (!layOnFaceOverlay || !store.layOnFaceActive) {
+    if (!isPreviewSliceActive.value && !store.slicingInProgress && !isGizmoDragging && modelRig) {
+      const extrasRoot = modelRig.getExtraInstancesRoot()
+      if (extrasRoot.children.length > 0) {
+        measureRaycaster.setFromCamera(ndc, sceneMgr.camera)
+        const hits = measureRaycaster.intersectObject(extrasRoot, true)
+        const hitId = hits[0]?.object?.userData?.instanceId
+        if (typeof hitId === 'string' && hitId) {
+          store.selectInstance(hitId)
+        }
+      }
+    }
+    return
+  }
   const face = layOnFaceOverlay.pickFace(ndc, sceneMgr.camera, model)
   if (face) {
     store.applyLayOnFace(face)
@@ -302,7 +396,19 @@ function handleKeyDown(e: KeyboardEvent) {
   ) {
     return
   }
-  if (e.ctrlKey || e.metaKey || e.altKey) return
+  if (e.ctrlKey || e.metaKey) {
+    if (e.altKey || !store.uploadedModel || store.slicingInProgress) return
+    const lower = e.key.toLowerCase()
+    if (lower === 'z' && !e.shiftKey) {
+      e.preventDefault()
+      store.undoTransform()
+    } else if (lower === 'y' || (lower === 'z' && e.shiftKey)) {
+      e.preventDefault()
+      store.redoTransform()
+    }
+    return
+  }
+  if (e.altKey) return
   if (!store.uploadedModel) return
 
   if (e.key === 'Escape') {
@@ -311,16 +417,24 @@ function handleKeyDown(e: KeyboardEvent) {
       cancelGizmoDrag()
       return
     }
-    if (store.layOnFaceActive) {
+    if (measureActive.value) {
+      toggleMeasureMode(false)
+    } else if (store.layOnFaceActive) {
       store.toggleLayOnFace(false)
     } else if (store.clipPreviewEnabled) {
       store.setClipPreviewEnabled(false)
     } else if (store.gizmoMode !== 'view') {
       store.setGizmoMode('view')
     }
+  } else if (e.key === 'm' || e.key === 'M') {
+    if (store.slicingInProgress) return
+    e.preventDefault()
+    toggleMeasureMode()
   } else if (e.key === 'f' || e.key === 'F') {
     if (store.slicingInProgress) return
     e.preventDefault()
+    measureActive.value = false
+    clearMeasurePoints()
     store.toggleLayOnFace()
   } else if (e.key === 'g' || e.key === 'G') {
     if (store.slicingInProgress) return
@@ -387,8 +501,10 @@ onMounted(() => {
   modelRig = new ModelRig(sceneMgr.scene)
   layOnFaceOverlay = new LayOnFaceOverlay(modelRig.modelNode)
   sliceClipPreview = new SliceClipPreview(sceneMgr.scene, modelRig)
+  measureTool = new MeasureTool(sceneMgr.scene)
 
   sceneMgr.rebuildBuildChamber(store.viewBedSize)
+  measureTool.setMarkerRadius(Math.max(store.viewBedSize.x, store.viewBedSize.y, store.viewBedSize.z) * 0.0055)
   sceneMgr.setCameraView('iso', store.viewBedSize)
 
   const tc = sceneMgr.transformControls
@@ -461,6 +577,7 @@ onBeforeUnmount(() => {
   }
   layOnFaceOverlay?.dispose()
   sliceClipPreview?.dispose()
+  measureTool?.dispose()
   modelRig?.dispose()
   sceneMgr?.dispose()
 })
@@ -469,6 +586,7 @@ watch(
   () => [store.viewBedSize.x, store.viewBedSize.y, store.viewBedSize.z],
   () => {
     sceneMgr?.rebuildBuildChamber(store.viewBedSize)
+    measureTool?.setMarkerRadius(Math.max(store.viewBedSize.x, store.viewBedSize.y, store.viewBedSize.z) * 0.0055)
     updateSliceClipState()
   },
 )
@@ -476,6 +594,8 @@ watch(
 watch(
   () => store.loadRevision,
   (revision) => {
+    measureActive.value = false
+    clearMeasurePoints()
     void loadGlbModel(revision)
   },
 )
@@ -495,16 +615,48 @@ watch(
     store.viewTransform.shrinkage.y,
     store.viewTransform.shrinkage.z,
     store.boundsBlocked,
+    store.selectedInstanceId,
+    store.instances,
+    store.viewExtraInstances,
     isPreviewSliceActive.value,
   ],
   () => {
     syncRigFromStore()
   },
+  { deep: true },
+)
+
+watch(
+  () => [
+    store.transform.position_mm.x,
+    store.transform.position_mm.y,
+    store.transform.position_mm.z,
+    store.transform.rotation_deg.x,
+    store.transform.rotation_deg.y,
+    store.transform.rotation_deg.z,
+    store.transform.scale.x,
+    store.transform.scale.y,
+    store.transform.scale.z,
+    store.transform.shrinkage.x,
+    store.transform.shrinkage.y,
+    store.transform.shrinkage.z,
+    store.instances,
+  ],
+  () => {
+    if (measurePoints.value[0] || measurePoints.value[1]) {
+      clearMeasurePoints()
+    }
+  },
+  { deep: true },
 )
 
 watch(
   () => [store.gizmoMode, store.layOnFaceActive, store.clipPreviewEnabled],
   () => {
+    if (store.clipPreviewEnabled && measureActive.value) {
+      measureActive.value = false
+      clearMeasurePoints()
+    }
     layOnFaceOverlay?.setActive(store.layOnFaceActive)
     if (!store.layOnFaceActive) {
       hoveredFaceId.value = null
@@ -649,12 +801,59 @@ watch(
       <UiButton
         variant="icon"
         class="hud-icon-btn"
+        :disabled="!store.canUndo"
+        title="撤销 (Ctrl+Z)"
+        aria-label="撤销"
+        @click="store.undoTransform()"
+      >
+        <Undo2 :size="15" />
+      </UiButton>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :disabled="!store.canRedo"
+        title="重做 (Ctrl+Y)"
+        aria-label="重做"
+        @click="store.redoTransform()"
+      >
+        <Redo2 :size="15" />
+      </UiButton>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :active="measureActive"
+        :disabled="!store.uploadedModel || store.slicingInProgress"
+        title="点到点测量 (M)"
+        aria-label="点到点测量"
+        @click="toggleMeasureMode()"
+      >
+        <Ruler :size="15" />
+      </UiButton>
+
+      <span class="toolbar-divider" />
+
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
         title="重置视角 / 适配视图"
         aria-label="重置视角"
         @click="setCameraView('iso')"
       >
         <Focus :size="16" />
       </UiButton>
+    </div>
+
+    <div v-if="measureActive" class="measure-hud" role="status">
+      <Ruler :size="13" />
+      <template v-if="measureResult">
+        <span class="measure-dist tabular-nums">{{ measureResult.distance.toFixed(2) }} mm</span>
+        <span class="measure-delta mono">
+          ΔX {{ measureResult.dx.toFixed(2) }} · ΔY {{ measureResult.dy.toFixed(2) }} · ΔZ {{ measureResult.dz.toFixed(2) }}
+        </span>
+      </template>
+      <span v-else>
+        {{ measurePoints[0] ? '点击模型表面选择终点' : '点击模型表面选择起点（Esc 退出）' }}
+      </span>
     </div>
 
     <div v-if="store.layOnFaceActive" class="lay-face-banner">
@@ -871,7 +1070,7 @@ watch(
   border-radius: var(--radius-xs);
   background: var(--bg-input);
   color: var(--accent-primary);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
 }
 
 .view-cube-wrap {
@@ -960,6 +1159,35 @@ watch(
   color: var(--text-secondary);
   font-size: 13px;
   transition: border-color 80ms ease, color 80ms ease;
+}
+
+.measure-hud {
+  position: absolute;
+  top: 58px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-hud);
+  backdrop-filter: blur(12px);
+  color: var(--text-primary);
+  font-size: var(--font-size-caption);
+  white-space: nowrap;
+}
+
+.measure-dist {
+  font-weight: 600;
+  color: var(--accent-primary);
+}
+
+.measure-delta {
+  color: var(--text-secondary);
+  font-size: var(--font-size-micro);
 }
 
 .empty-guide :deep(svg) {

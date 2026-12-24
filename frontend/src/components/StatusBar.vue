@@ -30,6 +30,12 @@ const centerItems = computed<UiTelemetryItem[]>(() => {
       },
     ]
   }
+  if (store.exportingSlice) {
+    return [{ value: '正在导出切片包...' }]
+  }
+  if (store.exportError) {
+    return [{ value: `导出失败：${store.exportError}` }]
+  }
   if (!store.uploadedModel) {
     return [
       { value: '未生成切片' },
@@ -54,9 +60,12 @@ const centerItems = computed<UiTelemetryItem[]>(() => {
     ]
   }
   if (store.hasCompletedSlice && !store.sliceDirty) {
+    const exportedName = store.lastExportPath
+      ? store.lastExportPath.split(/[/\\]/).pop() ?? store.lastExportPath
+      : null
     return [
       { value: `已生成 ${store.sliceJob?.total_layers ?? 0} 层切片` },
-      { value: '按 P 开启剖切预览' },
+      { value: exportedName ? `已导出 ${exportedName}` : '按 P 开启剖切预览' },
     ]
   }
   return [
@@ -70,6 +79,8 @@ const centerItems = computed<UiTelemetryItem[]>(() => {
 const systemStatus = computed(() => {
   if (store.uploadState.uploading) return '导入中'
   if (store.slicingInProgress) return '切片中'
+  if (store.exportingSlice) return '导出中'
+  if (store.exportError) return '导出失败'
   if (!store.uploadedModel) return '待导入'
   if (store.boundsBlocked) return '越界'
   if (store.sliceError) return '切片失败'

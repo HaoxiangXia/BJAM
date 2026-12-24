@@ -24,7 +24,14 @@ import {
   transformPointFourStep,
   validateBoundsAgainstBuildVolume,
 } from '../geometry'
-import { SharedLayerLruCache, createNearestSliceTexture } from '../layerCache'
+import {
+  SharedLayerLruCache,
+  createNearestSliceTexture,
+  createPacked1BitSliceTexture,
+  decode1BitPngPacked,
+  imageBytes,
+  textureBytes,
+} from '../layerCache'
 import { computeLayerZMm, computeSliceEstimates, matchBuildVolumePresetId } from '../slicing'
 
 describe('V2 4-step transform & dual-layer Three.js AABB parity', () => {
@@ -670,6 +677,101 @@ describe('3D slice preview', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it('decodes 1-bit filter-0 PNGs into compact R8 DataTextures and toggles SliceClipPreview packed mode', async () => {
+    async function build1BitPng(width: number, height: number, raw: Uint8Array<ArrayBuffer>, bitDepth = 1): Promise<ArrayBuffer> {
+      const chunk = (type: string, payload: Uint8Array) => {
+        const out = new Uint8Array(12 + payload.length)
+        const dv = new DataView(out.buffer)
+        dv.setUint32(0, payload.length)
+        for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i)
+        out.set(payload, 8)
+        return out
+      }
+      const ihdr = new Uint8Array(13)
+      const ihdrDv = new DataView(ihdr.buffer)
+      ihdrDv.setUint32(0, width)
+      ihdrDv.setUint32(4, height)
+      ihdr[8] = bitDepth
+      ihdr[9] = 0 // grayscale
+      const idatBuf = await new Response(
+        new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate')),
+      ).arrayBuffer()
+      const idat = new Uint8Array(idatBuf)
+      const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+      const parts = [sig, chunk('IHDR', ihdr), chunk('IDAT', idat), chunk('IEND', new Uint8Array(0))]
+      const total = parts.reduce((sum, p) => sum + p.length, 0)
+      const joined = new Uint8Array(total)
+      let offset = 0
+      for (const p of parts) {
+        joined.set(p, offset)
+        offset += p.length
+      }
+      return joined.buffer
+    }
+
+    // 11x2 image -> stride = 1 + ceil(11/8) = 3 bytes/row (not a multiple of 4!)
+    const raw = new Uint8Array([
+      0, 0b1010_0101, 0b1100_0000,
+      0, 0b0101_1010, 0b0010_0000,
+    ])
+    const pngBuf = await build1BitPng(11, 2, raw)
+    const packed = await decode1BitPngPacked(pngBuf, 4096)
+    expect(packed).not.toBeNull()
+    expect(packed!.width).toBe(11)
+    expect(packed!.height).toBe(2)
+    expect(packed!.stride).toBe(3)
+    expect(imageBytes(packed!)).toBe(6)
+    expect(Array.from(packed!.data)).toEqual(Array.from(raw))
+
+    // Non-zero filter byte, non-1-bit depth, or exceeding maxTextureSize safely falls back (returns null)
+    const nonZeroFilter = raw.slice()
+    nonZeroFilter[3] = 1
+    expect(await decode1BitPngPacked(await build1BitPng(11, 2, nonZeroFilter), 4096)).toBeNull()
+    expect(await decode1BitPngPacked(await build1BitPng(11, 2, raw, 8), 4096)).toBeNull()
+    expect(await decode1BitPngPacked(pngBuf, 2)).toBeNull() // stride=3 > maxTextureSize=2
+
+    // Verify DataTexture configuration and SliceClipPreview uniform switching
+    const packedTex = createPacked1BitSliceTexture(packed!)
+    expect(packedTex.format).toBe(THREE.RedFormat)
+    expect(packedTex.unpackAlignment).toBe(1)
+    expect(packedTex.flipY).toBe(false)
+    expect(packedTex.minFilter).toBe(THREE.NearestFilter)
+    expect(packedTex.magFilter).toBe(THREE.NearestFilter)
+    expect(textureBytes(packedTex, packed!)).toBe(6)
+
+    const scene = new THREE.Scene()
+    const rig = new ModelRig(scene)
+    const preview = new SliceClipPreview(scene, rig)
+    const display = { polarity: 'white_jet' as const, mirror_x: false, mirror_y: false, ghost_enabled: false }
+    const baseState = {
+      enabled: true, zMm: 0.1, bedSize: { x: 11, y: 2, z: 10 },
+      rasterWidthMm: 11, rasterHeightMm: 2, display,
+    }
+    preview.update({ ...baseState, texture: packedTex })
+    const quad = preview.group.children[0] as THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>
+    expect(quad.material.uniforms.uPackedMode.value).toBe(1)
+    expect((quad.material.uniforms.uPackedSize.value as THREE.Vector3).toArray()).toEqual([11, 2, 3])
+
+    // Switching back to RGBA fallback texture resets uPackedMode to 0
+    const rgbaTex = new THREE.Texture()
+    preview.update({ ...baseState, texture: rgbaTex })
+    expect(quad.material.uniforms.uPackedMode.value).toBe(0)
+
+    // Exhaustively verify the shader bit-extraction formula over all 256 byte values x 8 bit positions
+    for (let byteVal = 0; byteVal <= 255; byteVal++) {
+      for (let bitIndex = 0; bitIndex < 8; bitIndex++) {
+        const expected = (byteVal >> bitIndex) & 1
+        const shaderBit = Math.floor((byteVal + 0.5) / 2 ** bitIndex) % 2
+        expect(shaderBit).toBe(expected)
+      }
+    }
+
+    preview.dispose()
+    rig.dispose()
+    packedTex.dispose()
+    rgbaTex.dispose()
   })
 })
 

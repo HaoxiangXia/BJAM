@@ -1,5 +1,7 @@
 import type {
   DeleteJobResponse,
+  ExportSliceRequest,
+  ExportSliceResponse,
   HealthResponse,
   SliceJobCreateRequest,
   SliceJobCreateResponse,
@@ -252,4 +254,36 @@ export async function deleteSliceJob(
     method: 'DELETE',
     signal,
   })
+}
+
+export async function exportSliceJobToPath(
+  jobId: string,
+  payload: ExportSliceRequest,
+  signal?: AbortSignal,
+): Promise<ExportSliceResponse> {
+  return fetchJson<ExportSliceResponse>(`/api/slice/jobs/${encodeURIComponent(jobId)}/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  })
+}
+
+export async function downloadSliceJobZip(
+  jobId: string,
+  payload: ExportSliceRequest,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const url = await buildApiUrl(`/api/slice/jobs/${encodeURIComponent(jobId)}/export`)
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, output_path: null }),
+    signal,
+  })
+  if (!response.ok) {
+    const parsed = await parseErrorDetail(response)
+    throw new ApiError(response.status, parsed.detail)
+  }
+  return response.blob()
 }

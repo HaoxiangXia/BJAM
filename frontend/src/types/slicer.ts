@@ -83,12 +83,40 @@ export interface UploadedModel {
   cached: boolean
   candidate_faces: CandidateFace[]
   warnings: string[]
+  volume_mm3?: number
+}
+
+export interface ExportSliceRequest {
+  polarity: PolarityMode
+  mirror_x: boolean
+  mirror_y: boolean
+  output_path?: string | null
+}
+
+export interface ExportSliceResponse {
+  exported: boolean
+  path: string
+  layer_count: number
+  bytes: number
+}
+
+export interface PlateInstance {
+  id: string
+  label: string
+  modelId: string
+  transform: ModelTransform
+}
+
+export interface SliceJobItemRequest {
+  model_id: string
+  transform: ModelTransform
 }
 
 export interface SliceJobCreateRequest {
   model_id: string
   bed_size_mm: Vec3
   transform: ModelTransform
+  items?: SliceJobItemRequest[]
   slice_params: SliceParams
 }
 

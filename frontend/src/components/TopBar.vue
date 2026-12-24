@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronDown, FolderOpen, Link, Play, RefreshCw, Square } from 'lucide-vue-next'
+import { ChevronDown, Download, FolderOpen, Link, Play, RefreshCw, Square } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useSlicerStore } from '../stores/slicerStore'
 import {
@@ -306,6 +306,19 @@ onBeforeUnmount(() => {
       />
 
       <UiButton
+        v-if="store.hasCompletedSlice && !store.sliceDirty"
+        variant="toggle"
+        class="export-btn"
+        :disabled="store.exportingSlice"
+        :title="store.exportingSlice ? '正在导出切片包...' : '导出 1-bit PNG 切片包 (.zip)'"
+        aria-label="导出切片包"
+        @click="store.exportSlicePackage()"
+      >
+        <Download :size="12" />
+        {{ store.exportingSlice ? '导出中' : '导出' }}
+      </UiButton>
+
+      <UiButton
         v-if="store.slicingInProgress"
         variant="danger"
         class="slice-cta"
@@ -448,7 +461,7 @@ onBeforeUnmount(() => {
 .brand-version {
   pointer-events: none;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
   transform: translateY(1px);
 }
 
@@ -526,7 +539,7 @@ onBeforeUnmount(() => {
   padding: 5px 7px 6px;
   border-bottom: 1px solid var(--border-subtle);
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
 }
 
 .menu-item {

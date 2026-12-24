@@ -335,7 +335,7 @@ onMounted(async () => {
   flex-shrink: 0;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
 }
 
 .showcase-grid {
@@ -392,7 +392,7 @@ onMounted(async () => {
 .swatch-name {
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -413,7 +413,7 @@ onMounted(async () => {
   padding: 0 6px;
   border: 1px solid var(--border-control);
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
 }
 
 .border-token {

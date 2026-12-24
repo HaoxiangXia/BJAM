@@ -74,7 +74,7 @@ function toggle() {
   width: 12px;
   flex-shrink: 0;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
   line-height: 1;
 }
 
@@ -89,7 +89,7 @@ function toggle() {
 .ui-section-extra {
   flex-shrink: 0;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
   font-weight: 400;
 }
 

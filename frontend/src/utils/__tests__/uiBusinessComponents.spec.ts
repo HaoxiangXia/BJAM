@@ -1,6 +1,8 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createRenderer, nextTick } from 'vue'
+import * as api from '../../api/client'
+import App from '../../App.vue'
 import ParamPanel from '../../components/ParamPanel.vue'
 import StatusBar from '../../components/StatusBar.vue'
 import TopBar from '../../components/TopBar.vue'
@@ -166,8 +168,8 @@ function populateModelStore(store: ReturnType<typeof useSlicerStore>) {
     ]),
     store.loadRevision,
   )
-  store.centerXY()
-  store.dropToBed()
+  store.centerXY(true)
+  store.dropToBed(true)
   return store
 }
 
@@ -203,11 +205,13 @@ describe('Phase 4 business assembly', () => {
         .map((node) => textOf(node))
       expect(sectionTitles).toEqual([
         '模型变换',
+        '批量排版',
         '打印缸尺寸',
         '切片工艺',
         '壳体与填充',
         '烧结收缩补偿',
         '喷射与镜像',
+        '工艺分析',
       ])
       expect(textOf(host)).not.toContain('文件:')
       expect(textOf(host)).not.toMatch(/\u55b7\u5634/)
@@ -424,8 +428,190 @@ describe('Phase 4 business assembly', () => {
       expect(tauriMocks.windowApi.minimize).toHaveBeenCalledOnce()
       expect(tauriMocks.windowApi.toggleMaximize).toHaveBeenCalledOnce()
       expect(tauriMocks.windowApi.close).toHaveBeenCalledOnce()
+
+      const exportBtn = nodesOf(host).find(
+        (node) => node.tag === 'button' && node.props['aria-label'] === '导出切片包',
+      )
+      expect(exportBtn).toBeDefined()
     } finally {
       app.unmount()
     }
+  })
+
+  it('supports Undo/Redo history and computes process analytics', () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    store.uploadedModel = { ...model, volume_mm3: 8000 }
+    const startX = store.transform.position_mm.x
+
+    expect(store.canUndo).toBe(false)
+    expect(store.canRedo).toBe(false)
+
+    store.setPositionAxis('x', startX + 10)
+    expect(store.transform.position_mm.x).toBe(startX + 10)
+    expect(store.canUndo).toBe(true)
+
+    store.setScaleAxisPct('x', 200)
+    expect(store.transform.scale.x).toBe(2)
+
+    store.undoTransform()
+    expect(store.transform.scale.x).toBe(1)
+    expect(store.canRedo).toBe(true)
+
+    store.undoTransform()
+    expect(store.transform.position_mm.x).toBe(startX)
+
+    store.redoTransform()
+    expect(store.transform.position_mm.x).toBe(startX + 10)
+
+    store.setPowderDensity(8.0)
+    expect(store.processAnalytics.rawVolumeCm3).toBeCloseTo(8.0, 4)
+    expect(store.processAnalytics.sinteredMassG).toBeCloseTo(64.0, 2)
+  })
+
+  it('supports batch nesting, 3D array copy, collision detection and scene-level Undo/Redo', () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    store.uploadedModel = { ...model, volume_mm3: 8000 }
+
+    store.cloneSelectedInstance(0)
+    expect(store.instances).toHaveLength(2)
+    expect(store.instanceDiagnostics.collisionCount).toBeGreaterThan(0)
+
+    // Undo clone -> back to 1 instance
+    store.undoTransform()
+    expect(store.instances).toHaveLength(1)
+    expect(store.instanceDiagnostics.collisionCount).toBe(0)
+
+    // 2x2x1 array with 4mm gap -> 4 well-spaced instances, 4x total mass
+    store.generateArrayCopies(2, 2, 1, 4)
+    expect(store.instances).toHaveLength(4)
+    expect(store.instanceDiagnostics.collisionCount).toBe(0)
+    expect(store.processAnalytics.sinteredMassG).toBeCloseTo(4 * 8.0 * 7.9, 1)
+
+    // Delete one -> 3 instances, undo restores 4
+    const targetId = store.instances[1].id
+    store.removeInstance(targetId)
+    expect(store.instances).toHaveLength(3)
+    store.undoTransform()
+    expect(store.instances).toHaveLength(4)
+
+    store.autoArrangeInstances(5)
+    expect(store.instances).toHaveLength(4)
+    expect(store.instanceDiagnostics.collisionCount).toBe(0)
+  })
+
+  it('isolates multi-instance preview snapshot and exits preview when selecting another instance', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    store.generateArrayCopies(2, 1, 1, 4)
+    expect(store.instances).toHaveLength(2)
+    const firstPosX = store.instances[0].transform.position_mm.x
+    const secondPosX = store.instances[1].transform.position_mm.x
+    const secondId = store.instances[1].id
+
+    vi.spyOn(api, 'createSliceJob').mockResolvedValue({
+      job_id: 'job_multi',
+      status: 'queued',
+      estimated_layers: 2,
+      image_width_px: 20,
+      image_height_px: 20,
+    })
+    vi.spyOn(api, 'fetchSliceJobStatus').mockResolvedValue({
+      ...completedJob,
+      job_id: 'job_multi',
+      status: 'completed',
+      total_layers: 2,
+      completed_layers: 2,
+      layers_meta: [
+        { index: 0, z_mm: 0.05, coverage_pct: 10 },
+        { index: 1, z_mm: 0.15, coverage_pct: 10 },
+      ],
+    })
+    vi.spyOn(api, 'fetchSliceLayerBlob').mockResolvedValue(new Blob())
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => ({ width: 20, height: 20, close: vi.fn() } as ImageBitmap)))
+
+    await store.startSlice()
+    // Simulate poll completion by setting completed job directly and enabling preview
+    store.sliceJob = {
+      ...completedJob,
+      job_id: 'job_multi',
+      status: 'completed',
+      total_layers: 2,
+      completed_layers: 2,
+      layers_meta: [
+        { index: 0, z_mm: 0.05, coverage_pct: 10 },
+        { index: 1, z_mm: 0.15, coverage_pct: 10 },
+      ],
+    }
+    store.setClipPreviewEnabled(true)
+    expect(store.clipPreviewEnabled).toBe(true)
+    expect(store.viewTransform.position_mm.x).toBeCloseTo(firstPosX, 3)
+    expect(store.viewExtraInstances).toHaveLength(1)
+    expect(store.viewExtraInstances[0].transform.position_mm.x).toBeCloseTo(secondPosX, 3)
+
+    // Mutating live instances while preview stays active must not alter frozen viewExtraInstances
+    store.instances[1].transform.position_mm.x = 180
+    expect(store.viewExtraInstances[0].transform.position_mm.x).toBeCloseTo(secondPosX, 3)
+
+    // Selecting another instance exits clip preview so modelRig & extras switch back to live state
+    store.selectInstance(secondId)
+    expect(store.clipPreviewEnabled).toBe(false)
+    expect(store.selectedInstanceId).toBe(secondId)
+    expect(store.viewTransform.position_mm.x).toBeCloseTo(180, 3)
+  })
+
+  it('cloneSelectedInstance uses real rotated AABB bounds and avoids existing instances', () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    // Asymmetric vertices along X/Y: x in [-5, 15] (width=20, origin shifted -5 from center)
+    store.onPreviewMeshLoaded(
+      new Float32Array([
+        -5, -5, -5,
+        15, -5, -5,
+        15, 5, -5,
+        -5, 5, -5,
+        -5, -5, 5,
+        15, -5, 5,
+        15, 5, 5,
+        -5, 5, 5,
+      ]),
+      store.loadRevision,
+    )
+    store.setBuildVolume({ x: 80, y: 80, z: 40 })
+    store.centerXY(true)
+    store.dropToBed(true)
+
+    store.cloneSelectedInstance(4)
+    expect(store.instances).toHaveLength(2)
+    expect(store.instanceDiagnostics.anyOutOfBounds).toBe(false)
+    expect(store.instanceDiagnostics.collisionCount).toBe(0)
+
+    // Re-select #1 and clone again: must skip occupied #2 slot rather than overlapping
+    store.selectInstance(store.instances[0].id)
+    store.cloneSelectedInstance(4)
+    expect(store.instances).toHaveLength(3)
+    expect(store.instanceDiagnostics.anyOutOfBounds).toBe(false)
+    expect(store.instanceDiagnostics.collisionCount).toBe(0)
+  })
+
+  it('surfaces exportError in StatusBar and clears it via store action', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    store.sliceJob = completedJob
+    store.exportError = '磁盘空间不足'
+
+    const { host, app } = mount(StatusBar, pinia)
+    try {
+      await nextTick()
+      expect(textOf(host)).toContain('导出失败')
+      expect(textOf(host)).toContain('磁盘空间不足')
+      store.clearExportError()
+      await nextTick()
+      expect(textOf(host)).not.toContain('导出失败')
+    } finally {
+      app.unmount()
+    }
+    expect(typeof App).toBe('object')
   })
 })

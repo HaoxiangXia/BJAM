@@ -289,7 +289,7 @@ function stepBy(direction: -1 | 1) {
 
 .commit-number-input.bare .unit {
   padding-right: 5px;
-  font-size: 10px;
+  font-size: var(--font-size-micro);
 }
 
 .step-btn {

@@ -75,6 +75,31 @@ const infillControlsDisabled = computed(
   () => store.sliceParams.infill_density_pct <= 0 || store.sliceParams.infill_density_pct >= 100,
 )
 
+const arrayCounts = ref({ x: 2, y: 2, z: 1 })
+const arrayGapMm = ref(3.0)
+
+const arrayCountAxes = computed<UiAxisField[]>(() => [
+  { key: 'x', prefix: 'X', value: arrayCounts.value.x, min: 1, max: 10, step: 1, precision: 0 },
+  { key: 'y', prefix: 'Y', value: arrayCounts.value.y, min: 1, max: 10, step: 1, precision: 0 },
+  { key: 'z', prefix: 'Z', value: arrayCounts.value.z, min: 1, max: 10, step: 1, precision: 0 },
+])
+
+function commitArrayCount(payload: UiAxisCommitPayload) {
+  if (payload.key === 'x' || payload.key === 'y' || payload.key === 'z') {
+    arrayCounts.value[payload.key] = Math.max(1, Math.min(10, Math.round(payload.value)))
+  }
+}
+
+function runArrayCopy() {
+  if (locked.value) return
+  store.generateArrayCopies(
+    arrayCounts.value.x,
+    arrayCounts.value.y,
+    arrayCounts.value.z,
+    arrayGapMm.value,
+  )
+}
+
 const fileFormatLabel = computed(() => {
   const format = store.uploadedModel?.format?.toLowerCase()
   if (format === 'step' || format === 'stp') return 'STEP'
@@ -382,6 +407,89 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         </UiJoinedAxisInput>
       </UiSection>
 
+      <UiSection title="批量排版" :default-open="false">
+        <div class="batch-actions">
+          <UiButton
+            variant="toggle"
+            class="batch-btn"
+            :disabled="!store.uploadedModel || locked"
+            @click="store.cloneSelectedInstance(arrayGapMm)"
+          >
+            复制 +1
+          </UiButton>
+          <UiButton
+            variant="toggle"
+            class="batch-btn"
+            :disabled="!store.uploadedModel || locked || store.instances.length === 0"
+            @click="store.autoArrangeInstances(arrayGapMm)"
+          >
+            自动排盘
+          </UiButton>
+          <UiButton
+            variant="toggle"
+            class="batch-btn"
+            :disabled="locked || store.instances.length <= 1 || !store.selectedInstanceId"
+            @click="store.selectedInstanceId && store.removeInstance(store.selectedInstanceId)"
+          >
+            删除
+          </UiButton>
+        </div>
+        <UiJoinedAxisInput
+          label="阵列数量"
+          :axes="arrayCountAxes"
+          :disabled="!store.uploadedModel || locked"
+          @commit="commitArrayCount"
+        />
+        <UiNumberInput
+          label="件间间距"
+          :model-value="arrayGapMm"
+          unit="mm"
+          :min="0"
+          :max="50"
+          :step="0.5"
+          :precision="1"
+          :disabled="!store.uploadedModel || locked"
+          @commit="(value) => (arrayGapMm = Math.max(0, Math.min(50, value)))"
+        />
+        <UiButton
+          variant="toggle"
+          class="array-apply-btn"
+          :disabled="!store.uploadedModel || locked"
+          @click="runArrayCopy"
+        >
+          生成 {{ arrayCounts.x }}×{{ arrayCounts.y }}×{{ arrayCounts.z }} 阵列
+        </UiButton>
+
+        <div v-if="store.instances.length > 1" class="instance-list" role="list">
+          <UiButton
+            v-for="inst in store.instances"
+            :key="inst.id"
+            variant="toggle"
+            class="instance-chip"
+            :active="store.selectedInstanceId === inst.id"
+            :disabled="locked"
+            @click="store.selectInstance(inst.id)"
+          >
+            {{ inst.label }}
+            <span
+              v-if="store.instanceDiagnostics.outOfBoundsIds.has(inst.id)"
+              class="inst-flag-err"
+            >!</span>
+            <span
+              v-else-if="store.instanceDiagnostics.collidingIds.has(inst.id)"
+              class="inst-flag-warn"
+            >·</span>
+          </UiButton>
+        </div>
+        <div
+          v-if="store.instanceDiagnostics.collisionCount > 0"
+          class="jump-warning"
+          role="alert"
+        >
+          检测到 {{ store.instanceDiagnostics.collisionCount }} 处件间间距不足（&lt; {{ store.minClearanceMm }} mm）
+        </div>
+      </UiSection>
+
       <UiSection title="打印缸尺寸">
         <UiJoinedAxisInput
           label="成型空间 (mm)"
@@ -539,6 +647,57 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
           </div>
         </div>
       </UiSection>
+
+      <UiSection title="工艺分析" :default-open="false">
+        <UiNumberInput
+          label="粉体密度"
+          :model-value="store.powderDensityGCm3"
+          unit="g/cm³"
+          :min="0.5"
+          :max="25"
+          :step="0.1"
+          :precision="2"
+          :disabled="locked"
+          @commit="(value) => store.setPowderDensity(value)"
+        />
+        <div
+          class="stat-row"
+          :title="store.processAnalytics.volumeApproximate ? '网格非封闭，体积为近似估算值' : undefined"
+        >
+          <span class="field-label">生坯体积</span>
+          <span class="stat-val tabular-nums">
+            {{ store.processAnalytics.volumeApproximate ? '≈ ' : '' }}{{ store.processAnalytics.greenVolumeCm3.toFixed(2) }} cm³
+          </span>
+        </div>
+        <div
+          class="stat-row"
+          :title="store.processAnalytics.volumeApproximate ? '网格非封闭，重量为近似估算值' : undefined"
+        >
+          <span class="field-label">烧结重量</span>
+          <span class="stat-val tabular-nums">
+            {{ store.processAnalytics.volumeApproximate ? '≈ ' : '' }}{{ store.processAnalytics.sinteredMassG.toFixed(1) }} g
+          </span>
+        </div>
+        <div v-if="store.processAnalytics.hasSliceStats" class="stat-row">
+          <span class="field-label">估算粘结剂</span>
+          <span class="stat-val tabular-nums">{{ store.processAnalytics.estimatedBinderMl.toFixed(2) }} mL</span>
+        </div>
+        <div v-if="store.processAnalytics.hasSliceStats" class="stat-row">
+          <span class="field-label">峰值覆盖率</span>
+          <span
+            class="stat-val tabular-nums"
+            :class="{ 'stat-warn': store.processAnalytics.maxJumpPct > 15 }"
+          >
+            {{ store.processAnalytics.peakCoveragePct.toFixed(1) }}%
+          </span>
+        </div>
+        <div
+          v-if="store.processAnalytics.hasSliceStats && store.processAnalytics.maxJumpPct > 15"
+          class="jump-warning"
+        >
+          检测到相邻层覆盖率突变 Δ{{ store.processAnalytics.maxJumpPct.toFixed(1) }}%，注意铺粉受力风险
+        </div>
+      </UiSection>
     </div>
   </aside>
 </template>
@@ -619,7 +778,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
   border-radius: var(--radius-xs);
   background: var(--bg-input);
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
   line-height: 1.4;
   letter-spacing: 0.03em;
 }
@@ -668,14 +827,14 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
 .warning-line {
   margin-top: 2px;
   color: var(--status-danger);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
   line-height: 1.35;
 }
 
 .model-warning {
   margin-top: 6px;
   color: var(--status-warning);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
   line-height: 1.4;
 }
 
@@ -720,7 +879,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
   height: 18px;
   padding: 0 5px;
   gap: 3px;
-  font-size: 10px;
+  font-size: var(--font-size-micro);
   line-height: 1;
 }
 
@@ -778,7 +937,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
 
 .dirty-note {
   color: var(--status-warning);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
 }
 
 .pattern-row {
@@ -797,5 +956,68 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
   width: 100%;
   padding: 0 4px;
   font-size: var(--font-size-caption);
+}
+
+.stat-row {
+  min-height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stat-val {
+  color: var(--text-primary);
+  font-size: var(--font-size-caption);
+}
+
+.stat-warn {
+  color: var(--status-warning);
+}
+
+.jump-warning {
+  color: var(--status-warning);
+  font-size: var(--font-size-micro);
+  line-height: 1.35;
+}
+
+.batch-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.batch-btn {
+  width: 100%;
+  padding: 0 4px;
+  font-size: var(--font-size-caption);
+}
+
+.array-apply-btn {
+  width: 100%;
+  font-size: var(--font-size-caption);
+}
+
+.instance-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.instance-chip {
+  min-width: 34px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: var(--font-size-micro);
+}
+
+.inst-flag-err {
+  color: var(--status-danger);
+  margin-left: 2px;
+}
+
+.inst-flag-warn {
+  color: var(--status-warning);
+  margin-left: 2px;
 }
 </style>

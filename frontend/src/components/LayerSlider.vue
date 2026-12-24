@@ -399,7 +399,7 @@ onBeforeUnmount(() => {
 
 .readout-sub {
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
   line-height: 1.25;
 }
 
@@ -440,7 +440,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-xs);
   background: var(--bg-input);
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
   line-height: 1.5;
 }
 
@@ -524,6 +524,6 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   margin-top: 3px;
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: var(--font-size-micro);
 }
 </style>

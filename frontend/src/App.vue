@@ -24,11 +24,14 @@ let unlistenNativeDrop: (() => void) | null = null
 let dragLeaveTimer: ReturnType<typeof setTimeout> | null = null
 let disposed = false
 
-const globalAlert = computed(() => store.sliceError || store.uploadState.error)
+const globalAlert = computed(
+  () => store.sliceError || store.uploadState.error || store.exportError,
+)
 
 function clearGlobalAlert() {
   store.sliceError = null
   store.clearUploadError()
+  store.clearExportError()
 }
 
 function clearDragLeaveTimer() {
