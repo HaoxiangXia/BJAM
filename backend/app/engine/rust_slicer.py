@@ -69,6 +69,10 @@ class RustSlicer:
         body_face_ends = [int(end) for end in raw_ends] if raw_ends else None
 
         spec.output_dir.mkdir(parents=True, exist_ok=True)
+        heights = [
+            float(layer_z(index, spec.layer_height_mm, spec.z_max_mm))
+            for index in range(spec.total_layers)
+        ]
         session = self._module.RustSliceSession(
             vertices.tobytes(),
             faces.tobytes(),
@@ -78,12 +82,15 @@ class RustSlicer:
             float(spec.mm_per_px),
             str(spec.output_dir),
             body_face_ends,
+            float(spec.wall_thickness_mm),
+            float(spec.top_thickness_mm),
+            float(spec.bottom_thickness_mm),
+            float(spec.infill_density_pct),
+            str(spec.infill_pattern),
+            float(spec.infill_line_width_mm),
+            float(spec.layer_height_mm),
+            heights,
         )
-
-        heights = [
-            float(layer_z(index, spec.layer_height_mm, spec.z_max_mm))
-            for index in range(spec.total_layers)
-        ]
 
         for chunk_start in range(0, spec.total_layers, self.chunk_layers):
             if spec.cancel_event.is_set():

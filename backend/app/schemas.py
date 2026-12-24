@@ -2,9 +2,24 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+InfillPattern = Literal[
+    "grid",
+    "rectilinear",
+    "aligned_rectilinear",
+    "triangles",
+    "tri_hexagon",
+    "honeycomb",
+    "gyroid",
+    "cubic",
+    "3d_honeycomb",
+    "concentric",
+    "cross_hatch",
+    "octagram_spiral",
+]
 
 _FINITE = ConfigDict(allow_inf_nan=False, extra="ignore", populate_by_name=True)
 
@@ -70,6 +85,12 @@ class SliceParams(BaseModel):
 
     layer_height_um: float = Field(ge=20.0, le=500.0)
     dpi: int = Field(ge=50, le=2400)
+    wall_thickness_mm: float = Field(default=0.0, ge=0.0, le=50.0)
+    top_thickness_mm: float = Field(default=0.0, ge=0.0, le=50.0)
+    bottom_thickness_mm: float = Field(default=0.0, ge=0.0, le=50.0)
+    infill_density_pct: float = Field(default=100.0, ge=0.0, le=100.0)
+    infill_pattern: InfillPattern = Field(default="grid")
+    infill_line_width_mm: float = Field(default=0.4, ge=0.05, le=10.0)
 
 
 class SliceJobRequest(BaseModel):

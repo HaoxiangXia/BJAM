@@ -224,6 +224,12 @@ class JobManager:
             mm_per_px=mm_per_px,
             output_dir=layers_dir,
             cancel_event=cancel_event,
+            wall_thickness_mm=float(request.slice_params.wall_thickness_mm),
+            top_thickness_mm=float(request.slice_params.top_thickness_mm),
+            bottom_thickness_mm=float(request.slice_params.bottom_thickness_mm),
+            infill_density_pct=float(request.slice_params.infill_density_pct),
+            infill_pattern=str(request.slice_params.infill_pattern),
+            infill_line_width_mm=float(request.slice_params.infill_line_width_mm),
         )
         return JobRecord(
             job_id=job_id,

@@ -2,7 +2,7 @@
 import { AlertTriangle, ChevronLeft, ChevronRight, Lock, LockOpen } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import { useSlicerStore } from '../stores/slicerStore'
-import type { PolarityMode } from '../types/slicer'
+import type { InfillPattern, PolarityMode } from '../types/slicer'
 import { DPI_PRESETS } from '../utils/slicing'
 import {
   UiButton,
@@ -25,6 +25,55 @@ const polarityOptions: UiSegmentedOption[] = [
   { label: '白=喷射', value: 'white_jet' },
   { label: '黑=喷射', value: 'black_jet' },
 ]
+
+const infillPatternOptions: Array<{ label: string; value: InfillPattern }> = [
+  { label: '网格', value: 'grid' },
+  { label: '交错直线', value: 'rectilinear' },
+  { label: '平行直线', value: 'aligned_rectilinear' },
+  { label: '三角形', value: 'triangles' },
+  { label: '三角六边', value: 'tri_hexagon' },
+  { label: '蜂窝', value: 'honeycomb' },
+  { label: '螺旋体', value: 'gyroid' },
+  { label: '立方体', value: 'cubic' },
+  { label: '3D 蜂窝', value: '3d_honeycomb' },
+  { label: '同心圆', value: 'concentric' },
+  { label: '交叉斜线', value: 'cross_hatch' },
+  { label: '八角星', value: 'octagram_spiral' },
+]
+
+const shellThicknessAxes = computed<UiAxisField[]>(() => [
+  {
+    key: 'wall_thickness_mm',
+    prefix: '壁',
+    value: store.sliceParams.wall_thickness_mm,
+    min: 0,
+    max: 50,
+    step: 0.2,
+    precision: 2,
+  },
+  {
+    key: 'top_thickness_mm',
+    prefix: '顶',
+    value: store.sliceParams.top_thickness_mm,
+    min: 0,
+    max: 50,
+    step: 0.2,
+    precision: 2,
+  },
+  {
+    key: 'bottom_thickness_mm',
+    prefix: '底',
+    value: store.sliceParams.bottom_thickness_mm,
+    min: 0,
+    max: 50,
+    step: 0.2,
+    precision: 2,
+  },
+])
+
+const infillControlsDisabled = computed(
+  () => store.sliceParams.infill_density_pct <= 0 || store.sliceParams.infill_density_pct >= 100,
+)
 
 const fileFormatLabel = computed(() => {
   const format = store.uploadedModel?.format?.toLowerCase()
@@ -217,6 +266,21 @@ function setDpi(value: string | number) {
   store.updateSliceParam('dpi', Number(value))
 }
 
+function commitShellThickness(payload: UiAxisCommitPayload) {
+  if (
+    payload.key === 'wall_thickness_mm' ||
+    payload.key === 'top_thickness_mm' ||
+    payload.key === 'bottom_thickness_mm'
+  ) {
+    store.updateSliceParam(payload.key, payload.value)
+  }
+}
+
+function setInfillPattern(pattern: InfillPattern) {
+  if (locked.value || infillControlsDisabled.value) return
+  store.updateSliceParam('infill_pattern', pattern)
+}
+
 function setPolarity(value: string | number) {
   if (locked.value) return
   if (value === 'white_jet' || value === 'black_jet') {
@@ -379,6 +443,53 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         />
         <div v-if="store.sliceDirty && store.hasCompletedSlice" class="dirty-note">
           参数已变更，待重新切片
+        </div>
+      </UiSection>
+
+      <UiSection title="壳体与填充">
+        <UiJoinedAxisInput
+          label="壳体厚度 (mm)"
+          :axes="shellThicknessAxes"
+          :disabled="locked"
+          @commit="commitShellThickness"
+        />
+        <UiNumberInput
+          label="填充密度"
+          :model-value="store.sliceParams.infill_density_pct"
+          unit="%"
+          :min="0"
+          :max="100"
+          :step="5"
+          :precision="0"
+          :disabled="locked"
+          @commit="(value) => store.updateSliceParam('infill_density_pct', value)"
+        />
+        <UiNumberInput
+          label="填充线宽"
+          :model-value="store.sliceParams.infill_line_width_mm"
+          unit="mm"
+          :min="0.05"
+          :max="10"
+          :step="0.05"
+          :precision="2"
+          :disabled="locked || infillControlsDisabled"
+          @commit="(value) => store.updateSliceParam('infill_line_width_mm', value)"
+        />
+        <div class="pattern-row">
+          <span class="field-label">填充形状</span>
+          <div class="pattern-grid" role="group" aria-label="填充形状">
+            <UiButton
+              v-for="opt in infillPatternOptions"
+              :key="opt.value"
+              variant="toggle"
+              class="pattern-btn"
+              :active="store.sliceParams.infill_pattern === opt.value"
+              :disabled="locked || infillControlsDisabled"
+              @click="setInfillPattern(opt.value)"
+            >
+              {{ opt.label }}
+            </UiButton>
+          </div>
         </div>
       </UiSection>
 
@@ -668,5 +779,23 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
 .dirty-note {
   color: var(--status-warning);
   font-size: 10px;
+}
+
+.pattern-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pattern-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.pattern-btn {
+  width: 100%;
+  padding: 0 4px;
+  font-size: var(--font-size-caption);
 }
 </style>

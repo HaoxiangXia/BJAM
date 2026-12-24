@@ -1,8 +1,9 @@
 use std::collections::{HashMap, VecDeque};
+use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -13,6 +14,51 @@ use rayon::prelude::*;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const WELD_SCALE: f64 = 1e5;
 const TOP_EPS: f64 = 1e-12;
+const LAYER_CEIL_EPS: f64 = 1e-9;
+
+const SQRT_3: f64 = 1.7320508075688772;
+const SQRT_3_OVER_2: f64 = 0.8660254037844386;
+const INV_SQRT_3: f64 = 0.5773502691896257;
+const SQRT_2_OVER_3: f64 = 0.816496580927726;
+const INV_SQRT_6: f64 = 0.4082482904638631;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InfillPattern {
+    Grid,
+    Rectilinear,
+    AlignedRectilinear,
+    Triangles,
+    TriHexagon,
+    Honeycomb,
+    Gyroid,
+    Cubic,
+    Honeycomb3D,
+    Concentric,
+    CrossHatch,
+    OctagramSpiral,
+}
+
+impl InfillPattern {
+    fn parse(raw: &str) -> PyResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "grid" => Ok(Self::Grid),
+            "rectilinear" => Ok(Self::Rectilinear),
+            "aligned_rectilinear" => Ok(Self::AlignedRectilinear),
+            "triangles" => Ok(Self::Triangles),
+            "tri_hexagon" => Ok(Self::TriHexagon),
+            "honeycomb" => Ok(Self::Honeycomb),
+            "gyroid" => Ok(Self::Gyroid),
+            "cubic" => Ok(Self::Cubic),
+            "3d_honeycomb" => Ok(Self::Honeycomb3D),
+            "concentric" => Ok(Self::Concentric),
+            "cross_hatch" => Ok(Self::CrossHatch),
+            "octagram_spiral" => Ok(Self::OctagramSpiral),
+            other => Err(PyValueError::new_err(format!(
+                "unsupported infill_pattern: {other}"
+            ))),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct TriRef {
@@ -64,6 +110,26 @@ impl SliceGraph {
     }
 }
 
+/// Packed 1-bit solid mask (`row_bytes` per row, no PNG filter byte) together
+/// with its tight non-empty bounding box `(r0, r1, c0, c1)` (end exclusive).
+struct PackedMask {
+    bits: Vec<u8>,
+    bbox: Option<(usize, usize, usize, usize)>,
+}
+
+impl PackedMask {
+    fn empty() -> Self {
+        Self {
+            bits: Vec::new(),
+            bbox: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bbox.is_none()
+    }
+}
+
 #[inline]
 fn read_f64_le(bytes: &[u8], offset: usize) -> f64 {
     f64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
@@ -74,13 +140,22 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
+fn clean_ceil_layers(thickness_mm: f64, layer_height_mm: f64) -> usize {
+    if thickness_mm <= 0.0 || layer_height_mm <= 0.0 {
+        return 0;
+    }
+    let ratio = thickness_mm / layer_height_mm;
+    let nearest = ratio.round();
+    let adjusted = if (ratio - nearest).abs() < LAYER_CEIL_EPS {
+        nearest
+    } else {
+        ratio
+    };
+    adjusted.ceil().max(0.0) as usize
+}
+
 #[inline]
-fn intersect_edge(
-    verts: &[[f64; 3]],
-    u: u32,
-    v: u32,
-    z_mm: f64,
-) -> (f64, f64) {
+fn intersect_edge(verts: &[[f64; 3]], u: u32, v: u32, z_mm: f64) -> (f64, f64) {
     // Canonical vertex-index order guarantees adjacent triangles sharing an
     // edge produce bit-for-bit identical intersection points.
     let (lo, hi) = if u < v { (u, v) } else { (v, u) };
@@ -219,7 +294,6 @@ fn filter_closed_edges(graph: &SliceGraph) -> Vec<(u32, u32)> {
         let (su, sv) = graph.edges[start_eid];
         let su = su as usize;
         let sv = sv as usize;
-        // Temporarily hide start_eid and find a path sv -> su.
         alive[start_eid] = false;
         stamp = stamp.wrapping_add(1);
         if stamp == 0 {
@@ -287,17 +361,18 @@ fn or_bit_span(row_bytes: &mut [u8], col_start: usize, col_end: usize) {
     }
 }
 
-fn rasterize_body_into_raw(
-    raw: &mut [u8],
+fn rasterize_body_into_buffer(
+    buf: &mut [u8],
     stride: usize,
+    row_offset: usize,
     width: usize,
     height: usize,
     mm_per_px: f64,
     graph: &SliceGraph,
     closed_edges: &[(u32, u32)],
-) {
+) -> Option<(usize, usize, usize, usize)> {
     if closed_edges.is_empty() {
-        return;
+        return None;
     }
 
     let h_f = height as f64;
@@ -311,7 +386,6 @@ fn rasterize_body_into_raw(
         .map(|&(x, y)| (x / mm_per_px, h_f - y / mm_per_px))
         .collect();
 
-    // Find active row range [min_row, max_row) to keep bucket allocation small.
     let mut active_min = height;
     let mut active_max = 0usize;
     struct ActiveEdge {
@@ -357,7 +431,7 @@ fn rasterize_body_into_raw(
     }
 
     if active_min >= active_max || edges.is_empty() {
-        return;
+        return None;
     }
 
     let bucket_count = active_max - active_min;
@@ -374,13 +448,18 @@ fn rasterize_body_into_raw(
         }
     }
 
+    let mut min_r = height;
+    let mut max_r = 0usize;
+    let mut min_c = width;
+    let mut max_c = 0usize;
+
     for (offset, xs) in buckets.iter_mut().enumerate() {
         if xs.len() < 2 {
             continue;
         }
         xs.sort_unstable_by(f64::total_cmp);
         let row = active_min + offset;
-        let row_pixels = &mut raw[row * stride + 1..(row + 1) * stride];
+        let row_pixels = &mut buf[row * stride + row_offset..(row + 1) * stride];
         let pairs = xs.len() / 2;
         for k in 0..pairs {
             let u_left = xs[2 * k];
@@ -398,7 +477,361 @@ fn rasterize_body_into_raw(
             while col_end > col_start && ((col_end - 1) as f64 + 0.5) >= u_right {
                 col_end -= 1;
             }
-            or_bit_span(row_pixels, col_start, col_end);
+            if col_start < col_end {
+                or_bit_span(row_pixels, col_start, col_end);
+                min_r = min_r.min(row);
+                max_r = max_r.max(row + 1);
+                min_c = min_c.min(col_start);
+                max_c = max_c.max(col_end);
+            }
+        }
+    }
+
+    if min_r < max_r && min_c < max_c {
+        Some((min_r, max_r, min_c, max_c))
+    } else {
+        None
+    }
+}
+
+fn merge_bbox(
+    a: Option<(usize, usize, usize, usize)>,
+    b: Option<(usize, usize, usize, usize)>,
+) -> Option<(usize, usize, usize, usize)> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some((r0a, r1a, c0a, c1a)), Some((r0b, r1b, c0b, c1b))) => {
+            Some((r0a.min(r0b), r1a.max(r1b), c0a.min(c0b), c1a.max(c1b)))
+        }
+    }
+}
+
+/// Exact 1D squared Euclidean distance transform (Felzenszwalb-Huttenlocher 2012).
+fn edt_1d(f: &[f64], out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let mut k: isize = -1;
+    for q in 0..n {
+        let fq = f[q];
+        if !fq.is_finite() {
+            continue;
+        }
+        let mut s = f64::NEG_INFINITY;
+        while k >= 0 {
+            let r = v[k as usize];
+            let denom = 2.0 * (q as f64 - r as f64);
+            s = ((fq + (q * q) as f64) - (f[r] + (r * r) as f64)) / denom;
+            if s > z[k as usize] {
+                break;
+            }
+            k -= 1;
+        }
+        k += 1;
+        v[k as usize] = q;
+        z[k as usize] = s;
+        z[k as usize + 1] = f64::INFINITY;
+    }
+    if k < 0 {
+        out.fill(f64::INFINITY);
+        return;
+    }
+    let mut k_idx = 0usize;
+    for q in 0..n {
+        let qf = q as f64;
+        while z[k_idx + 1] < qf {
+            k_idx += 1;
+        }
+        let r = v[k_idx];
+        let dx = qf - r as f64;
+        out[q] = dx * dx + f[r];
+    }
+}
+
+struct EdtGrid {
+    grid: Vec<f64>,
+    r0: usize,
+    c0: usize,
+    bw: usize,
+}
+
+impl EdtGrid {
+    #[inline]
+    fn dist_mm(&self, r: usize, c: usize, mm_per_px: f64) -> f64 {
+        let gy = (r - self.r0) + 1;
+        let gx = (c - self.c0) + 1;
+        self.grid[gy * self.bw + gx].sqrt() * mm_per_px
+    }
+}
+
+/// Exact 2D inward Euclidean EDT and optional erosion on the tight bounding box
+/// of `solid`. Matches `scipy.ndimage.distance_transform_edt(np.pad(mask, 1, False))[1:-1, 1:-1]`.
+fn compute_edt_and_erode(
+    solid: &PackedMask,
+    row_bytes: usize,
+    wall_thickness_mm: f64,
+    mm_per_px: f64,
+    keep_edt: bool,
+) -> (Vec<u8>, Option<EdtGrid>) {
+    if wall_thickness_mm <= 0.0 && !keep_edt {
+        return (solid.bits.clone(), None);
+    }
+    let Some((r0, r1, c0, c1)) = solid.bbox else {
+        return (solid.bits.clone(), None);
+    };
+
+    let bh = (r1 - r0) + 2;
+    let bw = (c1 - c0) + 2;
+    let mut grid = vec![0.0f64; bh * bw];
+
+    for r in r0..r1 {
+        let row_slice = &solid.bits[r * row_bytes..(r + 1) * row_bytes];
+        let gy = (r - r0) + 1;
+        let row_dst = &mut grid[gy * bw..(gy + 1) * bw];
+        for c in c0..c1 {
+            if ((row_slice[c >> 3] >> (7 - (c & 7))) & 1) != 0 {
+                row_dst[(c - c0) + 1] = f64::INFINITY;
+            }
+        }
+    }
+
+    let max_dim = bh.max(bw);
+    let mut line_in = vec![0.0f64; max_dim];
+    let mut line_out = vec![0.0f64; max_dim];
+    let mut v = vec![0usize; max_dim];
+    let mut z = vec![0.0f64; max_dim + 1];
+
+    // Column pass.
+    for x in 0..bw {
+        for y in 0..bh {
+            line_in[y] = grid[y * bw + x];
+        }
+        edt_1d(&line_in[..bh], &mut line_out[..bh], &mut v, &mut z);
+        for y in 0..bh {
+            grid[y * bw + x] = line_out[y];
+        }
+    }
+
+    // Row pass.
+    for y in 0..bh {
+        let start = y * bw;
+        edt_1d(&grid[start..start + bw], &mut line_out[..bw], &mut v, &mut z);
+        grid[start..start + bw].copy_from_slice(&line_out[..bw]);
+    }
+
+    let eroded = if wall_thickness_mm > 0.0 {
+        let r_px = wall_thickness_mm / mm_per_px;
+        let r_px_sq = r_px * r_px;
+        let mut out = vec![0u8; solid.bits.len()];
+        for r in r0..r1 {
+            let gy = (r - r0) + 1;
+            let row_src = &grid[gy * bw..(gy + 1) * bw];
+            let row_dst = &mut out[r * row_bytes..(r + 1) * row_bytes];
+            for c in c0..c1 {
+                if row_src[(c - c0) + 1] > r_px_sq {
+                    row_dst[c >> 3] |= 0x80u8 >> (c & 7);
+                }
+            }
+        }
+        out
+    } else {
+        solid.bits.clone()
+    };
+
+    let edt_grid = if keep_edt {
+        Some(EdtGrid { grid, r0, c0, bw })
+    } else {
+        None
+    };
+
+    (eroded, edt_grid)
+}
+
+#[inline]
+fn dist_mod(t: f64, period: f64) -> f64 {
+    let m = t.rem_euclid(period);
+    m.min(period - m)
+}
+
+#[inline]
+fn tri_wave(t: f64) -> f64 {
+    1.0 - 4.0 * (t - (t + 0.5).floor()).abs()
+}
+
+#[derive(Clone, Copy)]
+struct InfillParams {
+    pattern: InfillPattern,
+    density: f64,
+    line_width: f64,
+    half_w: f64,
+    spacing: f64,
+    apothem: f64,
+    circumradius: f64,
+    gyroid_k: f64,
+}
+
+impl InfillParams {
+    fn new(pattern: InfillPattern, density_pct: f64, line_width_mm: f64) -> Self {
+        let d = (density_pct / 100.0).clamp(0.0, 1.0);
+        let w = line_width_mm.max(0.05);
+        let half_w = w * 0.5;
+        let d_safe = d.max(1e-6);
+        let spacing = match pattern {
+            InfillPattern::Rectilinear
+            | InfillPattern::AlignedRectilinear
+            | InfillPattern::Concentric
+            | InfillPattern::CrossHatch
+            | InfillPattern::OctagramSpiral => w / d_safe,
+            InfillPattern::Grid | InfillPattern::Honeycomb3D => {
+                w / (1.0 - (1.0 - d).sqrt()).max(1e-6)
+            }
+            InfillPattern::Triangles | InfillPattern::TriHexagon => {
+                1.5 * w / (1.0 - (1.0 - d).sqrt()).max(1e-6)
+            }
+            InfillPattern::Honeycomb => w / (2.0 * (1.0 - (1.0 - d).sqrt()).max(1e-6)),
+            InfillPattern::Gyroid => (3.0914 * w / d_safe).max(2.0 * w),
+            InfillPattern::Cubic => w / (1.0 - (1.0 - d).cbrt()).max(1e-6),
+        };
+        let apothem = spacing;
+        let circumradius = 2.0 * apothem / SQRT_3;
+        let gyroid_k = TAU / spacing;
+        Self {
+            pattern,
+            density: d,
+            line_width: w,
+            half_w,
+            spacing,
+            apothem,
+            circumradius,
+            gyroid_k,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn hit(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        layer_index: usize,
+        dist_mm: f64,
+        gyroid_xy: (f64, f64),
+        gyroid_z: (f64, f64),
+        gyroid_y: (f64, f64),
+    ) -> bool {
+        if self.density <= 0.0 {
+            return false;
+        }
+        let _ = self.line_width;
+        match self.pattern {
+            InfillPattern::Rectilinear => {
+                let u = if layer_index % 2 == 0 {
+                    (x + y) * FRAC_1_SQRT_2
+                } else {
+                    (x - y) * FRAC_1_SQRT_2
+                };
+                dist_mod(u, self.spacing) <= self.half_w
+            }
+            InfillPattern::AlignedRectilinear => {
+                let u = (x + y) * FRAC_1_SQRT_2;
+                dist_mod(u, self.spacing) <= self.half_w
+            }
+            InfillPattern::Grid => {
+                let u1 = (x + y) * FRAC_1_SQRT_2;
+                let u2 = (x - y) * FRAC_1_SQRT_2;
+                dist_mod(u1, self.spacing) <= self.half_w
+                    || dist_mod(u2, self.spacing) <= self.half_w
+            }
+            InfillPattern::Triangles => {
+                let u0 = y;
+                let u1 = SQRT_3_OVER_2 * x + 0.5 * y;
+                let u2 = SQRT_3_OVER_2 * x - 0.5 * y;
+                dist_mod(u0, self.spacing) <= self.half_w
+                    || dist_mod(u1, self.spacing) <= self.half_w
+                    || dist_mod(u2, self.spacing) <= self.half_w
+            }
+            InfillPattern::TriHexagon => {
+                let u0 = y;
+                let u1 = SQRT_3_OVER_2 * x + 0.5 * y;
+                let u2 = SQRT_3_OVER_2 * x - 0.5 * y + 0.5 * self.spacing;
+                dist_mod(u0, self.spacing) <= self.half_w
+                    || dist_mod(u1, self.spacing) <= self.half_w
+                    || dist_mod(u2, self.spacing) <= self.half_w
+            }
+            InfillPattern::Honeycomb => {
+                let a = self.circumradius;
+                let qf = (SQRT_3 / 3.0 * x - y / 3.0) / a;
+                let rf = (2.0 / 3.0 * y) / a;
+                let sf = -qf - rf;
+                let mut rq = qf.round();
+                let mut rr = rf.round();
+                let rs = sf.round();
+                let dq = (rq - qf).abs();
+                let dr = (rr - rf).abs();
+                let ds = (rs - sf).abs();
+                if dq > dr && dq > ds {
+                    rq = -rr - rs;
+                } else if dr > ds {
+                    rr = -rq - rs;
+                }
+                let cx = a * (SQRT_3 * rq + SQRT_3_OVER_2 * rr);
+                let cy = a * (1.5 * rr);
+                let dx = (x - cx).abs();
+                let dy = (y - cy).abs();
+                let wall_dist = self.apothem - dx.max(0.5 * dx + SQRT_3_OVER_2 * dy);
+                wall_dist <= self.half_w
+            }
+            InfillPattern::Honeycomb3D => {
+                let s = self.spacing;
+                let p2 = 2.0 * s;
+                let alpha = 0.25 * s * tri_wave(z / p2);
+                let u1 = x + alpha * tri_wave(y / p2);
+                let u2 = y - alpha * tri_wave(x / p2);
+                dist_mod(u1, s) <= self.half_w || dist_mod(u2, s) <= self.half_w
+            }
+            InfillPattern::Concentric => dist_mod(dist_mm, self.spacing) <= self.half_w,
+            InfillPattern::CrossHatch => {
+                let s = self.spacing;
+                let band_h = s.max(0.5);
+                let band = (z / band_h).floor() as i64;
+                let z_shift = 0.5 * z.rem_euclid(band_h);
+                let u = (if band.rem_euclid(2) == 0 {
+                    x + y
+                } else {
+                    x - y
+                }) * FRAC_1_SQRT_2
+                    + z_shift;
+                dist_mod(u, s) <= self.half_w
+            }
+            InfillPattern::OctagramSpiral => {
+                let s = self.spacing;
+                let tile = 4.0 * s;
+                let dx = dist_mod(x, tile);
+                let dy = dist_mod(y, tile);
+                let r_star = dx.max(dy).min((dx + dy) * FRAC_1_SQRT_2);
+                dist_mod(r_star, s) <= self.half_w
+            }
+            InfillPattern::Gyroid => {
+                let (sx, cx) = gyroid_xy;
+                let (sy, cy) = gyroid_y;
+                let (sz, cz) = gyroid_z;
+                let g = sx * cy + sy * cz + sz * cx;
+                let gx = self.gyroid_k * (cx * cy - sz * sx);
+                let gy = self.gyroid_k * (cy * cz - sx * sy);
+                let gz = self.gyroid_k * (cz * cx - sy * sz);
+                let grad = (gx * gx + gy * gy + gz * gz).sqrt().max(1e-6);
+                g.abs() <= self.half_w * grad
+            }
+            InfillPattern::Cubic => {
+                let u1 = SQRT_2_OVER_3 * x + INV_SQRT_3 * z;
+                let u2 = -INV_SQRT_6 * x + FRAC_1_SQRT_2 * y + INV_SQRT_3 * z;
+                let u3 = -INV_SQRT_6 * x - FRAC_1_SQRT_2 * y + INV_SQRT_3 * z;
+                dist_mod(u1, self.spacing) <= self.half_w
+                    || dist_mod(u2, self.spacing) <= self.half_w
+                    || dist_mod(u3, self.spacing) <= self.half_w
+            }
         }
     }
 }
@@ -414,7 +847,8 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 }
 
 fn encode_1bit_png(raw: &[u8], width: usize, height: usize) -> std::io::Result<Vec<u8>> {
-    let mut encoder = ZlibEncoder::new(Vec::with_capacity(raw.len() / 16 + 256), Compression::fast());
+    let mut encoder =
+        ZlibEncoder::new(Vec::with_capacity(raw.len() / 16 + 256), Compression::fast());
     encoder.write_all(raw)?;
     let compressed = encoder.finish()?;
 
@@ -433,6 +867,16 @@ fn encode_1bit_png(raw: &[u8], width: usize, height: usize) -> std::io::Result<V
     push_png_chunk(&mut png, b"IDAT", &compressed);
     push_png_chunk(&mut png, b"IEND", &[]);
     Ok(png)
+}
+
+fn pack_bits_to_raw(bits: &[u8], row_bytes: usize, height: usize) -> Vec<u8> {
+    let stride = 1 + row_bytes;
+    let mut raw = vec![0u8; height * stride];
+    for r in 0..height {
+        raw[r * stride + 1..(r + 1) * stride]
+            .copy_from_slice(&bits[r * row_bytes..(r + 1) * row_bytes]);
+    }
+    raw
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -456,6 +900,13 @@ pub struct RustSliceSession {
     mm_per_px: f64,
     output_dir: PathBuf,
     blank_png: Arc<Vec<u8>>,
+    wall_thickness_mm: f64,
+    top_layers: usize,
+    bottom_layers: usize,
+    infill_density_pct: f64,
+    infill_params: InfillParams,
+    all_heights: Vec<f64>,
+    mask_cache: Mutex<HashMap<usize, Arc<PackedMask>>>,
 }
 
 #[pymethods]
@@ -469,7 +920,15 @@ impl RustSliceSession {
         image_height_px,
         mm_per_px,
         output_dir,
-        body_face_ends = None
+        body_face_ends = None,
+        wall_thickness_mm = 0.0,
+        top_thickness_mm = 0.0,
+        bottom_thickness_mm = 0.0,
+        infill_density_pct = 100.0,
+        infill_pattern = "grid".to_string(),
+        infill_line_width_mm = 0.4,
+        layer_height_mm = 0.1,
+        all_heights = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -481,6 +940,14 @@ impl RustSliceSession {
         mm_per_px: f64,
         output_dir: String,
         body_face_ends: Option<Vec<usize>>,
+        wall_thickness_mm: f64,
+        top_thickness_mm: f64,
+        bottom_thickness_mm: f64,
+        infill_density_pct: f64,
+        infill_pattern: String,
+        infill_line_width_mm: f64,
+        layer_height_mm: f64,
+        all_heights: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         if vertices_f64_le.len() % 24 != 0 {
             return Err(PyValueError::new_err(
@@ -498,13 +965,31 @@ impl RustSliceSession {
             ));
         }
         if image_width_px == 0 || image_height_px == 0 {
-            return Err(PyValueError::new_err(
-                "image dimensions must be positive",
-            ));
+            return Err(PyValueError::new_err("image dimensions must be positive"));
         }
         if !mm_per_px.is_finite() || mm_per_px <= 0.0 {
             return Err(PyValueError::new_err("mm_per_px must be positive and finite"));
         }
+        if !(0.0..=100.0).contains(&infill_density_pct) {
+            return Err(PyValueError::new_err(
+                "infill_density_pct must be between 0 and 100",
+            ));
+        }
+        if wall_thickness_mm < 0.0 || top_thickness_mm < 0.0 || bottom_thickness_mm < 0.0 {
+            return Err(PyValueError::new_err(
+                "shell thicknesses must be non-negative",
+            ));
+        }
+        if !infill_line_width_mm.is_finite() || infill_line_width_mm <= 0.0 {
+            return Err(PyValueError::new_err(
+                "infill_line_width_mm must be positive and finite",
+            ));
+        }
+
+        let pattern = InfillPattern::parse(&infill_pattern)?;
+        let infill_params = InfillParams::new(pattern, infill_density_pct, infill_line_width_mm);
+        let top_layers = clean_ceil_layers(top_thickness_mm, layer_height_mm);
+        let bottom_layers = clean_ceil_layers(bottom_thickness_mm, layer_height_mm);
 
         let mut m = [[0.0f64; 4]; 4];
         for r in 0..4 {
@@ -620,6 +1105,13 @@ impl RustSliceSession {
             mm_per_px,
             output_dir: out_path,
             blank_png,
+            wall_thickness_mm,
+            top_layers,
+            bottom_layers,
+            infill_density_pct,
+            infill_params,
+            all_heights: all_heights.unwrap_or_default(),
+            mask_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -629,19 +1121,64 @@ impl RustSliceSession {
         start_index: usize,
         heights: Vec<f64>,
     ) -> PyResult<Vec<(usize, f64, f64)>> {
-        py.allow_threads(|| {
-            heights
-                .par_iter()
-                .enumerate()
-                .map(|(offset, &z_mm)| self.slice_single(start_index + offset, z_mm))
-                .collect::<Result<Vec<_>, String>>()
-        })
-        .map_err(PyRuntimeError::new_err)
+        if self.infill_density_pct >= 100.0 || heights.is_empty() {
+            return py
+                .allow_threads(|| {
+                    heights
+                        .par_iter()
+                        .enumerate()
+                        .map(|(offset, &z_mm)| self.slice_solid_single(start_index + offset, z_mm))
+                        .collect::<Result<Vec<_>, String>>()
+                })
+                .map_err(PyRuntimeError::new_err);
+        }
+
+        py.allow_threads(|| self.slice_shell_infill_chunk(start_index, &heights))
+            .map_err(PyRuntimeError::new_err)
     }
 }
 
 impl RustSliceSession {
-    fn slice_single(&self, index: usize, z_mm: f64) -> Result<(usize, f64, f64), String> {
+    fn compute_solid_mask(&self, z_mm: f64) -> PackedMask {
+        let use_ge = z_mm >= self.mesh_z_max - TOP_EPS;
+        let mut body_slices: Vec<(SliceGraph, Vec<(u32, u32)>)> = Vec::new();
+        for body in &self.bodies {
+            let graph = intersect_body(&self.vertices, body, z_mm, use_ge);
+            if graph.edges.is_empty() {
+                continue;
+            }
+            let closed = filter_closed_edges(&graph);
+            if !closed.is_empty() {
+                body_slices.push((graph, closed));
+            }
+        }
+        if body_slices.is_empty() {
+            return PackedMask::empty();
+        }
+
+        let row_bytes = (self.image_width_px + 7) / 8;
+        let mut bits = vec![0u8; self.image_height_px * row_bytes];
+        let mut bbox = None;
+        for (graph, closed) in &body_slices {
+            let body_bbox = rasterize_body_into_buffer(
+                &mut bits,
+                row_bytes,
+                0,
+                self.image_width_px,
+                self.image_height_px,
+                self.mm_per_px,
+                graph,
+                closed,
+            );
+            bbox = merge_bbox(bbox, body_bbox);
+        }
+        if bbox.is_none() {
+            return PackedMask::empty();
+        }
+        PackedMask { bits, bbox }
+    }
+
+    fn slice_solid_single(&self, index: usize, z_mm: f64) -> Result<(usize, f64, f64), String> {
         let png_path = self.output_dir.join(format!("layer_{index:06}.png"));
         let use_ge = z_mm >= self.mesh_z_max - TOP_EPS;
 
@@ -668,9 +1205,10 @@ impl RustSliceSession {
         let mut raw = vec![0u8; self.image_height_px * stride];
 
         for (graph, closed) in &body_slices {
-            rasterize_body_into_raw(
+            rasterize_body_into_buffer(
                 &mut raw,
                 stride,
+                1,
                 self.image_width_px,
                 self.image_height_px,
                 self.mm_per_px,
@@ -679,8 +1217,6 @@ impl RustSliceSession {
             );
         }
 
-        // Byte 0 of every scanline is PNG filter type 0 (None) and bits >= width
-        // are never set, so counting set bits across `raw` gives exact coverage.
         let solid_pixels: u64 = raw.iter().map(|b| b.count_ones() as u64).sum();
         if solid_pixels == 0 {
             write_atomic(&png_path, &self.blank_png)
@@ -696,6 +1232,254 @@ impl RustSliceSession {
             .map_err(|e| format!("failed to write layer {index}: {e}"))?;
 
         Ok((index, z_mm, coverage_pct))
+    }
+
+    fn slice_shell_infill_chunk(
+        &self,
+        start_index: usize,
+        heights: &[f64],
+    ) -> Result<Vec<(usize, f64, f64)>, String> {
+        let chunk_end = start_index + heights.len();
+        let total_layers = if !self.all_heights.is_empty() {
+            self.all_heights.len()
+        } else {
+            chunk_end
+        };
+
+        let win_start = start_index.saturating_sub(self.bottom_layers);
+        let win_end = (chunk_end + self.top_layers).min(total_layers);
+
+        // Identify masks missing from the sliding-window cache.
+        let missing: Vec<(usize, f64)> = {
+            let cache = self
+                .mask_cache
+                .lock()
+                .map_err(|_| "mask cache mutex poisoned".to_string())?;
+            (win_start..win_end)
+                .filter(|idx| !cache.contains_key(idx))
+                .map(|idx| {
+                    let z = if idx < self.all_heights.len() {
+                        self.all_heights[idx]
+                    } else {
+                        heights[idx - start_index]
+                    };
+                    (idx, z)
+                })
+                .collect()
+        };
+
+        if !missing.is_empty() {
+            let computed: Vec<(usize, Arc<PackedMask>)> = missing
+                .into_par_iter()
+                .map(|(idx, z)| (idx, Arc::new(self.compute_solid_mask(z))))
+                .collect();
+            let mut cache = self
+                .mask_cache
+                .lock()
+                .map_err(|_| "mask cache mutex poisoned".to_string())?;
+            for (idx, mask) in computed {
+                cache.insert(idx, mask);
+            }
+        }
+
+        // Snapshot Arcs for this window so worker threads do not hold the mutex.
+        let window_masks: HashMap<usize, Arc<PackedMask>> = {
+            let cache = self
+                .mask_cache
+                .lock()
+                .map_err(|_| "mask cache mutex poisoned".to_string())?;
+            (win_start..win_end)
+                .filter_map(|idx| cache.get(&idx).map(|m| (idx, Arc::clone(m))))
+                .collect()
+        };
+
+        let row_bytes = (self.image_width_px + 7) / 8;
+        let total_pixels = (self.image_width_px as u64) * (self.image_height_px as u64);
+
+        let results: Result<Vec<(usize, f64, f64)>, String> = heights
+            .par_iter()
+            .enumerate()
+            .map(|(offset, &z_mm)| {
+                let index = start_index + offset;
+                let png_path = self.output_dir.join(format!("layer_{index:06}.png"));
+                let solid = window_masks
+                    .get(&index)
+                    .ok_or_else(|| format!("missing solid mask for layer {index}"))?;
+
+                let Some((r0, r1, c0, c1)) = solid.bbox else {
+                    write_atomic(&png_path, &self.blank_png)
+                        .map_err(|e| format!("failed to write blank layer {index}: {e}"))?;
+                    return Ok((index, z_mm, 0.0));
+                };
+
+                // Fast path: entire layer is guaranteed bottom or top shell.
+                let full_bottom_cap = self.bottom_layers > 0 && index < self.bottom_layers;
+                let full_top_cap =
+                    self.top_layers > 0 && index + self.top_layers >= total_layers;
+                let final_bits = if full_bottom_cap || full_top_cap {
+                    solid.bits.clone()
+                } else {
+                    let need_edt = self.infill_params.pattern == InfillPattern::Concentric
+                        && self.infill_density_pct > 0.0;
+                    let (mut interior, edt_grid) = compute_edt_and_erode(
+                        solid,
+                        row_bytes,
+                        self.wall_thickness_mm,
+                        self.mm_per_px,
+                        need_edt,
+                    );
+
+                    // Intersect with upper layers for exposed top shell caps.
+                    let mut has_interior = true;
+                    for k in 1..=self.top_layers {
+                        let neighbor = window_masks.get(&(index + k));
+                        match neighbor {
+                            Some(m) if !m.is_empty() => {
+                                let nb = &m.bits;
+                                for r in r0..r1 {
+                                    let row_start = r * row_bytes + (c0 >> 3);
+                                    let row_end = r * row_bytes + ((c1 + 7) >> 3);
+                                    for b in row_start..row_end {
+                                        interior[b] &= nb[b];
+                                    }
+                                }
+                            }
+                            _ => {
+                                has_interior = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Intersect with lower layers for exposed bottom shell caps.
+                    if has_interior {
+                        for k in 1..=self.bottom_layers {
+                            let neighbor = index
+                                .checked_sub(k)
+                                .and_then(|ni| window_masks.get(&ni));
+                            match neighbor {
+                                Some(m) if !m.is_empty() => {
+                                    let nb = &m.bits;
+                                    for r in r0..r1 {
+                                        let row_start = r * row_bytes + (c0 >> 3);
+                                        let row_end = r * row_bytes + ((c1 + 7) >> 3);
+                                        for b in row_start..row_end {
+                                            interior[b] &= nb[b];
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    has_interior = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if !has_interior {
+                        solid.bits.clone()
+                    } else {
+                        // shell = solid & !interior; final = shell | (interior & pattern)
+                        let mut out = solid.bits.clone();
+                        let h_f = self.image_height_px as f64;
+                        let is_gyroid = self.infill_params.pattern == InfillPattern::Gyroid;
+                        let gk = self.infill_params.gyroid_k;
+                        let gyroid_z = if is_gyroid {
+                            (gk * z_mm).sin_cos()
+                        } else {
+                            (0.0, 1.0)
+                        };
+                        let col_gyroid: Vec<(f64, f64)> =
+                            if is_gyroid && self.infill_density_pct > 0.0 {
+                                (c0..c1)
+                                    .map(|c| (gk * (c as f64 + 0.5) * self.mm_per_px).sin_cos())
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+
+                        for r in r0..r1 {
+                            let base = r * row_bytes;
+                            let y_mm = (h_f - (r as f64 + 0.5)) * self.mm_per_px;
+                            let gyroid_y = if is_gyroid && self.infill_density_pct > 0.0 {
+                                (gk * y_mm).sin_cos()
+                            } else {
+                                (0.0, 1.0)
+                            };
+                            let byte_lo = c0 >> 3;
+                            let byte_hi = (c1 + 7) >> 3;
+
+                            if self.infill_density_pct <= 0.0 {
+                                for b in byte_lo..byte_hi {
+                                    out[base + b] &= !interior[base + b];
+                                }
+                            } else {
+                                for b in byte_lo..byte_hi {
+                                    let ib = interior[base + b];
+                                    if ib == 0 {
+                                        continue;
+                                    }
+                                    let mut pat_byte = 0u8;
+                                    let col_base = b << 3;
+                                    for bit in 0..8 {
+                                        let mask = 0x80u8 >> bit;
+                                        if (ib & mask) == 0 {
+                                            continue;
+                                        }
+                                        let col = col_base + bit;
+                                        if col < c0 || col >= c1 {
+                                            continue;
+                                        }
+                                        let x_mm = (col as f64 + 0.5) * self.mm_per_px;
+                                        let gxy = if is_gyroid {
+                                            col_gyroid[col - c0]
+                                        } else {
+                                            (0.0, 1.0)
+                                        };
+                                        let dist_mm = match &edt_grid {
+                                            Some(g) => g.dist_mm(r, col, self.mm_per_px),
+                                            None => 0.0,
+                                        };
+                                        if self.infill_params.hit(
+                                            x_mm, y_mm, z_mm, index, dist_mm, gxy, gyroid_z,
+                                            gyroid_y,
+                                        ) {
+                                            pat_byte |= mask;
+                                        }
+                                    }
+                                    out[base + b] = (out[base + b] & !ib) | pat_byte;
+                                }
+                            }
+                        }
+                        out
+                    }
+                };
+
+                let solid_pixels: u64 =
+                    final_bits.iter().map(|b| b.count_ones() as u64).sum();
+                if solid_pixels == 0 {
+                    write_atomic(&png_path, &self.blank_png)
+                        .map_err(|e| format!("failed to write blank layer {index}: {e}"))?;
+                    return Ok((index, z_mm, 0.0));
+                }
+
+                let coverage_pct = (solid_pixels as f64) / (total_pixels as f64) * 100.0;
+                let raw = pack_bits_to_raw(&final_bits, row_bytes, self.image_height_px);
+                let png = encode_1bit_png(&raw, self.image_width_px, self.image_height_px)
+                    .map_err(|e| format!("failed to encode PNG for layer {index}: {e}"))?;
+                write_atomic(&png_path, &png)
+                    .map_err(|e| format!("failed to write layer {index}: {e}"))?;
+                Ok((index, z_mm, coverage_pct))
+            })
+            .collect();
+
+        // Evict masks older than the next chunk's bottom window.
+        let evict_before = chunk_end.saturating_sub(self.bottom_layers);
+        if let Ok(mut cache) = self.mask_cache.lock() {
+            cache.retain(|&idx, _| idx >= evict_before);
+        }
+
+        results
     }
 }
 

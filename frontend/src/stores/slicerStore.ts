@@ -17,6 +17,7 @@ import type {
   DisplayOptions,
   GizmoMode,
   HealthResponse,
+  InfillPattern,
   LayerMeta,
   ModelTransform,
   PolarityMode,
@@ -112,10 +113,16 @@ export const useSlicerStore = defineStore('slicer', () => {
   }
   const gizmoSnapshot = shallowRef<TransformSnapshot | null>(null)
 
-  // Backend slice parameters (only layer_height_um & dpi)
+  // Backend slice parameters (layer, DPI, shell thicknesses & infill)
   const sliceParams = reactive<SliceParams>({
     layer_height_um: 100,
     dpi: 600,
+    wall_thickness_mm: 1.2,
+    top_thickness_mm: 1.0,
+    bottom_thickness_mm: 1.0,
+    infill_density_pct: 100,
+    infill_pattern: 'grid',
+    infill_line_width_mm: 0.4,
   })
 
   // Local 0-ms display options (polarity, mirror X/Y, ghost silhouette)
@@ -874,7 +881,30 @@ export const useSlicerStore = defineStore('slicer', () => {
     markSliceDirty()
   }
 
+  const VALID_INFILL_PATTERNS: readonly InfillPattern[] = [
+    'grid',
+    'rectilinear',
+    'aligned_rectilinear',
+    'triangles',
+    'tri_hexagon',
+    'honeycomb',
+    'gyroid',
+    'cubic',
+    '3d_honeycomb',
+    'concentric',
+    'cross_hatch',
+    'octagram_spiral',
+  ]
+
   function updateSliceParam<K extends keyof SliceParams>(key: K, value: SliceParams[K]) {
+    if (key === 'infill_pattern') {
+      const candidate = value as InfillPattern
+      if (!VALID_INFILL_PATTERNS.includes(candidate)) return
+      if (candidate === sliceParams.infill_pattern) return
+      sliceParams.infill_pattern = candidate
+      markSliceDirty()
+      return
+    }
     const num = Number(value)
     if (!Number.isFinite(num)) return
     if (key === 'layer_height_um') {
@@ -885,6 +915,23 @@ export const useSlicerStore = defineStore('slicer', () => {
       const next = Math.max(50, Math.min(2400, Math.round(num)))
       if (next === sliceParams.dpi) return
       sliceParams.dpi = next
+    } else if (
+      key === 'wall_thickness_mm' ||
+      key === 'top_thickness_mm' ||
+      key === 'bottom_thickness_mm'
+    ) {
+      const next = roundTo(Math.max(0, Math.min(50, num)), 2)
+      if (next === sliceParams[key]) return
+      const shellKey: 'wall_thickness_mm' | 'top_thickness_mm' | 'bottom_thickness_mm' = key
+      sliceParams[shellKey] = next
+    } else if (key === 'infill_density_pct') {
+      const next = roundTo(Math.max(0, Math.min(100, num)), 1)
+      if (next === sliceParams.infill_density_pct) return
+      sliceParams.infill_density_pct = next
+    } else if (key === 'infill_line_width_mm') {
+      const next = roundTo(Math.max(0.05, Math.min(10, num)), 2)
+      if (next === sliceParams.infill_line_width_mm) return
+      sliceParams.infill_line_width_mm = next
     }
     markSliceDirty()
   }

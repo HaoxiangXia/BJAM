@@ -205,6 +205,7 @@ describe('Phase 4 business assembly', () => {
         '模型变换',
         '打印缸尺寸',
         '切片工艺',
+        '壳体与填充',
         '烧结收缩补偿',
         '喷射与镜像',
       ])
@@ -267,12 +268,69 @@ describe('Phase 4 business assembly', () => {
       await nextTick()
       expect(store.transform.scale).toEqual({ x: 1.5, y: 3, z: 1.5 })
 
+      // Shell thickness allows 0 and infill controls unlock strictly in (0, 100)
+      const wallInput = inputByLabel(host, '壳体厚度 (mm) 壁')
+      const topInput = inputByLabel(host, '壳体厚度 (mm) 顶')
+      const bottomInput = inputByLabel(host, '壳体厚度 (mm) 底')
+      wallInput.dispatch('onFocus', new Event('focus'))
+      wallInput.dispatch('onInput', { target: { value: '0' } })
+      wallInput.dispatch('onBlur', new Event('blur'))
+      topInput.dispatch('onFocus', new Event('focus'))
+      topInput.dispatch('onInput', { target: { value: '0' } })
+      topInput.dispatch('onBlur', new Event('blur'))
+      bottomInput.dispatch('onFocus', new Event('focus'))
+      bottomInput.dispatch('onInput', { target: { value: '0' } })
+      bottomInput.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.sliceParams.wall_thickness_mm).toBe(0)
+      expect(store.sliceParams.top_thickness_mm).toBe(0)
+      expect(store.sliceParams.bottom_thickness_mm).toBe(0)
+
+      const gyroidBtn = nodesOf(host).find(
+        (node) => node.tag === 'button' && textOf(node).includes('螺旋体'),
+      )!
+      const concentricBtn = nodesOf(host).find(
+        (node) => node.tag === 'button' && textOf(node).includes('同心圆'),
+      )!
+      const patternButtons = nodesOf(host).filter(
+        (node) => node.tag === 'button' && String(node.props.class).includes('pattern-btn'),
+      )
+      expect(patternButtons).toHaveLength(12)
+      expect(gyroidBtn.props.disabled).toBe(true)
+      expect(concentricBtn.props.disabled).toBe(true)
+      expect(inputByLabel(host, '填充线宽').props.disabled).toBe(true)
+
+      const densityInput = inputByLabel(host, '填充密度')
+      densityInput.dispatch('onFocus', new Event('focus'))
+      densityInput.dispatch('onInput', { target: { value: '25' } })
+      densityInput.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.sliceParams.infill_density_pct).toBe(25)
+      expect(gyroidBtn.props.disabled).toBe(false)
+      expect(concentricBtn.props.disabled).toBe(false)
+      expect(inputByLabel(host, '填充线宽').props.disabled).toBe(false)
+
+      store.sliceJob = completedJob
+      store.clipPreviewEnabled = true
+      gyroidBtn.dispatch('onClick', new Event('click'))
+      await nextTick()
+      expect(store.sliceParams.infill_pattern).toBe('gyroid')
+      expect(store.clipPreviewEnabled).toBe(false)
+
+      concentricBtn.dispatch('onClick', new Event('click'))
+      await nextTick()
+      expect(store.sliceParams.infill_pattern).toBe('concentric')
+
       store.sliceSubmitting = true
       await nextTick()
       expect(inputByLabel(host, '位置 (mm) X').props.disabled).toBe(true)
       expect(inputByLabel(host, '缩放 (%) X').props.disabled).toBe(true)
       expect(scaleLockBtn.props.disabled).toBe(true)
       expect(inputByLabel(host, '层厚').props.disabled).toBe(true)
+      expect(wallInput.props.disabled).toBe(true)
+      expect(densityInput.props.disabled).toBe(true)
+      expect(inputByLabel(host, '填充线宽').props.disabled).toBe(true)
+      expect(gyroidBtn.props.disabled).toBe(true)
       const mirrorX = nodesOf(host).find(
         (node) => node.tag === 'button' && textOf(node).includes('X 轴镜像'),
       )

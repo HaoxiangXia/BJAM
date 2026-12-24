@@ -30,6 +30,12 @@ class SliceSpec:
     mm_per_px: float
     output_dir: Path
     cancel_event: threading.Event
+    wall_thickness_mm: float = 0.0
+    top_thickness_mm: float = 0.0
+    bottom_thickness_mm: float = 0.0
+    infill_density_pct: float = 100.0
+    infill_pattern: str = "grid"
+    infill_line_width_mm: float = 0.4
 
 
 @dataclass(frozen=True)

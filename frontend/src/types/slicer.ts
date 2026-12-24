@@ -25,9 +25,29 @@ export interface ModelTransform {
 
 export type PolarityMode = 'white_jet' | 'black_jet'
 
+export type InfillPattern =
+  | 'grid'
+  | 'rectilinear'
+  | 'aligned_rectilinear'
+  | 'triangles'
+  | 'tri_hexagon'
+  | 'honeycomb'
+  | 'gyroid'
+  | 'cubic'
+  | '3d_honeycomb'
+  | 'concentric'
+  | 'cross_hatch'
+  | 'octagram_spiral'
+
 export interface SliceParams {
   layer_height_um: number
   dpi: number
+  wall_thickness_mm: number
+  top_thickness_mm: number
+  bottom_thickness_mm: number
+  infill_density_pct: number
+  infill_pattern: InfillPattern
+  infill_line_width_mm: number
 }
 
 export interface DisplayOptions {

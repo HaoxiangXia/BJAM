@@ -22,6 +22,7 @@ from PIL import Image, ImageChops, ImageDraw
 
 from ..core.transform import TransformSpec, apply_matrix, layer_z
 from .base import LayerSlice, SliceSpec
+from .infill import clean_ceil_layers, compute_edt_px, erode_mask_edt, pattern_mask
 
 CHUNK_LAYERS = 64
 PNG_COMPRESS_LEVEL = 1
@@ -155,6 +156,35 @@ class PythonSlicer:
         ]
         blank_png: bytes | None = None
         spec.output_dir.mkdir(parents=True, exist_ok=True)
+        use_shell_infill = spec.infill_density_pct < 100.0
+        top_layers = clean_ceil_layers(spec.top_thickness_mm, spec.layer_height_mm)
+        bottom_layers = clean_ceil_layers(spec.bottom_thickness_mm, spec.layer_height_mm)
+        mask_cache: dict[int, np.ndarray | None] = {}
+
+        def get_blank() -> bytes:
+            nonlocal blank_png
+            if blank_png is None:
+                blank_png = encode_1bit_png(
+                    Image.new("1", (spec.image_width_px, spec.image_height_px), 0)
+                )
+            return blank_png
+
+        def section_mask_for_index(idx: int) -> np.ndarray | None:
+            if idx in mask_cache:
+                return mask_cache[idx]
+            z_val = heights[idx]
+            sec_paths = [
+                body.section_multiplane(
+                    plane_origin=[0.0, 0.0, 0.0],
+                    plane_normal=[0.0, 0.0, 1.0],
+                    heights=[z_val],
+                )[0]
+                for body in bodies
+            ]
+            img, _ = rasterize_layer(sec_paths[0], spec, other_paths=sec_paths[1:])
+            arr = np.asarray(img, dtype=bool) if img is not None else None
+            mask_cache[idx] = arr
+            return arr
 
         for chunk_start in range(0, spec.total_layers, self.chunk_layers):
             if spec.cancel_event.is_set():
@@ -178,17 +208,100 @@ class PythonSlicer:
                 png_path = spec.output_dir / f"layer_{index:06d}.png"
                 image, coverage = rasterize_layer(path_2d, spec, other_paths=other_paths)
                 if image is None:
-                    if blank_png is None:
-                        blank_png = encode_1bit_png(
-                            Image.new("1", (spec.image_width_px, spec.image_height_px), 0)
-                        )
-                    _write_atomic(png_path, blank_png)
-                else:
+                    mask_cache[index] = None
+                    _write_atomic(png_path, get_blank())
+                elif not use_shell_infill:
                     _write_atomic(png_path, encode_1bit_png(image))
+                else:
+                    solid = np.asarray(image, dtype=bool)
+                    mask_cache[index] = solid
+                    full_bottom = bottom_layers > 0 and index < bottom_layers
+                    full_top = top_layers > 0 and (index + top_layers) >= spec.total_layers
+                    if full_bottom or full_top:
+                        final_mask = solid
+                    else:
+                        need_edt = (
+                            spec.infill_pattern.strip().lower() == "concentric"
+                            and spec.infill_density_pct > 0.0
+                        )
+                        if need_edt:
+                            edt_px = compute_edt_px(solid)
+                            interior = (
+                                edt_px > (spec.wall_thickness_mm / spec.mm_per_px)
+                                if spec.wall_thickness_mm > 0.0
+                                else solid.copy()
+                            )
+                        else:
+                            edt_px = None
+                            interior = erode_mask_edt(
+                                solid, spec.wall_thickness_mm, spec.mm_per_px
+                            )
+                        if interior.any():
+                            for k in range(1, top_layers + 1):
+                                upper = section_mask_for_index(index + k)
+                                if upper is None:
+                                    interior[:] = False
+                                    break
+                                interior &= upper
+                                if not interior.any():
+                                    break
+                        if interior.any():
+                            for k in range(1, bottom_layers + 1):
+                                lower = section_mask_for_index(index - k)
+                                if lower is None:
+                                    interior[:] = False
+                                    break
+                                interior &= lower
+                                if not interior.any():
+                                    break
+                        if not interior.any():
+                            final_mask = solid
+                        else:
+                            shell = solid & ~interior
+                            if spec.infill_density_pct <= 0.0:
+                                final_mask = shell
+                            else:
+                                rows, cols = np.nonzero(interior)
+                                x_mm = (cols.astype(np.float64) + 0.5) * spec.mm_per_px
+                                y_mm = (
+                                    float(spec.image_height_px) - (rows.astype(np.float64) + 0.5)
+                                ) * spec.mm_per_px
+                                dist_mm = (
+                                    edt_px[rows, cols] * spec.mm_per_px
+                                    if edt_px is not None
+                                    else None
+                                )
+                                hits = pattern_mask(
+                                    spec.infill_pattern,
+                                    x_mm,
+                                    y_mm,
+                                    z_mm,
+                                    index,
+                                    spec.infill_density_pct,
+                                    spec.infill_line_width_mm,
+                                    dist_mm=dist_mm,
+                                )
+                                final_mask = shell.copy()
+                                final_mask[rows[hits], cols[hits]] = True
+                    if not final_mask.any():
+                        coverage = 0.0
+                        _write_atomic(png_path, get_blank())
+                    else:
+                        coverage = (
+                            float(final_mask.sum())
+                            / float(spec.image_width_px * spec.image_height_px)
+                            * 100.0
+                        )
+                        final_img = Image.fromarray(final_mask)
+                        _write_atomic(png_path, encode_1bit_png(final_img))
                 yield LayerSlice(
                     index=index,
                     z_mm=float(z_mm),
                     png_path=png_path,
                     coverage_pct=float(coverage),
                 )
+            if use_shell_infill:
+                evict_before = chunk_end - bottom_layers
+                for stale in [k for k in mask_cache if k < evict_before]:
+                    mask_cache.pop(stale, None)
             paths = None
