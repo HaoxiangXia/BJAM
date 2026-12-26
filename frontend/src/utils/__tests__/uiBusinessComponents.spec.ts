@@ -447,26 +447,50 @@ describe('Phase 4 business assembly', () => {
     expect(store.canUndo).toBe(false)
     expect(store.canRedo).toBe(false)
 
+    // Sidebar parameter edits MUST NOT enter the Undo/Redo stack
     store.setPositionAxis('x', startX + 10)
-    expect(store.transform.position_mm.x).toBe(startX + 10)
+    store.setRotationDeg('z', 15)
+    store.setScaleAxisPct('x', 200)
+    store.setShrinkageAxis('x', 1.1)
+    store.updateSliceParam('layer_height_um', 120)
+    store.setBuildVolume({ x: 220 })
+    store.setPowderDensity(8.0)
+    expect(store.canUndo).toBe(false)
+    expect(store.canRedo).toBe(false)
+    expect(store.processAnalytics.rawVolumeCm3).toBeCloseTo(8.0, 4)
+    expect(store.processAnalytics.sinteredMassG).toBeCloseTo(64.0 * 8.0, 2)
+
+    // Reset build volume & scale without history, then test 3D viewport ops entering history
+    store.setBuildVolume({ x: 200 })
+    store.setScaleAxisPct('x', 100)
+    const beforeGizmoX = store.transform.position_mm.x
+    store.beginGizmoTransform()
+    store.syncTransformFromGizmo(
+      { x: beforeGizmoX + 25, y: store.transform.position_mm.y, z: store.transform.position_mm.z + 10 },
+      { ...store.transform.rotation_deg },
+    )
+    store.finishGizmoTransform('translate')
     expect(store.canUndo).toBe(true)
 
-    store.setScaleAxisPct('x', 200)
-    expect(store.transform.scale.x).toBe(2)
+    store.centerXY()
+    const centeredX = store.transform.position_mm.x
+    expect(centeredX).toBeCloseTo(100, 3)
 
-    store.undoTransform()
-    expect(store.transform.scale.x).toBe(1)
+    store.dropToBed()
+    expect(store.bottomZ).toBeCloseTo(0, 3)
+
+    store.undoTransform() // undo dropToBed
+    expect(store.bottomZ).toBeCloseTo(10, 3)
     expect(store.canRedo).toBe(true)
 
-    store.undoTransform()
-    expect(store.transform.position_mm.x).toBe(startX)
+    store.undoTransform() // undo centerXY
+    expect(store.transform.position_mm.x).toBeCloseTo(beforeGizmoX + 25, 3)
 
-    store.redoTransform()
-    expect(store.transform.position_mm.x).toBe(startX + 10)
+    store.undoTransform() // undo gizmo drag
+    expect(store.transform.position_mm.x).toBeCloseTo(beforeGizmoX, 3)
 
-    store.setPowderDensity(8.0)
-    expect(store.processAnalytics.rawVolumeCm3).toBeCloseTo(8.0, 4)
-    expect(store.processAnalytics.sinteredMassG).toBeCloseTo(64.0, 2)
+    store.redoTransform() // redo gizmo drag
+    expect(store.transform.position_mm.x).toBeCloseTo(beforeGizmoX + 25, 3)
   })
 
   it('supports batch nesting, 3D array copy, collision detection and scene-level Undo/Redo', () => {
@@ -496,9 +520,19 @@ describe('Phase 4 business assembly', () => {
     store.undoTransform()
     expect(store.instances).toHaveLength(4)
 
+    // Move #1 via sidebar (not recorded), then autoArrangeInstances must record & undo/redo cleanly
+    store.setPositionAxis('x', 40)
+    const beforeArrangeX = store.instances[0].transform.position_mm.x
     store.autoArrangeInstances(5)
     expect(store.instances).toHaveLength(4)
     expect(store.instanceDiagnostics.collisionCount).toBe(0)
+    const afterArrangeX = store.instances[0].transform.position_mm.x
+    expect(afterArrangeX).not.toBeCloseTo(beforeArrangeX, 3)
+
+    store.undoTransform()
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(beforeArrangeX, 3)
+    store.redoTransform()
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(afterArrangeX, 3)
   })
 
   it('isolates multi-instance preview snapshot and exits preview when selecting another instance', async () => {

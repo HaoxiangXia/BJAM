@@ -1289,7 +1289,6 @@ export const useSlicerStore = defineStore('slicer', () => {
     if (!Number.isFinite(value)) return
     const nextVal = roundTo(value, 3)
     if (nextVal === transform.position_mm[axis]) return
-    recordHistory(captureSceneSnapshot())
     transform.position_mm[axis] = nextVal
     syncSelectedInstanceFromTransform()
     markSliceDirty()
@@ -1299,7 +1298,6 @@ export const useSlicerStore = defineStore('slicer', () => {
     if (!Number.isFinite(targetBottomZ) || !rotScaledBounds.value) return
     const nextZ = roundTo(computePositionZForBottomZ(rotScaledBounds.value, targetBottomZ), 3)
     if (nextZ === transform.position_mm.z) return
-    recordHistory(captureSceneSnapshot())
     transform.position_mm.z = nextZ
     syncSelectedInstanceFromTransform()
     markSliceDirty()
@@ -1309,7 +1307,6 @@ export const useSlicerStore = defineStore('slicer', () => {
     if (!Number.isFinite(deg)) return
     const nextDeg = roundTo(deg, 2)
     if (nextDeg === transform.rotation_deg[axis]) return
-    recordHistory(captureSceneSnapshot())
     transform.rotation_deg[axis] = nextDeg
     dropToBed(true)
     syncSelectedInstanceFromTransform()
@@ -1372,7 +1369,6 @@ export const useSlicerStore = defineStore('slicer', () => {
       return
     }
 
-    recordHistory(captureSceneSnapshot())
     transform.scale.x = nx
     transform.scale.y = ny
     transform.scale.z = nz
@@ -1385,7 +1381,6 @@ export const useSlicerStore = defineStore('slicer', () => {
     if (!Number.isFinite(val) || val <= 0) return
     const nextVal = Math.max(0.5, Math.min(2.0, roundTo(val, 2)))
     if (nextVal === transform.shrinkage[axis]) return
-    recordHistory(captureSceneSnapshot())
     transform.shrinkage[axis] = nextVal
     dropToBed(true)
     syncSelectedInstanceFromTransform()
@@ -1403,7 +1398,6 @@ export const useSlicerStore = defineStore('slicer', () => {
     ) {
       return
     }
-    recordHistory(captureSceneSnapshot())
     transform.shrinkage.x = nx
     transform.shrinkage.y = ny
     transform.shrinkage.z = nz
