@@ -1,22 +1,34 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 
 const props = withDefaults(
   defineProps<{
     title: string
     defaultOpen?: boolean
+    open?: boolean
     collapsible?: boolean
   }>(),
   {
     defaultOpen: true,
+    open: undefined,
     collapsible: true,
   },
 )
 
-const open = ref(props.defaultOpen)
+const emit = defineEmits<{
+  (e: 'update:open', value: boolean): void
+}>()
+
+const internalOpen = ref(props.defaultOpen)
+const isOpen = computed(() => (props.open === undefined ? internalOpen.value : props.open))
 
 function toggle() {
-  if (props.collapsible) open.value = !open.value
+  if (!props.collapsible) return
+  const next = !isOpen.value
+  if (props.open === undefined) {
+    internalOpen.value = next
+  }
+  emit('update:open', next)
 }
 </script>
 
@@ -26,18 +38,18 @@ function toggle() {
       type="button"
       class="ui-section-header"
       :disabled="!collapsible"
-      :aria-expanded="open"
+      :aria-expanded="isOpen"
       @click="toggle"
     >
       <span class="ui-section-arrow" aria-hidden="true">
-        {{ collapsible ? (open ? '▾' : '▸') : '▾' }}
+        {{ collapsible ? (isOpen ? '▾' : '▸') : '▾' }}
       </span>
       <span class="ui-section-title">{{ title }}</span>
       <span v-if="$slots.extra" class="ui-section-extra">
         <slot name="extra" />
       </span>
     </button>
-    <div v-show="open" class="ui-section-content">
+    <div v-show="isOpen" class="ui-section-content">
       <slot />
     </div>
   </section>

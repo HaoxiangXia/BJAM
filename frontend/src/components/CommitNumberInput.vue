@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Minus, Plus } from 'lucide-vue-next'
-import { ref, watch } from 'vue'
+import { nextTick, ref, watch } from 'vue'
 import { formatNumberInput, normalizeCommittedNumber } from '../utils/numberInput'
 
 const props = withDefaults(
@@ -33,13 +33,15 @@ const emit = defineEmits<{
 const inputRef = ref<HTMLInputElement | null>(null)
 const isEditing = ref(false)
 let edited = false
+let pendingCommit: number | null = null
 const draftText = ref(formatNumberInput(props.modelValue, props.precision))
 
 watch(
   () => [props.modelValue, props.precision] as const,
   ([val, prec]) => {
-    if (!isEditing.value) {
+    if (!isEditing.value || pendingCommit !== null) {
       draftText.value = formatNumberInput(val, prec)
+      pendingCommit = null
     }
   },
 )
@@ -48,11 +50,13 @@ function onFocus() {
   if (props.disabled) return
   isEditing.value = true
   edited = false
+  pendingCommit = null
   draftText.value = formatNumberInput(props.modelValue, props.precision)
 }
 
 function onInput(e: Event) {
   edited = true
+  pendingCommit = null
   // Draft only — never mutate store while user is typing or backspacing
   draftText.value = (e.target as HTMLInputElement).value
 }
@@ -73,26 +77,36 @@ function finishCommit() {
     draftText.value = formatNumberInput(props.modelValue, props.precision)
     return
   }
-  draftText.value = formatNumberInput(normalized, props.precision)
   edited = false
   if (Math.abs(normalized - props.modelValue) > 1e-12) {
     emit('commit', normalized)
   }
-}
-
-function onEnterKey(e: KeyboardEvent) {
-  e.preventDefault()
-  finishCommit()
-  inputRef.value?.blur()
-}
-
-function onEscapeKey(e: KeyboardEvent) {
-  e.preventDefault()
-  e.stopPropagation()
-  isEditing.value = false
+  // Parents may intentionally keep modelValue unchanged (e.g. relative
+  // object-coordinate offsets that always display 0); never leave a stale draft.
   draftText.value = formatNumberInput(props.modelValue, props.precision)
-  emit('cancel')
-  inputRef.value?.blur()
+}
+
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    finishCommit()
+    inputRef.value?.blur()
+    return
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    isEditing.value = false
+    draftText.value = formatNumberInput(props.modelValue, props.precision)
+    emit('cancel')
+    inputRef.value?.blur()
+    return
+  }
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    if (props.disabled) return
+    e.preventDefault()
+    stepBy(e.key === 'ArrowUp' ? 1 : -1)
+  }
 }
 
 function onBlur() {
@@ -124,10 +138,19 @@ function stepBy(direction: -1 | 1) {
       max: props.max,
       precision: props.precision,
     }) ?? props.modelValue
-  draftText.value = formatNumberInput(normalized, props.precision)
+  draftText.value = formatNumberInput(props.modelValue, props.precision)
   edited = false
   if (Math.abs(normalized - props.modelValue) > 1e-12) {
+    pendingCommit = normalized
     emit('commit', normalized)
+    // A controlled parent (e.g. relative object-coordinate offsets) may keep
+    // modelValue unchanged; snap the draft back once the update has flushed.
+    void nextTick(() => {
+      if (pendingCommit !== null) {
+        draftText.value = formatNumberInput(props.modelValue, props.precision)
+        pendingCommit = null
+      }
+    })
   }
 }
 </script>
@@ -164,8 +187,7 @@ function stepBy(direction: -1 | 1) {
         @focus="onFocus"
         @input="onInput"
         @blur="onBlur"
-        @keydown.enter="onEnterKey"
-        @keydown.escape="onEscapeKey"
+        @keydown="onKeyDown"
       />
     </span>
 
