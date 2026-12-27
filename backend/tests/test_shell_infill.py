@@ -81,6 +81,8 @@ def _pixel(arr: np.ndarray, x_mm: float, y_mm: float, mm_per_px: float) -> bool:
     [
         {"wall_thickness_mm": 0.0, "top_thickness_mm": 0.0, "bottom_thickness_mm": 0.0, "infill_density_pct": 0.0},
         {"wall_thickness_mm": 1.2, "top_thickness_mm": 1.0, "bottom_thickness_mm": 1.0, "infill_density_pct": 30.0, "infill_pattern": "gyroid", "infill_line_width_mm": 0.5},
+        {"layer_height_um": 100.0, "top_thickness_mm": 0.3, "bottom_thickness_mm": 0.0, "infill_density_pct": 100.0},
+        {"layer_height_um": 25.0, "top_thickness_mm": 0.075, "bottom_thickness_mm": 0.05, "infill_density_pct": 30.0},
     ],
 )
 def test_schema_accepts_valid_shell_infill_params(client, fixture_dir, params):
@@ -98,6 +100,9 @@ def test_schema_accepts_valid_shell_infill_params(client, fixture_dir, params):
         lambda sp: sp.update({"wall_thickness_mm": -0.1}),
         lambda sp: sp.update({"top_thickness_mm": -1.0}),
         lambda sp: sp.update({"bottom_thickness_mm": -0.01}),
+        lambda sp: sp.update({"layer_height_um": 100.0, "top_thickness_mm": 1.05, "infill_density_pct": 100.0}),
+        lambda sp: sp.update({"layer_height_um": 100.0, "bottom_thickness_mm": 0.25, "infill_density_pct": 30.0}),
+        lambda sp: sp.update({"layer_height_um": 30.0, "top_thickness_mm": 0.1, "bottom_thickness_mm": 0.0}),
         lambda sp: sp.update({"infill_density_pct": -1.0}),
         lambda sp: sp.update({"infill_density_pct": 100.1}),
         lambda sp: sp.update({"infill_line_width_mm": 0.04}),

@@ -92,6 +92,21 @@ class SliceParams(BaseModel):
     infill_pattern: InfillPattern = Field(default="grid")
     infill_line_width_mm: float = Field(default=0.4, ge=0.05, le=10.0)
 
+    @model_validator(mode="after")
+    def _validate_shell_layer_multiples(self) -> "SliceParams":
+        layer_mm = self.layer_height_um / 1000.0
+        for label, val in (
+            ("顶层厚 (top_thickness_mm)", self.top_thickness_mm),
+            ("底层厚 (bottom_thickness_mm)", self.bottom_thickness_mm),
+        ):
+            if val > 0.0:
+                ratio = val / layer_mm
+                if abs(ratio - round(ratio)) > 1e-6:
+                    raise ValueError(
+                        f"{label}={val:g} mm 必须是层厚 {layer_mm:g} mm 的整数倍（或为 0）"
+                    )
+        return self
+
 
 class SliceJobItem(BaseModel):
     model_config = _FINITE
