@@ -1343,3 +1343,785 @@ describe('V4 5° stepped rotation dial overlay & dual-zone math', () => {
     zHandle.geometry.dispose()
   })
 })
+
+describe('V4 multi-select rigid group operations', () => {
+  function setupGroupStore() {
+    setActivePinia(createPinia())
+    const store = useSlicerStore()
+    store.setBuildVolume({ x: 200, y: 200, z: 150 })
+    store.uploadedModel = {
+      model_id: 'mdl_group',
+      filename: 'box.step',
+      format: 'step',
+      preview_mesh_url: '/api/models/mdl_group/mesh.glb',
+      raw_extents_mm: [40, 30, 20],
+      triangle_count: 12,
+      is_watertight: true,
+      cached: false,
+      candidate_faces: [],
+      warnings: [],
+    }
+    const vertices = new Float32Array([
+      -20, -15, -10,
+      20, -15, -10,
+      20, 15, -10,
+      -20, 15, -10,
+      -20, -15, 10,
+      20, -15, 10,
+      20, 15, 10,
+      -20, 15, 10,
+    ])
+    store.onPreviewMeshLoaded(vertices, store.loadRevision)
+    store.generateArrayCopies(2, 1, 1, 10)
+    const [i1, i2] = store.instances
+    store.selectInstance(i1.id)
+    store.toggleSelectInstance(i2.id)
+    return { store, i1, i2 }
+  }
+
+  it('computes union bounds/center and translates the group via world position delta', () => {
+    const { store } = setupGroupStore()
+    expect(store.selectedGroupBounds).not.toBeNull()
+    expect(store.selectedGroupBounds!.min[0]).toBeCloseTo(55, 3)
+    expect(store.selectedGroupBounds!.max[0]).toBeCloseTo(145, 3)
+    expect(store.selectedGroupBounds!.min[1]).toBeCloseTo(85, 3)
+    expect(store.selectedGroupBounds!.max[1]).toBeCloseTo(115, 3)
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(0, 3)
+    expect(store.selectedGroupBounds!.max[2]).toBeCloseTo(20, 3)
+    expect(store.selectedGroupCenter.x).toBeCloseTo(100, 3)
+    expect(store.selectedGroupCenter.y).toBeCloseTo(100, 3)
+    expect(store.selectedGroupCenter.z).toBeCloseTo(10, 3)
+
+    store.setPositionAxis('x', 120)
+    expect(store.selectedGroupCenter.x).toBeCloseTo(120, 3)
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(95, 3)
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(145, 3)
+    expect(
+      store.instances[1].transform.position_mm.x - store.instances[0].transform.position_mm.x,
+    ).toBeCloseTo(50, 3)
+
+    store.setPositionAxis('y', 90)
+    expect(store.selectedGroupCenter.y).toBeCloseTo(90, 3)
+    expect(store.instances[0].transform.position_mm.y).toBeCloseTo(90, 3)
+    expect(store.instances[1].transform.position_mm.y).toBeCloseTo(90, 3)
+    expect(store.transform.position_mm.y).toBeCloseTo(90, 3)
+
+    // Sidebar world-position edits do not add undo steps
+    store.undoTransform()
+    expect(store.instances).toHaveLength(1)
+  })
+
+  it('offsets the whole selected group along world axes in object coordinates', () => {
+    const { store } = setupGroupStore()
+    store.offsetPositionAxis('x', 15)
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(90, 3)
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(140, 3)
+    store.offsetPositionAxis('z', -5)
+    expect(store.instances[0].transform.position_mm.z).toBeCloseTo(5, 3)
+    expect(store.instances[1].transform.position_mm.z).toBeCloseTo(5, 3)
+    store.undoTransform()
+    expect(store.instances).toHaveLength(1)
+  })
+
+  it('rotates the group rigidly about its union center (orbit + self rotation) and drops to bed', () => {
+    const { store } = setupGroupStore()
+
+    store.setRotationDeg('z', 90)
+    // i1 (75,100,10) -> (100,75,10); i2 (125,100,10) -> (100,125,10)
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(100, 3)
+    expect(store.instances[0].transform.position_mm.y).toBeCloseTo(75, 3)
+    expect(store.instances[0].transform.rotation_deg.z).toBeCloseTo(90, 2)
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(100, 3)
+    expect(store.instances[1].transform.position_mm.y).toBeCloseTo(125, 3)
+    expect(store.instances[1].transform.rotation_deg.z).toBeCloseTo(90, 2)
+    expect(store.transform.rotation_deg.z).toBeCloseTo(90, 2)
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(0, 3)
+
+    // Second commit applies the delta relative to the displayed (primary) angle
+    store.setRotationDeg('z', 45)
+    expect(store.instances[1].transform.rotation_deg.z).toBeCloseTo(45, 2)
+    expect(store.instances[0].transform.rotation_deg.z).toBeCloseTo(45, 2)
+
+    // Rotation about X drops the whole group so union min.z === 0
+    store.setRotationDeg('x', 90)
+    expect(store.instances[0].transform.rotation_deg.x).toBeCloseTo(90, 2)
+    expect(store.instances[1].transform.rotation_deg.x).toBeCloseTo(90, 2)
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(0, 3)
+  })
+
+  it('scales the group about its center with uniform lock and independent axis factors', () => {
+    const { store } = setupGroupStore()
+    // Uniform lock (default): X 200% scales all axes and relative spacing by 2
+    store.setScaleAxisPct('x', 200)
+    expect(store.transform.scale).toEqual({ x: 2, y: 2, z: 2 })
+    expect(store.instances[0].transform.scale).toEqual({ x: 2, y: 2, z: 2 })
+    expect(store.instances[1].transform.scale).toEqual({ x: 2, y: 2, z: 2 })
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(50, 3)
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(150, 3)
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(0, 3)
+
+    // Unlocked: X 100% halves only the X scale and X spacing
+    store.setScaleUniformLock(false)
+    store.setScaleAxisPct('x', 100)
+    expect(store.instances[0].transform.scale).toEqual({ x: 1, y: 2, z: 2 })
+    expect(store.instances[1].transform.scale).toEqual({ x: 1, y: 2, z: 2 })
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(75, 3)
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(125, 3)
+    expect(store.instances[0].transform.position_mm.y).toBeCloseTo(100, 3)
+    expect(store.instances[1].transform.position_mm.y).toBeCloseTo(100, 3)
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(0, 3)
+  })
+
+  it('applies shrinkage to every selected instance and keeps the group dropped', () => {
+    const { store } = setupGroupStore()
+    store.setShrinkageAxis('x', 1.2)
+    expect(store.instances[0].transform.shrinkage.x).toBeCloseTo(1.2, 2)
+    expect(store.instances[1].transform.shrinkage.x).toBeCloseTo(1.2, 2)
+    expect(store.transform.shrinkage.x).toBeCloseTo(1.2, 2)
+
+    store.setShrinkageAxis('z', 1.2)
+    expect(store.instances[0].transform.shrinkage.z).toBeCloseTo(1.2, 2)
+    expect(store.instances[1].transform.shrinkage.z).toBeCloseTo(1.2, 2)
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(0, 3)
+
+    store.applyShrinkagePreset({ x: 1.1, y: 1.15, z: 1.25 })
+    expect(store.instances[0].transform.shrinkage).toEqual({ x: 1.1, y: 1.15, z: 1.25 })
+    expect(store.instances[1].transform.shrinkage).toEqual({ x: 1.1, y: 1.15, z: 1.25 })
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(0, 3)
+  })
+
+  it('centers the group union XY and drops by the lowest point while preserving relative layout', () => {
+    const { store, i1, i2 } = setupGroupStore()
+
+    // Lift both instances to create a non-zero group min Z with a 15mm height difference
+    store.selectInstance(i1.id)
+    store.setPositionAxis('z', 25)
+    store.selectInstance(i2.id)
+    store.setPositionAxis('z', 40)
+    store.toggleSelectInstance(i1.id)
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(15, 3)
+
+    store.dropToBed()
+    expect(store.instances[0].transform.position_mm.z).toBeCloseTo(10, 3)
+    expect(store.instances[1].transform.position_mm.z).toBeCloseTo(25, 3)
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(0, 3)
+    expect(
+      store.instances[1].transform.position_mm.z - store.instances[0].transform.position_mm.z,
+    ).toBeCloseTo(15, 3)
+
+    store.setPositionAxis('x', 60)
+    store.setPositionAxis('y', 80)
+    store.centerXY()
+    expect(store.selectedGroupCenter.x).toBeCloseTo(100, 3)
+    expect(store.selectedGroupCenter.y).toBeCloseTo(100, 3)
+    expect(
+      store.instances[1].transform.position_mm.x - store.instances[0].transform.position_mm.x,
+    ).toBeCloseTo(50, 3)
+
+    // One undo reverts only the centering; redo restores it
+    const centeredX = store.instances.map((inst) => inst.transform.position_mm.x)
+    store.undoTransform()
+    expect(store.selectedGroupCenter.x).toBeCloseTo(60, 3)
+    store.redoTransform()
+    expect(store.instances.map((inst) => inst.transform.position_mm.x)).toEqual(centeredX)
+  })
+
+  it('resets rotation, scale, and shrinkage for all selected instances and drops to Z=0', () => {
+    const { store } = setupGroupStore()
+    store.setRotationDeg('z', 30)
+    store.setScaleAxisPct('x', 150)
+    store.setShrinkageAxis('y', 1.2)
+
+    store.resetTransform()
+    for (const inst of store.instances) {
+      expect(inst.transform.rotation_deg).toEqual({ x: 0, y: 0, z: 0 })
+      expect(inst.transform.scale).toEqual({ x: 1, y: 1, z: 1 })
+      expect(inst.transform.shrinkage).toEqual({ x: 1, y: 1, z: 1 })
+    }
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(0, 3)
+
+    // Single undo restores the pre-reset group state
+    store.undoTransform()
+    expect(store.instances[0].transform.rotation_deg.z).toBeCloseTo(30, 2)
+    expect(store.instances[1].transform.scale.x).toBeCloseTo(1.5, 6)
+    expect(store.instances[0].transform.shrinkage.y).toBeCloseTo(1.2, 2)
+  })
+
+  it('clones the whole selected group as one rigid unit and selects the new group in one undo step', () => {
+    const { store } = setupGroupStore()
+    store.cloneSelectedInstance(10)
+    expect(store.instances).toHaveLength(4)
+    expect(store.selectedInstanceIds).toHaveLength(2)
+
+    const copies = store.instances.filter((inst) => store.selectedInstanceIds.includes(inst.id))
+    expect(copies).toHaveLength(2)
+    expect(copies[0].transform.position_mm.x).toBeCloseTo(75, 3)
+    expect(copies[1].transform.position_mm.x).toBeCloseTo(125, 3)
+    expect(copies[0].transform.position_mm.y).toBeCloseTo(140, 3)
+    expect(copies[1].transform.position_mm.y).toBeCloseTo(140, 3)
+    expect(copies[0].transform.position_mm.z).toBeCloseTo(10, 3)
+    expect(
+      copies[1].transform.position_mm.x - copies[0].transform.position_mm.x,
+    ).toBeCloseTo(50, 3)
+    // Primary tracks the copy of the previous primary instance
+    expect(store.selectedInstanceId).toBe(copies[1].id)
+    expect(store.transform.position_mm.y).toBeCloseTo(140, 3)
+
+    store.undoTransform()
+    expect(store.instances).toHaveLength(2)
+    expect(store.selectedInstanceIds).toHaveLength(2)
+  })
+
+  it('generates a group array using the union envelope plus gap as the step', () => {
+    const { store } = setupGroupStore()
+    store.generateArrayCopies(2, 1, 1, 10)
+    expect(store.instances).toHaveLength(4)
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(25, 3)
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(75, 3)
+    expect(store.instances[2].transform.position_mm.x).toBeCloseTo(125, 3)
+    expect(store.instances[3].transform.position_mm.x).toBeCloseTo(175, 3)
+    expect(store.instances[0].transform.position_mm.y).toBeCloseTo(100, 3)
+    expect(store.instances[0].transform.position_mm.z).toBeCloseTo(10, 3)
+    expect(store.selectedInstanceIds).toEqual([
+      store.instances[0].id,
+      store.instances[1].id,
+    ])
+
+    store.undoTransform()
+    expect(store.instances).toHaveLength(2)
+  })
+
+  it('rotates the group through the gizmo snapshot about the union center with one-step undo', () => {
+    const { store } = setupGroupStore()
+    store.beginGizmoTransform()
+    store.syncGroupRotationFromGizmo('z', 90)
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(100, 3)
+    expect(store.instances[0].transform.position_mm.y).toBeCloseTo(75, 3)
+    expect(store.instances[0].transform.rotation_deg.z).toBeCloseTo(90, 2)
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(100, 3)
+    expect(store.instances[1].transform.position_mm.y).toBeCloseTo(125, 3)
+    expect(store.instances[1].transform.rotation_deg.z).toBeCloseTo(90, 2)
+    expect(store.transform.rotation_deg.z).toBeCloseTo(90, 2)
+
+    // Repeated live updates are computed from the drag-start snapshot (no drift)
+    store.syncGroupRotationFromGizmo('z', 90)
+    expect(store.instances[1].transform.position_mm.y).toBeCloseTo(125, 3)
+
+    store.finishGizmoTransform('rotate')
+    expect(store.selectedGroupBounds!.min[2]).toBeCloseTo(0, 3)
+
+    store.undoTransform()
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(75, 3)
+    expect(store.instances[0].transform.rotation_deg.z).toBeCloseTo(0, 2)
+    store.redoTransform()
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(100, 3)
+    expect(store.instances[0].transform.rotation_deg.z).toBeCloseTo(90, 2)
+  })
+
+  it('hides every selected instance as viewport-only state without dirty marking or undo', () => {
+    setActivePinia(createPinia())
+    const store = useSlicerStore()
+    store.setBuildVolume({ x: 200, y: 200, z: 150 })
+    store.uploadedModel = {
+      model_id: 'mdl_hide',
+      filename: 'box.step',
+      format: 'step',
+      preview_mesh_url: '/api/models/mdl_hide/mesh.glb',
+      raw_extents_mm: [40, 30, 20],
+      triangle_count: 12,
+      is_watertight: true,
+      cached: false,
+      candidate_faces: [],
+      warnings: [],
+    }
+    const vertices = new Float32Array([
+      -20, -15, -10,
+      20, -15, -10,
+      20, 15, -10,
+      -20, 15, -10,
+      -20, -15, 10,
+      20, -15, 10,
+      20, 15, 10,
+      -20, 15, 10,
+    ])
+    store.onPreviewMeshLoaded(vertices, store.loadRevision)
+    store.generateArrayCopies(3, 1, 1, 10)
+    const [i1, i2, i3] = store.instances
+    store.selectInstance(i1.id)
+    store.toggleSelectInstance(i2.id)
+    store.clipPreviewEnabled = true
+
+    store.hideSelectedInstances()
+    expect(i1.visible).toBe(false)
+    expect(i2.visible).toBe(false)
+    expect(i3.visible).toBe(true)
+    expect(store.clipPreviewEnabled).toBe(true)
+    expect(store.canUndo).toBe(true)
+
+    // No undo entry was recorded for hiding: one undo reverts the array copy
+    store.undoTransform()
+    expect(store.instances).toHaveLength(1)
+  })
+})
+
+describe('V4 model group / ungroup', () => {
+  function setupGroupingStore(count = 3) {
+    setActivePinia(createPinia())
+    const store = useSlicerStore()
+    store.setBuildVolume({ x: 200, y: 200, z: 150 })
+    store.uploadedModel = {
+      model_id: 'mdl_grouping',
+      filename: 'box.step',
+      format: 'step',
+      preview_mesh_url: '/api/models/mdl_grouping/mesh.glb',
+      raw_extents_mm: [20, 20, 20],
+      triangle_count: 12,
+      is_watertight: true,
+      cached: false,
+      candidate_faces: [],
+      warnings: [],
+    }
+    const vertices = new Float32Array([
+      -10, -10, -10,
+      10, -10, -10,
+      10, 10, -10,
+      -10, 10, -10,
+      -10, -10, 10,
+      10, -10, 10,
+      10, 10, 10,
+      -10, 10, 10,
+    ])
+    store.onPreviewMeshLoaded(vertices, store.loadRevision)
+    const makeTransform = (x: number, y = 100, z = 10): ModelTransform => ({
+      position_mm: { x, y, z },
+      rotation_deg: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      shrinkage: { x: 1, y: 1, z: 1 },
+    })
+    const list = Array.from({ length: count }, (_, idx) => ({
+      id: `inst_g${idx + 1}`,
+      label: `#${idx + 1}`,
+      modelId: 'mdl_grouping',
+      transform: makeTransform(40 + idx * 50),
+      visible: true,
+      groupId: null as string | null,
+    }))
+    store.instances = list
+    store.selectedInstanceId = null
+    store.selectedInstanceIds = []
+    store.selectInstance(list[0].id)
+    return { store, list, makeTransform }
+  }
+
+  it('groups selected instances into a flat named group and flattens existing groups on re-group', () => {
+    const { store, list } = setupGroupingStore(3)
+    const [i1, i2, i3] = list
+    expect(store.canGroupSelected).toBe(false)
+    expect(store.canUngroupSelected).toBe(false)
+
+    store.toggleSelectInstance(i2.id)
+    expect(store.canGroupSelected).toBe(true)
+    expect(store.canUngroupSelected).toBe(false)
+    store.clipPreviewEnabled = true
+
+    expect(store.groupSelectedInstances()).toBe(true)
+    const g1 = i1.groupId
+    expect(g1).toBeTruthy()
+    expect(i2.groupId).toBe(g1)
+    expect(i3.groupId).toBeNull()
+    expect(store.groups[g1!].label).toBe('组合 1')
+    expect(store.getGroupLabel(g1)).toBe('组合 1')
+    expect(store.canGroupSelected).toBe(false)
+    expect(store.canUngroupSelected).toBe(true)
+    expect(store.selectedInstanceIds).toEqual([i1.id, i2.id])
+    expect(store.sliceDirty).toBe(false)
+    expect(store.clipPreviewEnabled).toBe(true)
+
+    // Group + independent C collapses into one flat new group
+    store.selectInstance(i1.id)
+    expect(store.selectedInstanceIds).toEqual([i1.id, i2.id])
+    store.toggleSelectInstance(i3.id)
+    expect(store.selectedInstanceIds).toHaveLength(3)
+    expect(store.canGroupSelected).toBe(true)
+    expect(store.groupSelectedInstances()).toBe(true)
+
+    const g2 = i1.groupId
+    expect(g2).toBeTruthy()
+    expect(g2).not.toBe(g1)
+    expect(store.instances.map((inst) => inst.groupId)).toEqual([g2, g2, g2])
+    expect(store.groups[g1!]).toBeUndefined()
+    expect(store.groups[g2!].label).toBe('组合 2')
+    expect(store.canGroupSelected).toBe(false)
+    expect(store.canUngroupSelected).toBe(true)
+    expect(store.selectedInstanceIds).toHaveLength(3)
+  })
+
+  it('computes canGroupSelected / canUngroupSelected across edge cases', () => {
+    const { store, list } = setupGroupingStore(4)
+    const [i1, i2, i3, i4] = list
+    store.clearSelection()
+    expect(store.canGroupSelected).toBe(false)
+    expect(store.canUngroupSelected).toBe(false)
+
+    store.selectInstance(i1.id)
+    expect(store.canGroupSelected).toBe(false)
+    expect(store.canUngroupSelected).toBe(false)
+
+    // Two independent models can group
+    store.toggleSelectInstance(i2.id)
+    expect(store.canGroupSelected).toBe(true)
+    expect(store.canUngroupSelected).toBe(false)
+    expect(store.groupSelectedInstances()).toBe(true)
+
+    // A whole group selected alone cannot group again
+    store.selectInstance(i1.id)
+    expect(store.selectedInstanceIds).toEqual([i1.id, i2.id])
+    expect(store.canGroupSelected).toBe(false)
+    expect(store.canUngroupSelected).toBe(true)
+
+    // Group + independent model can group and ungroup
+    store.toggleSelectInstance(i3.id)
+    expect(store.canGroupSelected).toBe(true)
+    expect(store.canUngroupSelected).toBe(true)
+
+    // Two distinct groups can still merge
+    store.selectInstance(i3.id)
+    store.toggleSelectInstance(i4.id)
+    store.groupSelectedInstances()
+    store.toggleSelectInstance(i1.id)
+    expect(store.selectedInstanceIds).toHaveLength(4)
+    expect(store.canGroupSelected).toBe(true)
+    expect(store.canUngroupSelected).toBe(true)
+
+    // Ungroup leaves the multi-selection intact and enables grouping again
+    expect(store.ungroupSelectedInstances()).toBe(true)
+    expect(store.selectedInstanceIds).toHaveLength(4)
+    expect(store.canGroupSelected).toBe(true)
+    expect(store.canUngroupSelected).toBe(false)
+  })
+
+  it('selects the whole group on click and Ctrl+click and never a single member', () => {
+    const { store, list } = setupGroupingStore(3)
+    const [i1, i2, i3] = list
+    store.toggleSelectInstance(i2.id)
+    store.groupSelectedInstances()
+    const gid = i1.groupId
+    expect(gid).toBeTruthy()
+
+    store.selectInstance(i3.id)
+    expect(store.selectedInstanceIds).toEqual([i3.id])
+
+    store.selectInstance(i1.id)
+    expect(store.selectedInstanceIds).toEqual([i1.id, i2.id])
+    expect(store.selectedInstanceId).toBe(i1.id)
+
+    // Clicking another member keeps the whole group and moves the primary
+    store.selectInstance(i2.id)
+    expect(store.selectedInstanceIds).toEqual([i1.id, i2.id])
+    expect(store.selectedInstanceId).toBe(i2.id)
+
+    // Ctrl+click any member removes the whole group
+    store.toggleSelectInstance(i1.id)
+    expect(store.selectedInstanceIds).toEqual([])
+    expect(store.selectedInstanceId).toBeNull()
+
+    // Ctrl+click adds the whole group
+    store.toggleSelectInstance(i2.id)
+    expect(store.selectedInstanceIds).toEqual([i1.id, i2.id])
+    expect(store.selectedInstanceId).toBe(i2.id)
+
+    // Ctrl+click group member while group + C selected removes only the group
+    store.toggleSelectInstance(i3.id)
+    expect(store.selectedInstanceIds).toEqual([i1.id, i2.id, i3.id])
+    store.toggleSelectInstance(i2.id)
+    expect(store.selectedInstanceIds).toEqual([i3.id])
+    expect(store.selectedInstanceId).toBe(i3.id)
+  })
+
+  it('ungroups every touched group while preserving the multi-selection', () => {
+    const { store, list } = setupGroupingStore(3)
+    const [i1, i2, i3] = list
+    store.toggleSelectInstance(i2.id)
+    store.groupSelectedInstances()
+    const gid = i1.groupId
+    store.toggleSelectInstance(i3.id)
+    store.clipPreviewEnabled = true
+
+    expect(store.ungroupSelectedInstances()).toBe(true)
+    expect(store.instances.map((inst) => inst.groupId)).toEqual([null, null, null])
+    expect(store.groups[gid!]).toBeUndefined()
+    expect(store.selectedInstanceIds).toEqual([i1.id, i2.id, i3.id])
+    expect(store.canUngroupSelected).toBe(false)
+    expect(store.canGroupSelected).toBe(true)
+    expect(store.sliceDirty).toBe(false)
+    expect(store.clipPreviewEnabled).toBe(true)
+  })
+
+  it('restores group membership and labels across Undo / Redo', () => {
+    const { store, list } = setupGroupingStore(3)
+    const [i1, i2, i3] = list
+    store.toggleSelectInstance(i2.id)
+    store.groupSelectedInstances()
+    const firstGroupId = i1.groupId!
+    expect(store.groups[firstGroupId].label).toBe('组合 1')
+
+    store.toggleSelectInstance(i3.id)
+    store.groupSelectedInstances()
+    const mergedGroupId = i1.groupId!
+    expect(mergedGroupId).not.toBe(firstGroupId)
+    expect(store.groups[mergedGroupId].label).toBe('组合 2')
+    expect(store.groups[firstGroupId]).toBeUndefined()
+
+    // Undo -> back to 组合 1 (flat merge undone)
+    store.undoTransform()
+    expect(store.instances[0].groupId).toBe(firstGroupId)
+    expect(store.instances[1].groupId).toBe(firstGroupId)
+    expect(store.instances[2].groupId).toBeNull()
+    expect(store.groups[firstGroupId].label).toBe('组合 1')
+    expect(store.groups[mergedGroupId]).toBeUndefined()
+
+    // Undo -> no groups left
+    store.undoTransform()
+    expect(store.instances.every((inst) => !inst.groupId)).toBe(true)
+    expect(Object.keys(store.groups)).toHaveLength(0)
+
+    // Redo -> 组合 1 restored with the same label
+    store.redoTransform()
+    expect(store.instances[0].groupId).toBe(firstGroupId)
+    expect(store.instances[1].groupId).toBe(firstGroupId)
+    expect(store.instances[2].groupId).toBeNull()
+    expect(store.groups[firstGroupId].label).toBe('组合 1')
+
+    // Redo -> flat merged 组合 2 restored
+    store.redoTransform()
+    expect(store.instances.map((inst) => inst.groupId)).toEqual([
+      mergedGroupId,
+      mergedGroupId,
+      mergedGroupId,
+    ])
+    expect(store.groups[mergedGroupId].label).toBe('组合 2')
+
+    // Ungroup -> Undo restores the group, Redo dissolves it again
+    store.ungroupSelectedInstances()
+    expect(store.instances.every((inst) => !inst.groupId)).toBe(true)
+    store.undoTransform()
+    expect(store.instances[0].groupId).toBe(mergedGroupId)
+    expect(store.groups[mergedGroupId].label).toBe('组合 2')
+    store.redoTransform()
+    expect(store.instances.every((inst) => !inst.groupId)).toBe(true)
+  })
+
+  it('toggles whole-group visibility as viewport-only state (no dirty, no undo)', () => {
+    const { store, list } = setupGroupingStore(3)
+    const [i1, i2, i3] = list
+    store.toggleSelectInstance(i2.id)
+    store.groupSelectedInstances()
+    const gid = i1.groupId!
+    store.clipPreviewEnabled = true
+    expect(store.isGroupVisible(gid)).toBe(true)
+
+    store.toggleGroupVisibility(gid)
+    expect(i1.visible).toBe(false)
+    expect(i2.visible).toBe(false)
+    expect(i3.visible).toBe(true)
+    expect(store.isGroupVisible(gid)).toBe(false)
+    expect(store.sliceDirty).toBe(false)
+    expect(store.clipPreviewEnabled).toBe(true)
+
+    // One undo reverts the grouping step, proving visibility never entered history
+    store.undoTransform()
+    expect(store.instances.every((inst) => !inst.groupId)).toBe(true)
+    expect(store.instances.every((inst) => inst.visible !== false)).toBe(true)
+
+    // Partial visibility: any visible member makes the group visible; toggle hides all
+    const second = setupGroupingStore(2)
+    second.store.toggleSelectInstance(second.list[1].id)
+    second.store.groupSelectedInstances()
+    const gid2 = second.list[0].groupId!
+    second.store.toggleInstanceVisibility(second.list[0].id)
+    expect(second.list[0].visible).toBe(false)
+    expect(second.list[1].visible).toBe(true)
+    expect(second.store.isGroupVisible(gid2)).toBe(true)
+    second.store.toggleGroupVisibility(gid2)
+    expect(second.list[0].visible).toBe(false)
+    expect(second.list[1].visible).toBe(false)
+    second.store.toggleGroupVisibility(gid2)
+    expect(second.list[0].visible).toBe(true)
+    expect(second.list[1].visible).toBe(true)
+  })
+
+  it('auto-arranges each group as one indivisible block while preserving internal layout', () => {
+    const { store, list } = setupGroupingStore(4)
+    const [i1, i2, i3, i4] = list
+    store.toggleSelectInstance(i2.id)
+    store.groupSelectedInstances()
+    const gid = i1.groupId!
+    const relBefore = {
+      dx: i2.transform.position_mm.x - i1.transform.position_mm.x,
+      dy: i2.transform.position_mm.y - i1.transform.position_mm.y,
+      dz: i2.transform.position_mm.z - i1.transform.position_mm.z,
+    }
+    expect(relBefore.dx).toBeCloseTo(50, 3)
+
+    store.autoArrangeInstances(5)
+    expect(i1.groupId).toBe(gid)
+    expect(i2.groupId).toBe(gid)
+    expect(i3.groupId).toBeNull()
+    expect(i4.groupId).toBeNull()
+    expect(i2.transform.position_mm.x - i1.transform.position_mm.x).toBeCloseTo(relBefore.dx, 3)
+    expect(i2.transform.position_mm.y - i1.transform.position_mm.y).toBeCloseTo(relBefore.dy, 3)
+    expect(i2.transform.position_mm.z - i1.transform.position_mm.z).toBeCloseTo(relBefore.dz, 3)
+
+    // Group block starts at margin 5; ungrouped models pack after the whole block
+    expect(i1.transform.position_mm.x).toBeCloseTo(15, 3)
+    expect(i1.transform.position_mm.y).toBeCloseTo(15, 3)
+    expect(i1.transform.position_mm.z).toBeCloseTo(10, 3)
+    expect(i2.transform.position_mm.x).toBeCloseTo(65, 3)
+    expect(i3.transform.position_mm.x).toBeCloseTo(90, 3)
+    expect(i4.transform.position_mm.x).toBeCloseTo(115, 3)
+    expect(store.instanceDiagnostics.collisionCount).toBe(0)
+
+    // Single undo restores the pre-arrange layout and grouping
+    store.undoTransform()
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(40, 3)
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(90, 3)
+    expect(store.instances[0].groupId).toBe(gid)
+  })
+
+  it('clones a grouped selection into a new independent group in one undo step', () => {
+    const { store, list } = setupGroupingStore(3)
+    const [i1, i2, i3] = list
+    store.toggleSelectInstance(i2.id)
+    store.groupSelectedInstances()
+    const originalGroupId = i1.groupId!
+
+    store.cloneSelectedInstance(10)
+    expect(store.instances).toHaveLength(5)
+    const copies = store.instances.filter((inst) => store.selectedInstanceIds.includes(inst.id))
+    expect(copies).toHaveLength(2)
+    const newGroupId = copies[0].groupId
+    expect(newGroupId).toBeTruthy()
+    expect(newGroupId).not.toBe(originalGroupId)
+    expect(copies[1].groupId).toBe(newGroupId)
+    expect(store.groups[newGroupId!].label).toBe('组合 2')
+    expect(store.groups[originalGroupId].label).toBe('组合 1')
+    expect(store.instances.find((inst) => inst.id === i1.id)!.groupId).toBe(originalGroupId)
+    expect(store.instances.find((inst) => inst.id === i2.id)!.groupId).toBe(originalGroupId)
+    expect(i3.groupId).toBeNull()
+    expect(
+      copies[1].transform.position_mm.x - copies[0].transform.position_mm.x,
+    ).toBeCloseTo(50, 3)
+
+    store.undoTransform()
+    expect(store.instances).toHaveLength(3)
+    expect(Object.keys(store.groups)).toEqual([originalGroupId])
+  })
+
+  it('preserves group structure when cloning a mixed selection (group + standalone)', () => {
+    const { store, list } = setupGroupingStore(3)
+    const [i1, i2, i3] = list
+    store.toggleSelectInstance(i2.id)
+    store.groupSelectedInstances()
+    const originalGroupId = i1.groupId!
+    store.toggleSelectInstance(i3.id)
+    expect(store.selectedInstanceIds).toHaveLength(3)
+
+    store.cloneSelectedInstance(10)
+    expect(store.instances).toHaveLength(6)
+    const selectedCopies = store.instances.filter((inst) =>
+      store.selectedInstanceIds.includes(inst.id),
+    )
+    expect(selectedCopies).toHaveLength(3)
+    const copiedGroupMembers = selectedCopies.filter(
+      (inst) => inst.groupId && inst.groupId !== originalGroupId,
+    )
+    expect(copiedGroupMembers).toHaveLength(2)
+    expect(copiedGroupMembers[0].groupId).toBe(copiedGroupMembers[1].groupId)
+    expect(selectedCopies.some((inst) => !inst.groupId)).toBe(true)
+  })
+
+  it('array-copies a grouped selection into independent groups per cell', () => {
+    const { store, list } = setupGroupingStore(3)
+    const [i1, i2] = list
+    store.toggleSelectInstance(i2.id)
+    store.groupSelectedInstances()
+    const originalGroupId = i1.groupId!
+    store.selectInstance(i1.id)
+    expect(store.selectedInstanceIds).toEqual([i1.id, i2.id])
+
+    store.generateArrayCopies(2, 1, 1, 10)
+    expect(store.instances).toHaveLength(4)
+    const [c1a, c1b, c2a, c2b] = store.instances
+    expect(c1a.groupId).toBeTruthy()
+    expect(c1a.groupId).toBe(c1b.groupId)
+    expect(c2a.groupId).toBeTruthy()
+    expect(c2a.groupId).toBe(c2b.groupId)
+    expect(c1a.groupId).not.toBe(c2a.groupId)
+    expect(c1a.groupId).not.toBe(originalGroupId)
+    expect(c2a.groupId).not.toBe(originalGroupId)
+    expect(store.groups[c1a.groupId!].label).toBe('组合 2')
+    expect(store.groups[c2a.groupId!].label).toBe('组合 3')
+    expect(store.groups[originalGroupId]).toBeUndefined()
+    expect(store.selectedInstanceIds).toEqual([c1a.id, c1b.id])
+    expect(c1b.transform.position_mm.x - c1a.transform.position_mm.x).toBeCloseTo(50, 3)
+    expect(c2b.transform.position_mm.x - c2a.transform.position_mm.x).toBeCloseTo(50, 3)
+
+    store.undoTransform()
+    expect(store.instances).toHaveLength(3)
+    expect(store.instances[0].groupId).toBe(originalGroupId)
+    expect(store.groups[originalGroupId].label).toBe('组合 1')
+  })
+
+  it('still reports collisions between members of the same group', () => {
+    const { store, list } = setupGroupingStore(2)
+    const [i1, i2] = list
+    store.instances[0].transform.position_mm.x = 40
+    store.instances[1].transform.position_mm.x = 55
+    store.toggleSelectInstance(i2.id)
+    store.groupSelectedInstances()
+    expect(i1.groupId).toBe(i2.groupId)
+    expect(i1.groupId).toBeTruthy()
+    store.selectInstance(i1.id)
+
+    const overlapping = store.instanceDiagnostics
+    expect(overlapping.collisionCount).toBeGreaterThanOrEqual(1)
+    expect(overlapping.collidingIds.has(i1.id)).toBe(true)
+    expect(overlapping.collidingIds.has(i2.id)).toBe(true)
+
+    store.instances[1].transform.position_mm.x = 80
+    const separated = store.instanceDiagnostics
+    expect(separated.collisionCount).toBe(0)
+    expect(separated.collidingIds.size).toBe(0)
+  })
+
+  it('prunes groups that drop below two members after delete and restores them on undo', () => {
+    const { store, list } = setupGroupingStore(3)
+    const [i1, i2, i3] = list
+    store.toggleSelectInstance(i2.id)
+    store.toggleSelectInstance(i3.id)
+    store.groupSelectedInstances()
+    const gid = i1.groupId!
+    expect(gid).toBeTruthy()
+
+    // Removing one of three members keeps the group valid
+    store.removeInstance(i1.id)
+    expect(store.instances).toHaveLength(2)
+    expect(store.instances.every((inst) => inst.groupId === gid)).toBe(true)
+    expect(store.groups[gid]).toBeDefined()
+
+    // Removing another leaves a singleton, which must be auto-pruned
+    store.removeInstance(i2.id)
+    expect(store.instances).toHaveLength(1)
+    expect(store.instances[0].groupId).toBeNull()
+    expect(store.groups[gid]).toBeUndefined()
+
+    // Undo restores the group membership and label
+    store.undoTransform()
+    expect(store.instances).toHaveLength(2)
+    expect(store.instances.every((inst) => inst.groupId === gid)).toBe(true)
+    expect(store.groups[gid]).toBeDefined()
+    store.undoTransform()
+    expect(store.instances).toHaveLength(3)
+    expect(store.instances.every((inst) => inst.groupId === gid)).toBe(true)
+  })
+})

@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import type * as THREE from 'three'
+import * as THREE from 'three'
 import { computed, reactive, ref, shallowRef } from 'vue'
 import {
   ApiError,
@@ -23,6 +23,7 @@ import type {
   InfillPattern,
   LayerMeta,
   ModelTransform,
+  PlateGroup,
   PlateInstance,
   PolarityMode,
   SliceJobCreateRequest,
@@ -156,14 +157,18 @@ export const useSlicerStore = defineStore('slicer', () => {
     instances: PlateInstance[]
     selectedInstanceId: string | null
     selectedInstanceIds: string[]
+    groups: Record<string, PlateGroup>
+    nextGroupSeq: number
   }
   const gizmoSnapshot = shallowRef<SceneHistorySnapshot | null>(null)
   const MAX_HISTORY = 50
   const instances = ref<PlateInstance[]>([])
+  const groups = ref<Record<string, PlateGroup>>({})
   const selectedInstanceId = ref<string | null>(null)
   const selectedInstanceIds = ref<string[]>([])
   const minClearanceMm = ref(2.0)
   let nextInstanceSeq = 1
+  let nextGroupSeq = 1
   const undoStack = ref<SceneHistorySnapshot[]>([])
   const redoStack = ref<SceneHistorySnapshot[]>([])
   const powderDensityGCm3 = ref(7.9)
@@ -341,6 +346,40 @@ export const useSlicerStore = defineStore('slicer', () => {
       collisionCount,
       anyOutOfBounds: outOfBoundsIds.size > 0,
       unionBounds,
+    }
+  })
+
+  /**
+   * Union world AABB of the current selection (multi-select = all selected
+   * instances, single-select = the active instance). Falls back to the
+   * pre-instance single model bounds when no instances exist yet.
+   */
+  const selectedGroupBounds = computed<BoundsMM | null>(() => {
+    if (instances.value.length === 0) return worldBounds.value
+    const ids = new Set(getSelectedIds())
+    if (ids.size === 0) return null
+    const items = instances.value
+      .filter((inst) => ids.has(inst.id))
+      .map((inst) => ({
+        modelId: inst.modelId,
+        transform: inst.id === selectedInstanceId.value ? transform : inst.transform,
+      }))
+    return unionBoundsOf(items)
+  })
+
+  const selectedGroupCenter = computed<Vec3>(() => {
+    const bounds = selectedGroupBounds.value
+    if (!bounds) {
+      return {
+        x: transform.position_mm.x,
+        y: transform.position_mm.y,
+        z: transform.position_mm.z,
+      }
+    }
+    return {
+      x: (bounds.min[0] + bounds.max[0]) / 2,
+      y: (bounds.min[1] + bounds.max[1]) / 2,
+      z: (bounds.min[2] + bounds.max[2]) / 2,
     }
   })
 
@@ -864,6 +903,7 @@ export const useSlicerStore = defineStore('slicer', () => {
         modelId: uploadedModel.value.model_id,
         transform: cloneTransform(),
         visible: true,
+        groupId: null,
       },
     ]
     selectedInstanceId.value = id
@@ -889,6 +929,255 @@ export const useSlicerStore = defineStore('slicer', () => {
     }
   }
 
+  function getSelectedIds(): string[] {
+    if (selectedInstanceIds.value.length > 0) return selectedInstanceIds.value
+    return selectedInstanceId.value ? [selectedInstanceId.value] : []
+  }
+
+  function getSelectedInstances(): PlateInstance[] {
+    if (instances.value.length === 0) return []
+    const idSet = new Set(getSelectedIds())
+    if (idSet.size === 0) return []
+    return instances.value.filter((inst) => idSet.has(inst.id))
+  }
+
+  function computeInstanceBounds(modelId: string, tr: ModelTransform): BoundsMM | null {
+    const rb = getRawBoundsForModel(modelId)
+    if (!rb) return null
+    const verts = getVerticesByModelId(modelId)
+    return verts && verts.length >= 3
+      ? computeTransformedBoundsFromVertices(verts, tr)
+      : computeTransformedBoundsFromBox(rb, tr)
+  }
+
+  function unionBoundsOf(
+    items: Array<{ modelId: string; transform: ModelTransform }>,
+  ): BoundsMM | null {
+    let minX = Infinity
+    let minY = Infinity
+    let minZ = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    let maxZ = -Infinity
+    let found = false
+    for (const item of items) {
+      const b = computeInstanceBounds(item.modelId, item.transform)
+      if (!b) continue
+      found = true
+      if (b.min[0] < minX) minX = b.min[0]
+      if (b.min[1] < minY) minY = b.min[1]
+      if (b.min[2] < minZ) minZ = b.min[2]
+      if (b.max[0] > maxX) maxX = b.max[0]
+      if (b.max[1] > maxY) maxY = b.max[1]
+      if (b.max[2] > maxZ) maxZ = b.max[2]
+    }
+    if (!found) return null
+    return {
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      size: [maxX - minX, maxY - minY, maxZ - minZ],
+    }
+  }
+
+  function cloneGroupsMap(
+    source: Record<string, PlateGroup> = groups.value,
+  ): Record<string, PlateGroup> {
+    const out: Record<string, PlateGroup> = {}
+    for (const [id, group] of Object.entries(source)) {
+      out[id] = { ...group }
+    }
+    return out
+  }
+
+  function getGroupMembers(groupId: string | null | undefined): PlateInstance[] {
+    if (!groupId) return []
+    return instances.value.filter((inst) => inst.groupId === groupId)
+  }
+
+  function getGroupMemberIds(groupId: string | null | undefined): string[] {
+    return getGroupMembers(groupId).map((inst) => inst.id)
+  }
+
+  function getGroupLabel(groupId: string | null | undefined): string | null {
+    if (!groupId) return null
+    return groups.value[groupId]?.label ?? null
+  }
+
+  function allocateGroup(): PlateGroup {
+    const seq = nextGroupSeq++
+    const group: PlateGroup = { id: `group_${seq}`, label: `组合 ${seq}` }
+    groups.value = { ...groups.value, [group.id]: group }
+    return group
+  }
+
+  function allocateClonedGroupMap(originals: PlateInstance[]): Map<string, string> {
+    const map = new Map<string, string>()
+    for (const inst of originals) {
+      const groupId = inst.groupId
+      if (!groupId || map.has(groupId)) continue
+      map.set(groupId, allocateGroup().id)
+    }
+    return map
+  }
+
+  function expandSelectionToGroups(selected: PlateInstance[]): PlateInstance[] {
+    const ids = new Set(selected.map((inst) => inst.id))
+    let expanded = false
+    for (const inst of selected) {
+      if (!inst.groupId) continue
+      for (const member of getGroupMembers(inst.groupId)) {
+        if (!ids.has(member.id)) {
+          ids.add(member.id)
+          expanded = true
+        }
+      }
+    }
+    if (!expanded) return selected
+    return instances.value.filter((inst) => ids.has(inst.id))
+  }
+
+  /**
+   * Drops any group that no longer has at least two members, clearing the
+   * dangling `groupId` on the remaining singleton (delete / undo / reload).
+   */
+  function pruneInvalidGroups(): boolean {
+    const counts = new Map<string, number>()
+    for (const inst of instances.value) {
+      if (inst.groupId) {
+        counts.set(inst.groupId, (counts.get(inst.groupId) ?? 0) + 1)
+      }
+    }
+    let changed = false
+    for (const inst of instances.value) {
+      if (inst.groupId && (counts.get(inst.groupId) ?? 0) < 2) {
+        inst.groupId = null
+        changed = true
+      }
+    }
+    let groupsChanged = false
+    const nextGroups: Record<string, PlateGroup> = {}
+    for (const [id, group] of Object.entries(groups.value)) {
+      if ((counts.get(id) ?? 0) >= 2) {
+        nextGroups[id] = group
+      } else {
+        groupsChanged = true
+      }
+    }
+    if (groupsChanged) groups.value = nextGroups
+    return changed || groupsChanged
+  }
+
+  const canGroupSelected = computed(() => {
+    const selected = getSelectedInstances()
+    if (selected.length < 2) return false
+    const firstGroupId = selected[0].groupId ?? null
+    if (!firstGroupId) return true
+    return selected.some((inst) => (inst.groupId ?? null) !== firstGroupId)
+  })
+
+  const canUngroupSelected = computed(() =>
+    getSelectedInstances().some((inst) => Boolean(inst.groupId)),
+  )
+
+  function isGroupVisible(groupId: string | null | undefined): boolean {
+    const members = getGroupMembers(groupId)
+    if (members.length === 0) return false
+    return members.some((inst) => inst.visible !== false)
+  }
+
+  /**
+   * Whole-group eye toggle: pure viewport state, never records undo history
+   * and never marks the slice dirty.
+   */
+  function toggleGroupVisibility(groupId: string | null | undefined) {
+    const members = getGroupMembers(groupId)
+    if (members.length === 0) return
+    const nextVisible = !members.some((inst) => inst.visible !== false)
+    for (const inst of members) inst.visible = nextVisible
+    if (!nextVisible && selectedInstanceId.value) {
+      const primary = members.find((inst) => inst.id === selectedInstanceId.value)
+      if (primary) layOnFaceActive.value = false
+    }
+  }
+
+  /**
+   * Batch-hides every selected instance as pure viewport state: no undo entry
+   * and no slice-dirty marking.
+   */
+  function hideSelectedInstances() {
+    const idSet = new Set(getSelectedIds())
+    if (idSet.size === 0) return
+    for (const inst of instances.value) {
+      if (idSet.has(inst.id)) inst.visible = false
+    }
+    if (selectedInstanceId.value && idSet.has(selectedInstanceId.value)) {
+      layOnFaceActive.value = false
+    }
+  }
+
+  /**
+   * Translates the primary instance (mirrored by `transform`) and every other
+   * selected instance by the same world-axis delta.
+   */
+  function shiftSelectedBy(axis: 'x' | 'y' | 'z', delta: number): boolean {
+    if (!Number.isFinite(delta)) return false
+    const step = roundTo(delta, 3)
+    if (step === 0) return false
+    if (instances.value.length === 0) {
+      transform.position_mm[axis] = roundTo(transform.position_mm[axis] + step, 3)
+      return true
+    }
+    if (!selectedInstanceId.value) return false
+    transform.position_mm[axis] = roundTo(transform.position_mm[axis] + step, 3)
+    syncSelectedInstanceFromTransform()
+    if (selectedInstanceIds.value.length > 1) {
+      const selectedSet = new Set(selectedInstanceIds.value)
+      for (const inst of instances.value) {
+        if (inst.id === selectedInstanceId.value || !selectedSet.has(inst.id)) continue
+        inst.transform.position_mm[axis] = roundTo(inst.transform.position_mm[axis] + step, 3)
+      }
+    }
+    return true
+  }
+
+  function rotateTransformRigid(tr: ModelTransform, pivot: Vec3, q: THREE.Quaternion) {
+    const rel = new THREE.Vector3(
+      tr.position_mm.x - pivot.x,
+      tr.position_mm.y - pivot.y,
+      tr.position_mm.z - pivot.z,
+    ).applyQuaternion(q)
+    tr.position_mm.x = roundTo(pivot.x + rel.x, 3)
+    tr.position_mm.y = roundTo(pivot.y + rel.y, 3)
+    tr.position_mm.z = roundTo(pivot.z + rel.z, 3)
+    const qOld = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(tr.rotation_deg.x),
+        THREE.MathUtils.degToRad(tr.rotation_deg.y),
+        THREE.MathUtils.degToRad(tr.rotation_deg.z),
+        'XYZ',
+      ),
+    )
+    const euler = new THREE.Euler().setFromQuaternion(q.clone().multiply(qOld).normalize(), 'XYZ')
+    tr.rotation_deg.x = roundTo(THREE.MathUtils.radToDeg(euler.x), 2)
+    tr.rotation_deg.y = roundTo(THREE.MathUtils.radToDeg(euler.y), 2)
+    tr.rotation_deg.z = roundTo(THREE.MathUtils.radToDeg(euler.z), 2)
+  }
+
+  function rotateSelectedGroup(axis: 'x' | 'y' | 'z', deltaDeg: number, pivot: Vec3) {
+    if (!Number.isFinite(deltaDeg) || Math.abs(deltaDeg) <= 1e-9) return
+    const axisVec = new THREE.Vector3(
+      axis === 'x' ? 1 : 0,
+      axis === 'y' ? 1 : 0,
+      axis === 'z' ? 1 : 0,
+    )
+    const q = new THREE.Quaternion().setFromAxisAngle(axisVec, THREE.MathUtils.degToRad(deltaDeg))
+    for (const inst of getSelectedInstances()) {
+      const tr = inst.id === selectedInstanceId.value ? transform : inst.transform
+      rotateTransformRigid(tr, pivot, q)
+    }
+    syncSelectedInstanceFromTransform()
+  }
+
   function syncSelectedInstanceFromTransform() {
     if (!selectedInstanceId.value) return
     const target = instances.value.find((item) => item.id === selectedInstanceId.value)
@@ -906,9 +1195,12 @@ export const useSlicerStore = defineStore('slicer', () => {
         modelId: inst.modelId,
         transform: cloneTransformOf(inst.transform),
         visible: inst.visible !== false,
+        groupId: inst.groupId ?? null,
       })),
       selectedInstanceId: selectedInstanceId.value,
       selectedInstanceIds: [...selectedInstanceIds.value],
+      groups: cloneGroupsMap(),
+      nextGroupSeq,
     }
   }
 
@@ -919,7 +1211,11 @@ export const useSlicerStore = defineStore('slicer', () => {
       modelId: inst.modelId,
       transform: cloneTransformOf(inst.transform),
       visible: inst.visible !== false,
+      groupId: inst.groupId ?? null,
     }))
+    groups.value = cloneGroupsMap(snap.groups ?? {})
+    nextGroupSeq = snap.nextGroupSeq ?? 1
+    pruneInvalidGroups()
     const validIds = new Set(instances.value.map((inst) => inst.id))
     const rawIds =
       snap.selectedInstanceIds !== undefined
@@ -1004,18 +1300,20 @@ export const useSlicerStore = defineStore('slicer', () => {
     if (clipPreviewEnabled.value) {
       setClipPreviewEnabled(false)
     }
+    const target = instances.value.find((inst) => inst.id === id)
+    if (!target) return
+    const nextIds = target.groupId ? getGroupMemberIds(target.groupId) : [id]
+    const currentIds = getSelectedIds()
     if (
       id === selectedInstanceId.value &&
-      selectedInstanceIds.value.length === 1 &&
-      selectedInstanceIds.value[0] === id
+      currentIds.length === nextIds.length &&
+      currentIds.every((entry, idx) => entry === nextIds[idx])
     ) {
       return
     }
     syncSelectedInstanceFromTransform()
-    const target = instances.value.find((inst) => inst.id === id)
-    if (!target) return
     selectedInstanceId.value = id
-    selectedInstanceIds.value = [id]
+    selectedInstanceIds.value = nextIds
     syncActiveModelFromId(target.modelId)
     applyTransformSnapshot(target.transform)
   }
@@ -1029,11 +1327,15 @@ export const useSlicerStore = defineStore('slicer', () => {
     if (!target) return
     syncSelectedInstanceFromTransform()
 
-    const idx = selectedInstanceIds.value.indexOf(id)
-    if (idx !== -1) {
-      const nextIds = selectedInstanceIds.value.filter((entry) => entry !== id)
+    const currentIds = getSelectedIds()
+    const memberIds = target.groupId ? getGroupMemberIds(target.groupId) : [id]
+    const currentSet = new Set(currentIds)
+    const isMemberSelected = memberIds.some((memberId) => currentSet.has(memberId))
+    if (isMemberSelected) {
+      const removeSet = new Set(memberIds)
+      const nextIds = currentIds.filter((entry) => !removeSet.has(entry))
       selectedInstanceIds.value = nextIds
-      if (selectedInstanceId.value === id) {
+      if (selectedInstanceId.value && removeSet.has(selectedInstanceId.value)) {
         const nextPrimary = nextIds.length > 0 ? nextIds[nextIds.length - 1] : null
         selectedInstanceId.value = nextPrimary
         if (nextPrimary) {
@@ -1052,10 +1354,82 @@ export const useSlicerStore = defineStore('slicer', () => {
       return
     }
 
-    selectedInstanceIds.value = [...selectedInstanceIds.value, id]
+    const nextIds = [...currentIds]
+    for (const memberId of memberIds) {
+      if (!nextIds.includes(memberId)) nextIds.push(memberId)
+    }
+    selectedInstanceIds.value = nextIds
     selectedInstanceId.value = id
     syncActiveModelFromId(target.modelId)
     applyTransformSnapshot(target.transform)
+  }
+
+  /**
+   * Flat single-level merge of the current selection (plus every member of any
+   * selected group) into one freshly named group. One undo step, never dirty.
+   */
+  function groupSelectedInstances(): boolean {
+    if (slicingInProgress.value || !canGroupSelected.value) return false
+    const selected = getSelectedInstances()
+    if (selected.length < 2) return false
+    const targetIds = new Set<string>()
+    for (const inst of selected) {
+      if (inst.groupId) {
+        for (const member of getGroupMembers(inst.groupId)) targetIds.add(member.id)
+      } else {
+        targetIds.add(inst.id)
+      }
+    }
+    if (targetIds.size < 2) return false
+
+    const before = captureSceneSnapshot()
+    const group = allocateGroup()
+    for (const inst of instances.value) {
+      if (targetIds.has(inst.id)) inst.groupId = group.id
+    }
+    pruneInvalidGroups()
+    recordHistory(before)
+
+    const memberIds = getGroupMemberIds(group.id)
+    selectedInstanceIds.value = memberIds
+    if (!selectedInstanceId.value || !memberIds.includes(selectedInstanceId.value)) {
+      selectedInstanceId.value = memberIds[0] ?? null
+    }
+    return true
+  }
+
+  /**
+   * Dissolves every group touched by the current selection. Selection keeps
+   * all original members selected. One undo step, never dirty.
+   */
+  function ungroupSelectedInstances(): boolean {
+    if (slicingInProgress.value || !canUngroupSelected.value) return false
+    const selected = getSelectedInstances()
+    const targetGroupIds = new Set<string>()
+    for (const inst of selected) {
+      if (inst.groupId) targetGroupIds.add(inst.groupId)
+    }
+    if (targetGroupIds.size === 0) return false
+
+    const before = captureSceneSnapshot()
+    const affectedIds = new Set<string>(selected.map((inst) => inst.id))
+    for (const inst of instances.value) {
+      if (inst.groupId && targetGroupIds.has(inst.groupId)) {
+        inst.groupId = null
+        affectedIds.add(inst.id)
+      }
+    }
+    pruneInvalidGroups()
+    recordHistory(before)
+
+    const nextIds = instances.value
+      .filter((inst) => affectedIds.has(inst.id))
+      .map((inst) => inst.id)
+    selectedInstanceIds.value = nextIds
+    if (!selectedInstanceId.value || !nextIds.includes(selectedInstanceId.value)) {
+      selectedInstanceId.value = nextIds[0] ?? null
+    }
+    return true
   }
 
   function clearSelection() {
@@ -1182,12 +1556,141 @@ export const useSlicerStore = defineStore('slicer', () => {
     return placed
   }
 
+  function findFreeGroupPlacementMin(
+    groupBounds: BoundsMM,
+    existingBounds: BoundsMM[],
+    gapMm: number,
+  ): [number, number, number] {
+    const [sizeX, sizeY, sizeZ] = groupBounds.size
+    const gap = Math.max(0, gapMm)
+    const stepX = sizeX + gap
+    const stepY = sizeY + gap
+    const stepZ = sizeZ + gap
+    const anchor: [number, number, number] = [
+      groupBounds.min[0],
+      groupBounds.min[1],
+      groupBounds.min[2],
+    ]
+    const marginX = sizeX + 2 * gap <= buildVolume.x ? gap : Math.max(0, (buildVolume.x - sizeX) / 2)
+    const marginY = sizeY + 2 * gap <= buildVolume.y ? gap : Math.max(0, (buildVolume.y - sizeY) / 2)
+
+    const isFree = (min: [number, number, number]): boolean => {
+      const maxX = min[0] + sizeX
+      const maxY = min[1] + sizeY
+      const maxZ = min[2] + sizeZ
+      if (
+        min[0] < -1e-3 ||
+        maxX > buildVolume.x + 1e-3 ||
+        min[1] < -1e-3 ||
+        maxY > buildVolume.y + 1e-3 ||
+        min[2] < -1e-3 ||
+        maxZ > buildVolume.z + 1e-3
+      ) {
+        return false
+      }
+      for (const b of existingBounds) {
+        const dx = Math.max(0, min[0] - b.max[0], b.min[0] - maxX)
+        const dy = Math.max(0, min[1] - b.max[1], b.min[1] - maxY)
+        const dz = Math.max(0, min[2] - b.max[2], b.min[2] - maxZ)
+        if (dx < gap - 1e-3 && dy < gap - 1e-3 && dz < gap - 1e-3) {
+          return false
+        }
+      }
+      return true
+    }
+
+    const directCandidates: Array<[number, number, number]> = [
+      [anchor[0] + stepX, anchor[1], anchor[2]],
+      [anchor[0], anchor[1] + stepY, anchor[2]],
+      [marginX, anchor[1] + stepY, anchor[2]],
+      [marginX, marginY, anchor[2]],
+    ]
+    for (const cand of directCandidates) {
+      if (isFree(cand)) return cand
+    }
+
+    if (stepX > 1e-3 && stepY > 1e-3 && stepZ > 1e-3) {
+      const maxCols = Math.max(1, Math.floor((buildVolume.x - marginX + gap) / stepX))
+      const maxRows = Math.max(1, Math.floor((buildVolume.y - marginY + gap) / stepY))
+      const maxLayers = Math.max(1, Math.floor((buildVolume.z + gap) / stepZ))
+      for (let lz = 0; lz < maxLayers; lz++) {
+        const cz = lz * stepZ
+        for (let ry = 0; ry < maxRows; ry++) {
+          const cy = marginY + ry * stepY
+          for (let cx = 0; cx < maxCols; cx++) {
+            const cand: [number, number, number] = [marginX + cx * stepX, cy, cz]
+            if (isFree(cand)) return cand
+          }
+        }
+      }
+    }
+
+    return [anchor[0] + stepX, anchor[1], anchor[2]]
+  }
+
   function cloneSelectedInstance(gapMm = 3.0) {
     if (!uploadedModel.value || !rawBounds.value || slicingInProgress.value) return
     ensurePrimaryInstance()
     syncSelectedInstanceFromTransform()
     const active = instances.value.find((inst) => inst.id === selectedInstanceId.value)
     if (!active) return
+    const selected = expandSelectionToGroups(getSelectedInstances())
+
+    if (selected.length > 1) {
+      const groupBounds = unionBoundsOf(
+        selected.map((inst) => ({
+          modelId: inst.modelId,
+          transform: inst.id === selectedInstanceId.value ? transform : inst.transform,
+        })),
+      )
+      if (!groupBounds) return
+      const before = captureSceneSnapshot()
+      const clonedGroupMap = allocateClonedGroupMap(selected)
+      const existingBounds = instances.value
+        .map((inst) =>
+          computeInstanceBounds(
+            inst.modelId,
+            inst.id === selectedInstanceId.value ? transform : inst.transform,
+          ),
+        )
+        .filter((b): b is BoundsMM => b !== null)
+      const placedMin = findFreeGroupPlacementMin(groupBounds, existingBounds, gapMm)
+      const dx = placedMin[0] - groupBounds.min[0]
+      const dy = placedMin[1] - groupBounds.min[1]
+      const dz = placedMin[2] - groupBounds.min[2]
+      const newIds: string[] = []
+      let newPrimaryId: string | null = null
+      for (const inst of selected) {
+        const srcTr = inst.id === selectedInstanceId.value ? transform : inst.transform
+        const clonedTr = cloneTransformOf(srcTr)
+        clonedTr.position_mm.x = roundTo(clonedTr.position_mm.x + dx, 3)
+        clonedTr.position_mm.y = roundTo(clonedTr.position_mm.y + dy, 3)
+        clonedTr.position_mm.z = roundTo(clonedTr.position_mm.z + dz, 3)
+        const newId = `inst_${nextInstanceSeq++}`
+        instances.value.push({
+          id: newId,
+          label: `#${instances.value.length + 1}`,
+          modelId: inst.modelId,
+          transform: clonedTr,
+          visible: true,
+          groupId: inst.groupId ? (clonedGroupMap.get(inst.groupId) ?? null) : null,
+        })
+        newIds.push(newId)
+        if (inst.id === selectedInstanceId.value) newPrimaryId = newId
+      }
+      pruneInvalidGroups()
+      selectedInstanceIds.value = newIds
+      selectedInstanceId.value = newPrimaryId ?? newIds[newIds.length - 1]
+      const primaryInst = instances.value.find((inst) => inst.id === selectedInstanceId.value)
+      if (primaryInst) {
+        syncActiveModelFromId(primaryInst.modelId)
+        applyTransformSnapshot(primaryInst.transform)
+      }
+      recordHistory(before)
+      markSliceDirty()
+      return
+    }
+
     const before = captureSceneSnapshot()
     const baseTr = cloneTransformOf(active.transform)
     const activeVerts = getVerticesByModelId(active.modelId)
@@ -1206,6 +1709,7 @@ export const useSlicerStore = defineStore('slicer', () => {
       modelId: active.modelId,
       transform: clonedTr,
       visible: true,
+      groupId: null,
     })
     selectedInstanceId.value = newId
     selectedInstanceIds.value = [newId]
@@ -1224,6 +1728,70 @@ export const useSlicerStore = defineStore('slicer', () => {
     syncSelectedInstanceFromTransform()
     const active = instances.value.find((inst) => inst.id === selectedInstanceId.value)
     if (!active) return
+    const selected = expandSelectionToGroups(getSelectedInstances())
+
+    if (selected.length > 1) {
+      const groupBounds = unionBoundsOf(
+        selected.map((inst) => ({
+          modelId: inst.modelId,
+          transform: inst.id === selectedInstanceId.value ? transform : inst.transform,
+        })),
+      )
+      if (!groupBounds) return
+      const before = captureSceneSnapshot()
+      const [sizeX, sizeY, sizeZ] = groupBounds.size
+      const gap = Math.max(0, gapMm)
+      const totalW = cx * sizeX + (cx - 1) * gap
+      const totalD = cy * sizeY + (cy - 1) * gap
+      const originX = (buildVolume.x - totalW) / 2
+      const originY = (buildVolume.y - totalD) / 2
+      const originZ = 0
+      const nextList: PlateInstance[] = []
+      const firstGroupIds: string[] = []
+      let firstPrimaryId: string | null = null
+      for (let kz = 0; kz < cz; kz++) {
+        for (let ky = 0; ky < cy; ky++) {
+          for (let kx = 0; kx < cx; kx++) {
+            const dx = originX + kx * (sizeX + gap) - groupBounds.min[0]
+            const dy = originY + ky * (sizeY + gap) - groupBounds.min[1]
+            const dz = originZ + kz * (sizeZ + gap) - groupBounds.min[2]
+            const cellGroupMap = allocateClonedGroupMap(selected)
+            for (const inst of selected) {
+              const srcTr = inst.id === selectedInstanceId.value ? transform : inst.transform
+              const itemTr = cloneTransformOf(srcTr)
+              itemTr.position_mm.x = roundTo(itemTr.position_mm.x + dx, 3)
+              itemTr.position_mm.y = roundTo(itemTr.position_mm.y + dy, 3)
+              itemTr.position_mm.z = roundTo(itemTr.position_mm.z + dz, 3)
+              const newId = `inst_${nextInstanceSeq++}`
+              nextList.push({
+                id: newId,
+                label: `#${nextList.length + 1}`,
+                modelId: inst.modelId,
+                transform: itemTr,
+                visible: true,
+                groupId: inst.groupId ? (cellGroupMap.get(inst.groupId) ?? null) : null,
+              })
+              if (kx === 0 && ky === 0 && kz === 0) {
+                firstGroupIds.push(newId)
+                if (inst.id === selectedInstanceId.value) firstPrimaryId = newId
+              }
+            }
+          }
+        }
+      }
+      instances.value = nextList
+      pruneInvalidGroups()
+      selectedInstanceIds.value = firstGroupIds
+      selectedInstanceId.value = firstPrimaryId ?? firstGroupIds[0] ?? null
+      const primaryInst = instances.value.find((inst) => inst.id === selectedInstanceId.value)
+      if (primaryInst) {
+        syncActiveModelFromId(primaryInst.modelId)
+        applyTransformSnapshot(primaryInst.transform)
+      }
+      recordHistory(before)
+      markSliceDirty()
+      return
+    }
 
     const before = captureSceneSnapshot()
     const baseTr = cloneTransformOf(active.transform)
@@ -1253,11 +1821,13 @@ export const useSlicerStore = defineStore('slicer', () => {
             modelId: active.modelId,
             transform: itemTr,
             visible: true,
+            groupId: null,
           })
         }
       }
     }
     instances.value = nextList
+    pruneInvalidGroups()
     selectedInstanceId.value = nextList[0].id
     selectedInstanceIds.value = [nextList[0].id]
     applyTransformSnapshot(nextList[0].transform)
@@ -1295,6 +1865,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     } else {
       selectedInstanceIds.value = remainingIds
     }
+    pruneInvalidGroups()
     recordHistory(before)
     markSliceDirty()
   }
@@ -1318,6 +1889,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     selectedInstanceIds.value = [next.id]
     syncActiveModelFromId(next.modelId)
     applyTransformSnapshot(next.transform)
+    pruneInvalidGroups()
     recordHistory(before)
     markSliceDirty()
   }
@@ -1330,13 +1902,32 @@ export const useSlicerStore = defineStore('slicer', () => {
 
     const before = captureSceneSnapshot()
     const gap = Math.max(0, gapMm)
-    const firstBounds = computeRotatedScaledBounds(
-      instances.value[0].transform,
-      getVerticesByModelId(instances.value[0].modelId),
-      getRawBoundsForModel(instances.value[0].modelId) ?? rawBounds.value,
-    )
-    const firstSx = firstBounds.max[0] - firstBounds.min[0]
-    const firstSy = firstBounds.max[1] - firstBounds.min[1]
+    const blocks: Array<{ members: PlateInstance[]; bounds: BoundsMM }> = []
+    const blockIndexByKey = new Map<string, number>()
+    for (const inst of instances.value) {
+      const key = inst.groupId ? `group:${inst.groupId}` : `inst:${inst.id}`
+      const existingIdx = blockIndexByKey.get(key)
+      if (existingIdx !== undefined) {
+        blocks[existingIdx].members.push(inst)
+      } else {
+        const bounds = computeInstanceBounds(inst.modelId, inst.transform)
+        if (!bounds) continue
+        blockIndexByKey.set(key, blocks.length)
+        blocks.push({ members: [inst], bounds })
+      }
+    }
+    for (const block of blocks) {
+      if (block.members.length < 2) continue
+      const bounds = unionBoundsOf(
+        block.members.map((inst) => ({ modelId: inst.modelId, transform: inst.transform })),
+      )
+      if (!bounds) return
+      block.bounds = bounds
+    }
+    if (blocks.length === 0) return
+
+    const firstSx = blocks[0].bounds.size[0]
+    const firstSy = blocks[0].bounds.size[1]
     const marginX = firstSx + 2 * gap <= buildVolume.x ? gap : Math.max(0, (buildVolume.x - firstSx) / 2)
     const marginY = firstSy + 2 * gap <= buildVolume.y ? gap : Math.max(0, (buildVolume.y - firstSy) / 2)
     let cursorX = marginX
@@ -1345,15 +1936,8 @@ export const useSlicerStore = defineStore('slicer', () => {
     let rowDepth = 0
     let layerHeight = 0
 
-    for (const inst of instances.value) {
-      const rb = computeRotatedScaledBounds(
-        inst.transform,
-        getVerticesByModelId(inst.modelId),
-        getRawBoundsForModel(inst.modelId) ?? rawBounds.value,
-      )
-      const sx = rb.max[0] - rb.min[0]
-      const sy = rb.max[1] - rb.min[1]
-      const sz = rb.max[2] - rb.min[2]
+    for (const block of blocks) {
+      const [sx, sy, sz] = block.bounds.size
 
       if (cursorX + sx > buildVolume.x - marginX && cursorX > marginX) {
         cursorX = marginX
@@ -1367,9 +1951,14 @@ export const useSlicerStore = defineStore('slicer', () => {
         rowDepth = 0
         layerHeight = 0
       }
-      inst.transform.position_mm.x = roundTo(cursorX - rb.min[0], 3)
-      inst.transform.position_mm.y = roundTo(cursorY - rb.min[1], 3)
-      inst.transform.position_mm.z = roundTo(cursorZ - rb.min[2], 3)
+      const dx = roundTo(cursorX - block.bounds.min[0], 3)
+      const dy = roundTo(cursorY - block.bounds.min[1], 3)
+      const dz = roundTo(cursorZ - block.bounds.min[2], 3)
+      for (const inst of block.members) {
+        inst.transform.position_mm.x = roundTo(inst.transform.position_mm.x + dx, 3)
+        inst.transform.position_mm.y = roundTo(inst.transform.position_mm.y + dy, 3)
+        inst.transform.position_mm.z = roundTo(inst.transform.position_mm.z + dz, 3)
+      }
       cursorX += sx + gap
       rowDepth = Math.max(rowDepth, sy)
       layerHeight = Math.max(layerHeight, sz)
@@ -1495,6 +2084,18 @@ export const useSlicerStore = defineStore('slicer', () => {
    * Centers model horizontally (X/Y) inside build chamber without modifying Z.
    */
   function centerXY(skipHistory = false) {
+    if (selectedInstanceIds.value.length > 1) {
+      const bounds = selectedGroupBounds.value
+      if (!bounds) return
+      const dx = roundTo(buildVolume.x / 2 - (bounds.min[0] + bounds.max[0]) / 2, 3)
+      const dy = roundTo(buildVolume.y / 2 - (bounds.min[1] + bounds.max[1]) / 2, 3)
+      if (dx === 0 && dy === 0) return
+      if (!skipHistory) recordHistory(captureSceneSnapshot())
+      shiftSelectedBy('x', dx)
+      shiftSelectedBy('y', dy)
+      markSliceDirty()
+      return
+    }
     if (!rotScaledBounds.value) return
     const nextXY = computeCenteredXYPosition(rotScaledBounds.value, buildVolume)
     if (nextXY.x === transform.position_mm.x && nextXY.y === transform.position_mm.y) return
@@ -1509,6 +2110,16 @@ export const useSlicerStore = defineStore('slicer', () => {
    * Drops model vertically so world AABB min.z === 0 without modifying X/Y.
    */
   function dropToBed(skipHistory = false) {
+    if (selectedInstanceIds.value.length > 1) {
+      const bounds = selectedGroupBounds.value
+      if (!bounds) return
+      const dz = roundTo(-bounds.min[2], 3)
+      if (dz === 0) return
+      if (!skipHistory) recordHistory(captureSceneSnapshot())
+      shiftSelectedBy('z', dz)
+      markSliceDirty()
+      return
+    }
     if (!rotScaledBounds.value) return
     const nextZ = roundTo(computePositionZForBottomZ(rotScaledBounds.value, 0), 3)
     if (nextZ === transform.position_mm.z) return
@@ -1520,6 +2131,24 @@ export const useSlicerStore = defineStore('slicer', () => {
 
   function resetTransform() {
     recordHistory(captureSceneSnapshot())
+    if (selectedInstanceIds.value.length > 1) {
+      for (const inst of getSelectedInstances()) {
+        const tr = inst.id === selectedInstanceId.value ? transform : inst.transform
+        tr.rotation_deg.x = 0
+        tr.rotation_deg.y = 0
+        tr.rotation_deg.z = 0
+        tr.scale.x = 1.0
+        tr.scale.y = 1.0
+        tr.scale.z = 1.0
+        tr.shrinkage.x = 1.0
+        tr.shrinkage.y = 1.0
+        tr.shrinkage.z = 1.0
+      }
+      syncSelectedInstanceFromTransform()
+      dropToBed(true)
+      markSliceDirty()
+      return
+    }
     transform.rotation_deg.x = 0
     transform.rotation_deg.y = 0
     transform.rotation_deg.z = 0
@@ -1534,11 +2163,29 @@ export const useSlicerStore = defineStore('slicer', () => {
 
   function setPositionAxis(axis: 'x' | 'y' | 'z', value: number) {
     if (!Number.isFinite(value)) return
+    if (instances.value.length > 0 && !selectedInstanceId.value) return
+    if (selectedInstanceIds.value.length > 1) {
+      const center = selectedGroupCenter.value
+      const delta = roundTo(value - center[axis], 3)
+      if (delta === 0) return
+      if (shiftSelectedBy(axis, delta)) markSliceDirty()
+      return
+    }
     const nextVal = roundTo(value, 3)
     if (nextVal === transform.position_mm[axis]) return
     transform.position_mm[axis] = nextVal
     syncSelectedInstanceFromTransform()
     markSliceDirty()
+  }
+
+  /**
+   * Offsets the active instance along a world axis, translating every other
+   * selected instance by the same delta. Sidebar edits never enter undo history.
+   */
+  function offsetPositionAxis(axis: 'x' | 'y' | 'z', delta: number) {
+    if (!Number.isFinite(delta)) return
+    if (instances.value.length > 0 && !selectedInstanceId.value) return
+    if (shiftSelectedBy(axis, delta)) markSliceDirty()
   }
 
   function setBottomZ(targetBottomZ: number) {
@@ -1553,6 +2200,14 @@ export const useSlicerStore = defineStore('slicer', () => {
   function setRotationDeg(axis: 'x' | 'y' | 'z', deg: number) {
     if (!Number.isFinite(deg)) return
     const nextDeg = roundTo(deg, 2)
+    if (selectedInstanceIds.value.length > 1) {
+      const deltaDeg = roundTo(nextDeg - transform.rotation_deg[axis], 2)
+      if (Math.abs(deltaDeg) <= 1e-6) return
+      rotateSelectedGroup(axis, deltaDeg, selectedGroupCenter.value)
+      dropToBed(true)
+      markSliceDirty()
+      return
+    }
     if (nextDeg === transform.rotation_deg[axis]) return
     transform.rotation_deg[axis] = nextDeg
     dropToBed(true)
@@ -1574,6 +2229,50 @@ export const useSlicerStore = defineStore('slicer', () => {
   function setScaleAxisPct(axis: 'x' | 'y' | 'z', pct: number) {
     if (!Number.isFinite(pct) || pct <= 0) return
     const target = Math.max(MIN_SCALE, Math.min(MAX_SCALE, roundTo(pct / 100, 6)))
+    if (selectedInstanceIds.value.length > 1) {
+      const selected = getSelectedInstances()
+      if (selected.length === 0) return
+      const prev = transform.scale[axis]
+      if (prev <= 0) return
+      const uniform = scaleUniformLock.value
+      let factor = target / prev
+      for (const inst of selected) {
+        const s = (inst.id === selectedInstanceId.value ? transform : inst.transform).scale
+        if (uniform) {
+          const minS = Math.min(s.x, s.y, s.z)
+          const maxS = Math.max(s.x, s.y, s.z)
+          factor = Math.max(MIN_SCALE / minS, Math.min(MAX_SCALE / maxS, factor))
+        } else {
+          factor = Math.max(MIN_SCALE / s[axis], Math.min(MAX_SCALE / s[axis], factor))
+        }
+      }
+      if (!Number.isFinite(factor) || Math.abs(factor - 1) <= 1e-9) return
+      const center = selectedGroupCenter.value
+      for (const inst of selected) {
+        const tr = inst.id === selectedInstanceId.value ? transform : inst.transform
+        if (uniform) {
+          tr.scale.x = Math.max(MIN_SCALE, Math.min(MAX_SCALE, roundTo(tr.scale.x * factor, 6)))
+          tr.scale.y = Math.max(MIN_SCALE, Math.min(MAX_SCALE, roundTo(tr.scale.y * factor, 6)))
+          tr.scale.z = Math.max(MIN_SCALE, Math.min(MAX_SCALE, roundTo(tr.scale.z * factor, 6)))
+          tr.position_mm.x = roundTo(center.x + factor * (tr.position_mm.x - center.x), 3)
+          tr.position_mm.y = roundTo(center.y + factor * (tr.position_mm.y - center.y), 3)
+          tr.position_mm.z = roundTo(center.z + factor * (tr.position_mm.z - center.z), 3)
+        } else {
+          tr.scale[axis] = Math.max(
+            MIN_SCALE,
+            Math.min(MAX_SCALE, roundTo(tr.scale[axis] * factor, 6)),
+          )
+          tr.position_mm[axis] = roundTo(
+            center[axis] + factor * (tr.position_mm[axis] - center[axis]),
+            3,
+          )
+        }
+      }
+      syncSelectedInstanceFromTransform()
+      dropToBed(true)
+      markSliceDirty()
+      return
+    }
     const prev = transform.scale[axis]
     if (Math.abs(target - prev) <= 1e-6) return
 
@@ -1627,6 +2326,21 @@ export const useSlicerStore = defineStore('slicer', () => {
   function setShrinkageAxis(axis: 'x' | 'y' | 'z', val: number) {
     if (!Number.isFinite(val) || val <= 0) return
     const nextVal = Math.max(0.5, Math.min(2.0, roundTo(val, 2)))
+    if (selectedInstanceIds.value.length > 1) {
+      let changed = false
+      for (const inst of getSelectedInstances()) {
+        const tr = inst.id === selectedInstanceId.value ? transform : inst.transform
+        if (tr.shrinkage[axis] !== nextVal) {
+          tr.shrinkage[axis] = nextVal
+          changed = true
+        }
+      }
+      if (!changed) return
+      syncSelectedInstanceFromTransform()
+      dropToBed(true)
+      markSliceDirty()
+      return
+    }
     if (nextVal === transform.shrinkage[axis]) return
     transform.shrinkage[axis] = nextVal
     dropToBed(true)
@@ -1638,6 +2352,23 @@ export const useSlicerStore = defineStore('slicer', () => {
     const nx = Math.max(0.5, Math.min(2.0, roundTo(preset.x, 2)))
     const ny = Math.max(0.5, Math.min(2.0, roundTo(preset.y, 2)))
     const nz = Math.max(0.5, Math.min(2.0, roundTo(preset.z, 2)))
+    if (selectedInstanceIds.value.length > 1) {
+      let changed = false
+      for (const inst of getSelectedInstances()) {
+        const tr = inst.id === selectedInstanceId.value ? transform : inst.transform
+        if (tr.shrinkage.x !== nx || tr.shrinkage.y !== ny || tr.shrinkage.z !== nz) {
+          tr.shrinkage.x = nx
+          tr.shrinkage.y = ny
+          tr.shrinkage.z = nz
+          changed = true
+        }
+      }
+      if (!changed) return
+      syncSelectedInstanceFromTransform()
+      dropToBed(true)
+      markSliceDirty()
+      return
+    }
     if (
       nx === transform.shrinkage.x &&
       ny === transform.shrinkage.y &&
@@ -1681,6 +2412,15 @@ export const useSlicerStore = defineStore('slicer', () => {
       const p = prevInst.transform.position_mm
       const c = curInst.transform.position_mm
       if (p.x !== c.x || p.y !== c.y || p.z !== c.z) return true
+      const pr = prevInst.transform.rotation_deg
+      const cr = curInst.transform.rotation_deg
+      if (pr.x !== cr.x || pr.y !== cr.y || pr.z !== cr.z) return true
+      const ps = prevInst.transform.scale
+      const cs = curInst.transform.scale
+      if (ps.x !== cs.x || ps.y !== cs.y || ps.z !== cs.z) return true
+      const pk = prevInst.transform.shrinkage
+      const ck = curInst.transform.shrinkage
+      if (pk.x !== ck.x || pk.y !== ck.y || pk.z !== ck.z) return true
     }
     return false
   }
@@ -1733,6 +2473,57 @@ export const useSlicerStore = defineStore('slicer', () => {
             inst.transform.position_mm.z = roundTo(inst.transform.position_mm.z + dz, 3)
           }
         }
+      }
+    }
+  }
+
+  /**
+   * Live sync for multi-select rotation dial drags: rotates every selected
+   * instance as a rigid body about the snapshot's union AABB center using the
+   * cumulative drag angle (relative to the drag-start snapshot).
+   */
+  function syncGroupRotationFromGizmo(axis: 'x' | 'y' | 'z', deltaDeg: number) {
+    const snap = gizmoSnapshot.value
+    if (!snap || !Number.isFinite(deltaDeg)) return
+    const ids =
+      snap.selectedInstanceIds.length > 0
+        ? snap.selectedInstanceIds
+        : snap.selectedInstanceId
+          ? [snap.selectedInstanceId]
+          : []
+    if (ids.length === 0) return
+    const idSet = new Set(ids)
+    const pivotBounds = unionBoundsOf(
+      snap.instances
+        .filter((entry) => idSet.has(entry.id))
+        .map((entry) => ({ modelId: entry.modelId, transform: entry.transform })),
+    )
+    if (!pivotBounds) return
+    const pivot: Vec3 = {
+      x: (pivotBounds.min[0] + pivotBounds.max[0]) / 2,
+      y: (pivotBounds.min[1] + pivotBounds.max[1]) / 2,
+      z: (pivotBounds.min[2] + pivotBounds.max[2]) / 2,
+    }
+    const axisVec = new THREE.Vector3(
+      axis === 'x' ? 1 : 0,
+      axis === 'y' ? 1 : 0,
+      axis === 'z' ? 1 : 0,
+    )
+    const q = new THREE.Quaternion().setFromAxisAngle(
+      axisVec,
+      THREE.MathUtils.degToRad(deltaDeg),
+    )
+    for (const inst of instances.value) {
+      if (!idSet.has(inst.id)) continue
+      const start = snap.instances.find((entry) => entry.id === inst.id)
+      if (!start) continue
+      const nextTr = cloneTransformOf(start.transform)
+      rotateTransformRigid(nextTr, pivot, q)
+      if (inst.id === selectedInstanceId.value) {
+        applyTransformSnapshot(nextTr)
+        syncSelectedInstanceFromTransform()
+      } else {
+        inst.transform = nextTr
       }
     }
   }
@@ -1895,6 +2686,7 @@ export const useSlicerStore = defineStore('slicer', () => {
         modelId: model.model_id,
         transform: placedTr,
         visible: true,
+        groupId: null,
       })
       selectedInstanceId.value = newId
       selectedInstanceIds.value = [newId]
@@ -1915,6 +2707,8 @@ export const useSlicerStore = defineStore('slicer', () => {
     loadRevision.value++
     clearHistory()
     gizmoSnapshot.value = null
+    groups.value = {}
+    nextGroupSeq = 1
     modelsById.value = { [model.model_id]: model }
     meshVerticesByModelId.value = {}
     meshVertices.value = null
@@ -1937,6 +2731,7 @@ export const useSlicerStore = defineStore('slicer', () => {
         modelId: model.model_id,
         transform: cloneTransform(),
         visible: true,
+        groupId: null,
       },
     ]
     selectedInstanceId.value = instances.value[0].id
@@ -2335,7 +3130,10 @@ export const useSlicerStore = defineStore('slicer', () => {
     boundsValidation,
     isOutOfBounds,
     boundsBlocked,
+    selectedGroupBounds,
+    selectedGroupCenter,
     setPositionAxis,
+    offsetPositionAxis,
     setBottomZ,
     setRotationDeg,
     setScaleUniformLock,
@@ -2345,17 +3143,28 @@ export const useSlicerStore = defineStore('slicer', () => {
     applyShrinkagePreset,
     beginGizmoTransform,
     syncTransformFromGizmo,
+    syncGroupRotationFromGizmo,
     cancelGizmoTransform,
     finishGizmoTransform,
     centerXY,
     dropToBed,
     resetTransform,
     instances,
+    groups,
     selectedInstanceId,
     selectedInstanceIds,
+    getGroupLabel,
+    getGroupMembers,
+    isGroupVisible,
+    toggleGroupVisibility,
+    canGroupSelected,
+    canUngroupSelected,
+    groupSelectedInstances,
+    ungroupSelectedInstances,
     isInstanceSelected,
     isInstanceVisible,
     toggleInstanceVisibility,
+    hideSelectedInstances,
     minClearanceMm,
     instanceDiagnostics,
     selectInstance,

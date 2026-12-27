@@ -100,12 +100,18 @@ export interface ExportSliceResponse {
   bytes: number
 }
 
+export interface PlateGroup {
+  id: string
+  label: string
+}
+
 export interface PlateInstance {
   id: string
   label: string
   modelId: string
   transform: ModelTransform
   visible?: boolean
+  groupId?: string | null
 }
 
 export interface SliceJobItemRequest {

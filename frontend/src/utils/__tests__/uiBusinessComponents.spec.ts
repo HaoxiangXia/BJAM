@@ -117,6 +117,22 @@ function inputByLabel(host: HostNode, label: string): HostNode {
   )!
 }
 
+function sectionByTitle(host: HostNode, title: string): HostNode {
+  const titleNode = nodesOf(host).find(
+    (node) => node.props.class === 'ui-section-title' && textOf(node) === title,
+  )
+  let cursor = titleNode?.parent ?? null
+  while (cursor && cursor.props.class !== 'ui-section') {
+    cursor = cursor.parent
+  }
+  return cursor!
+}
+
+function sectionContentByTitle(host: HostNode, title: string): HostNode {
+  const section = sectionByTitle(host, title)
+  return nodesOf(section).find((node) => node.props.class === 'ui-section-content')!
+}
+
 function mount(component: unknown, pinia = createPinia()) {
   setActivePinia(pinia)
   const host = new HostNode('root')
@@ -205,8 +221,8 @@ describe('Phase 4 business assembly', () => {
         .map((node) => textOf(node))
       expect(sectionTitles).toEqual([
         '盘面模型 (0)',
-        '模型变换',
         '批量排版',
+        '模型变换',
         '打印缸尺寸',
         '切片工艺',
         '壳体与填充',
@@ -925,6 +941,121 @@ describe('Phase 4 business assembly', () => {
     }
   })
 
+  it('renders collapsible group rows in ParamPanel with whole-group selection and visibility', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    store.generateArrayCopies(3, 1, 1, 10)
+    const [i1, i2, i3] = store.instances
+    store.toggleSelectInstance(i2.id)
+    store.groupSelectedInstances()
+    const gid = i1.groupId!
+    expect(gid).toBeTruthy()
+    store.clearSelection()
+
+    const panel = mount(ParamPanel, pinia)
+    try {
+      await nextTick()
+      expect(textOf(panel.host)).toContain('盘面模型 (3)')
+      expect(textOf(panel.host)).toContain('组合 1 (2)')
+
+      const groupRows = () =>
+        nodesOf(panel.host).filter((node) =>
+          String(node.props.class ?? '').includes('plate-group-row'),
+        )
+      const memberRows = () =>
+        nodesOf(panel.host).filter((node) =>
+          String(node.props.class ?? '').includes('group-member-row'),
+        )
+      const ungroupedRows = () =>
+        nodesOf(panel.host).filter((node) => {
+          const cls = String(node.props.class ?? '')
+          return (
+            cls.includes('plate-model-row') &&
+            !cls.includes('plate-group-row') &&
+            !cls.includes('group-member-row')
+          )
+        })
+
+      expect(groupRows()).toHaveLength(1)
+      expect(memberRows()).toHaveLength(2)
+      expect(ungroupedRows()).toHaveLength(1)
+
+      // Expanded member rows are indented and never expose a per-member eye button
+      for (const row of memberRows()) {
+        expect(
+          nodesOf(row).some((node) =>
+            String(node.props.class ?? '').includes('plate-eye-btn'),
+          ),
+        ).toBe(false)
+      }
+      const groupEye = () =>
+        nodesOf(groupRows()[0]).find((node) =>
+          String(node.props.class ?? '').includes('plate-eye-btn'),
+        )!
+      expect(groupEye().props['aria-pressed']).toBe(true)
+
+      // Collapse / expand via the arrow button
+      const collapseBtn = () =>
+        nodesOf(groupRows()[0]).find((node) =>
+          String(node.props.class ?? '').includes('group-collapse-btn'),
+        )!
+      expect(collapseBtn().props['aria-expanded']).toBe(true)
+      collapseBtn().dispatch('onClick', { stopPropagation() {} })
+      await nextTick()
+      expect(memberRows()).toHaveLength(0)
+      expect(collapseBtn().props['aria-expanded']).toBe(false)
+      collapseBtn().dispatch('onClick', { stopPropagation() {} })
+      await nextTick()
+      expect(memberRows()).toHaveLength(2)
+
+      // Clicking a member row selects the whole group
+      memberRows()[1].dispatch('onClick', { ctrlKey: false, metaKey: false })
+      await nextTick()
+      expect(store.selectedInstanceIds).toEqual([i1.id, i2.id])
+      expect(String(groupRows()[0].props.class)).toContain('selected')
+
+      // Ctrl+clicking the parent row toggles the whole group off
+      groupRows()[0].dispatch('onClick', { ctrlKey: true, metaKey: false })
+      await nextTick()
+      expect(store.selectedInstanceIds).toEqual([])
+      expect(String(groupRows()[0].props.class)).not.toContain('selected')
+
+      // Ctrl+clicking the parent row adds the whole group; ungrouped rows stay independent
+      groupRows()[0].dispatch('onClick', { ctrlKey: true, metaKey: false })
+      await nextTick()
+      expect(store.selectedInstanceIds).toEqual([i1.id, i2.id])
+      ungroupedRows()[0].dispatch('onClick', { ctrlKey: true, metaKey: false })
+      await nextTick()
+      expect(store.selectedInstanceIds).toEqual([i1.id, i2.id, i3.id])
+      memberRows()[0].dispatch('onClick', { ctrlKey: true, metaKey: false })
+      await nextTick()
+      expect(store.selectedInstanceIds).toEqual([i3.id])
+
+      // Group-level eye hides / shows every member without touching ungrouped rows
+      groupEye().dispatch('onClick', { stopPropagation() {} })
+      await nextTick()
+      expect(store.isGroupVisible(gid)).toBe(false)
+      expect(i1.visible).toBe(false)
+      expect(i2.visible).toBe(false)
+      expect(i3.visible).toBe(true)
+      expect(String(groupRows()[0].props.class)).toContain('hidden')
+      expect(groupEye().props['aria-pressed']).toBe(false)
+      groupEye().dispatch('onClick', { stopPropagation() {} })
+      await nextTick()
+      expect(store.isGroupVisible(gid)).toBe(true)
+      expect(i1.visible).toBe(true)
+      expect(i2.visible).toBe(true)
+
+      // Any out-of-bounds member marks the parent row out-of-bounds
+      store.selectInstance(i1.id)
+      store.setPositionAxis('x', -100)
+      await nextTick()
+      expect(String(groupRows()[0].props.class)).toContain('out-of-bounds')
+    } finally {
+      panel.app.unmount()
+    }
+  })
+
   it('highlights active rotate axis cell in ParamPanel and updates StatusBar hint in rotate mode', async () => {
     const pinia = createPinia()
     const store = setupModelStore(pinia)
@@ -953,6 +1084,282 @@ describe('Phase 4 business assembly', () => {
     } finally {
       panel.app.unmount()
       status.app.unmount()
+    }
+  })
+
+  it('orders 批量排版 above 模型变换 and auto-expands only on the <=1 -> >1 transition', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    const { host, app } = mount(ParamPanel, pinia)
+    try {
+      const titles = nodesOf(host)
+        .filter((node) => node.props.class === 'ui-section-title')
+        .map((node) => textOf(node))
+      expect(titles.indexOf('批量排版')).toBeLessThan(titles.indexOf('模型变换'))
+      expect(titles[0]).toBe('盘面模型 (0)')
+
+      const batchContent = () => sectionContentByTitle(host, '批量排版')
+      const batchHeader = () =>
+        nodesOf(sectionByTitle(host, '批量排版')).find((node) => node.tag === 'button')!
+      expect(batchContent().style.display).toBe('none')
+
+      // 0 -> 2 instances (primary + clone) auto-expands the batch section
+      store.cloneSelectedInstance(3)
+      await nextTick()
+      expect(store.instances).toHaveLength(2)
+      expect(batchContent().style.display).not.toBe('none')
+
+      // Manual collapse is preserved when the plate grows 2 -> 3
+      batchHeader().dispatch('onClick', new Event('click'))
+      await nextTick()
+      expect(batchContent().style.display).toBe('none')
+
+      store.cloneSelectedInstance(3)
+      await nextTick()
+      expect(store.instances).toHaveLength(3)
+      expect(batchContent().style.display).toBe('none')
+
+      // User can still expand manually
+      batchHeader().dispatch('onClick', new Event('click'))
+      await nextTick()
+      expect(batchContent().style.display).not.toBe('none')
+    } finally {
+      app.unmount()
+    }
+
+    // A plate with exactly one instance also defaults collapsed on mount
+    const singlePinia = createPinia()
+    const singleStore = setupModelStore(singlePinia)
+    singleStore.generateArrayCopies(1, 1, 1, 3)
+    expect(singleStore.instances).toHaveLength(1)
+    const single = mount(ParamPanel, singlePinia)
+    try {
+      expect(sectionContentByTitle(single.host, '批量排版').style.display).toBe('none')
+    } finally {
+      single.app.unmount()
+    }
+  })
+
+  it('switches position between world and object coordinates and applies relative object offsets', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    const initialX = store.transform.position_mm.x
+    const initialZ = store.transform.position_mm.z
+    const { host, app } = mount(ParamPanel, pinia)
+    try {
+      const modeButtons = nodesOf(host).filter(
+        (node) => node.tag === 'button' && node.props.role === 'radio',
+      )
+      const worldBtn = modeButtons.find((node) => textOf(node) === '世界')!
+      const objectBtn = modeButtons.find((node) => textOf(node) === '对象')!
+      expect(worldBtn).toBeDefined()
+      expect(objectBtn).toBeDefined()
+      expect(worldBtn.props['aria-checked']).toBe(true)
+      expect(objectBtn.props['aria-checked']).toBe(false)
+
+      const positionX = inputByLabel(host, '位置 (mm) X')
+      const positionY = inputByLabel(host, '位置 (mm) Y')
+      const positionZ = inputByLabel(host, '位置 (mm) Z')
+      expect(positionX.props.value).toBe(initialX.toFixed(1))
+      expect(positionZ.props.value).toBe(initialZ.toFixed(1))
+
+      // Switch to object coordinates: all three axes display 0.0
+      objectBtn.dispatch('onClick', new Event('click'))
+      await nextTick()
+      expect(worldBtn.props['aria-checked']).toBe(false)
+      expect(objectBtn.props['aria-checked']).toBe(true)
+      expect(positionX.props.value).toBe('0.0')
+      expect(positionY.props.value).toBe('0.0')
+      expect(positionZ.props.value).toBe('0.0')
+
+      // Commit +10 on X -> world position increases by 10, input resets to 0.0
+      positionX.dispatch('onFocus', new Event('focus'))
+      positionX.dispatch('onInput', { target: { value: '10' } })
+      positionX.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.transform.position_mm.x).toBeCloseTo(initialX + 10, 3)
+      expect(positionX.props.value).toBe('0.0')
+
+      // Re-entering the same value applies another relative offset and resets again
+      positionX.dispatch('onFocus', new Event('focus'))
+      positionX.dispatch('onInput', { target: { value: '10' } })
+      positionX.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.transform.position_mm.x).toBeCloseTo(initialX + 20, 3)
+      expect(positionX.props.value).toBe('0.0')
+
+      // Negative Z offset via Enter, then ArrowUp steps one more unit
+      positionZ.dispatch('onFocus', new Event('focus'))
+      positionZ.dispatch('onInput', { target: { value: '-5' } })
+      positionZ.dispatch('onKeydown', { key: 'Enter', preventDefault() {} })
+      await nextTick()
+      expect(store.transform.position_mm.z).toBeCloseTo(initialZ - 5, 3)
+      expect(positionZ.props.value).toBe('0.0')
+
+      positionZ.dispatch('onFocus', new Event('focus'))
+      positionZ.dispatch('onKeydown', { key: 'ArrowUp', preventDefault() {} })
+      await nextTick()
+      expect(store.transform.position_mm.z).toBeCloseTo(initialZ - 4, 3)
+      expect(positionZ.props.value).toBe('0.0')
+      positionZ.dispatch('onBlur', new Event('blur'))
+
+      // Sidebar coordinate edits never enter undo history
+      expect(store.canUndo).toBe(false)
+
+      // Switching back to world shows the latest absolute coordinates
+      worldBtn.dispatch('onClick', new Event('click'))
+      await nextTick()
+      expect(positionX.props.value).toBe((initialX + 20).toFixed(1))
+      expect(positionZ.props.value).toBe((initialZ - 4).toFixed(1))
+
+      // Arrow-key stepping in world coordinates updates the displayed absolute value
+      positionX.dispatch('onFocus', new Event('focus'))
+      positionX.dispatch('onKeydown', { key: 'ArrowUp', preventDefault() {} })
+      await nextTick()
+      expect(store.transform.position_mm.x).toBeCloseTo(initialX + 21, 3)
+      expect(positionX.props.value).toBe((initialX + 21).toFixed(1))
+    } finally {
+      app.unmount()
+    }
+  })
+
+  it('applies object-coordinate offsets to every selected instance without entering undo history', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    store.generateArrayCopies(3, 1, 1, 4)
+    expect(store.instances).toHaveLength(3)
+    const [i1, i2, i3] = store.instances
+    store.selectInstance(i2.id)
+    store.toggleSelectInstance(i3.id)
+    expect(store.selectedInstanceIds).toEqual([i2.id, i3.id])
+    expect(store.canUndo).toBe(true)
+
+    const { host, app } = mount(ParamPanel, pinia)
+    try {
+      const objectBtn = nodesOf(host).find(
+        (node) => node.tag === 'button' && node.props.role === 'radio' && textOf(node) === '对象',
+      )!
+      objectBtn.dispatch('onClick', new Event('click'))
+      await nextTick()
+
+      const before1X = i1.transform.position_mm.x
+      const before2X = i2.transform.position_mm.x
+      const before3X = i3.transform.position_mm.x
+
+      const positionX = inputByLabel(host, '位置 (mm) X')
+      expect(positionX.props.value).toBe('0.0')
+      positionX.dispatch('onFocus', new Event('focus'))
+      positionX.dispatch('onInput', { target: { value: '10' } })
+      positionX.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+
+      expect(store.instances[0].transform.position_mm.x).toBeCloseTo(before1X, 3)
+      expect(store.instances[1].transform.position_mm.x).toBeCloseTo(before2X + 10, 3)
+      expect(store.instances[2].transform.position_mm.x).toBeCloseTo(before3X + 10, 3)
+      expect(store.transform.position_mm.x).toBeCloseTo(before3X + 10, 3)
+      expect(positionX.props.value).toBe('0.0')
+
+      // The offset did not add an undo step: one undo reverts the 3x1 array copy
+      store.undoTransform()
+      expect(store.instances).toHaveLength(1)
+    } finally {
+      app.unmount()
+    }
+  })
+
+  it('shows the group center and applies sidebar transform edits to every selected instance', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    store.generateArrayCopies(2, 1, 1, 10)
+    const [i1, i2] = store.instances
+    store.selectInstance(i1.id)
+    store.toggleSelectInstance(i2.id)
+    expect(store.selectedInstanceIds).toEqual([i1.id, i2.id])
+
+    const { host, app } = mount(ParamPanel, pinia)
+    try {
+      const positionX = inputByLabel(host, '位置 (mm) X')
+      const positionY = inputByLabel(host, '位置 (mm) Y')
+      const positionZ = inputByLabel(host, '位置 (mm) Z')
+      // World coordinates display the union AABB center (i1 85 / i2 115 -> 100)
+      expect(positionX.props.value).toBe('100.0')
+      expect(positionY.props.value).toBe('100.0')
+      expect(positionZ.props.value).toBe('10.0')
+
+      // World position commit translates the group by the delta from its center
+      positionX.dispatch('onFocus', new Event('focus'))
+      positionX.dispatch('onInput', { target: { value: '120' } })
+      positionX.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.instances[0].transform.position_mm.x).toBeCloseTo(105, 3)
+      expect(store.instances[1].transform.position_mm.x).toBeCloseTo(135, 3)
+      expect(positionX.props.value).toBe('120.0')
+
+      // Object coordinates keep 0.0 and offset all selected instances by the delta
+      const objectBtn = nodesOf(host).find(
+        (node) => node.tag === 'button' && node.props.role === 'radio' && textOf(node) === '对象',
+      )!
+      const worldBtn = nodesOf(host).find(
+        (node) => node.tag === 'button' && node.props.role === 'radio' && textOf(node) === '世界',
+      )!
+      objectBtn.dispatch('onClick', new Event('click'))
+      await nextTick()
+      expect(positionX.props.value).toBe('0.0')
+      positionX.dispatch('onFocus', new Event('focus'))
+      positionX.dispatch('onInput', { target: { value: '10' } })
+      positionX.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.instances[0].transform.position_mm.x).toBeCloseTo(115, 3)
+      expect(store.instances[1].transform.position_mm.x).toBeCloseTo(145, 3)
+      expect(positionX.props.value).toBe('0.0')
+
+      worldBtn.dispatch('onClick', new Event('click'))
+      await nextTick()
+      expect(positionX.props.value).toBe('130.0')
+
+      // Uniform scale about the group center scales spacing and every instance
+      const scaleX = inputByLabel(host, '缩放 (%) X')
+      scaleX.dispatch('onFocus', new Event('focus'))
+      scaleX.dispatch('onInput', { target: { value: '200' } })
+      scaleX.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.instances[0].transform.scale).toEqual({ x: 2, y: 2, z: 2 })
+      expect(store.instances[1].transform.scale).toEqual({ x: 2, y: 2, z: 2 })
+      expect(store.instances[0].transform.position_mm.x).toBeCloseTo(100, 3)
+      expect(store.instances[1].transform.position_mm.x).toBeCloseTo(160, 3)
+      expect(positionZ.props.value).toBe('20.0')
+      expect(scaleX.props.value).toBe('200.0')
+
+      // Rotation commit rotates the whole group about the union center
+      const rotationZ = inputByLabel(host, '旋转 (°) Z')
+      rotationZ.dispatch('onFocus', new Event('focus'))
+      rotationZ.dispatch('onInput', { target: { value: '90' } })
+      rotationZ.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.instances[0].transform.rotation_deg.z).toBeCloseTo(90, 2)
+      expect(store.instances[1].transform.rotation_deg.z).toBeCloseTo(90, 2)
+      expect(store.instances[0].transform.position_mm.x).toBeCloseTo(130, 3)
+      expect(store.instances[0].transform.position_mm.y).toBeCloseTo(70, 3)
+      expect(store.instances[1].transform.position_mm.x).toBeCloseTo(130, 3)
+      expect(store.instances[1].transform.position_mm.y).toBeCloseTo(130, 3)
+      expect(rotationZ.props.value).toBe('90')
+      expect(positionY.props.value).toBe('100.0')
+
+      // Shrinkage applies to every selected instance
+      const shrinkX = inputByLabel(host, '世界轴向 Sx')
+      shrinkX.dispatch('onFocus', new Event('focus'))
+      shrinkX.dispatch('onInput', { target: { value: '1.2' } })
+      shrinkX.dispatch('onBlur', new Event('blur'))
+      await nextTick()
+      expect(store.instances[0].transform.shrinkage.x).toBeCloseTo(1.2, 2)
+      expect(store.instances[1].transform.shrinkage.x).toBeCloseTo(1.2, 2)
+      expect(shrinkX.props.value).toBe('1.20')
+
+      // None of the sidebar edits entered undo history: one undo reverts the array copy
+      store.undoTransform()
+      expect(store.instances).toHaveLength(1)
+    } finally {
+      app.unmount()
     }
   })
 })

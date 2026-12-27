@@ -1,8 +1,18 @@
 <script setup lang="ts">
-import { AlertTriangle, Box, ChevronLeft, ChevronRight, Eye, EyeOff, Lock, LockOpen } from 'lucide-vue-next'
+import {
+  AlertTriangle,
+  Box,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Lock,
+  LockOpen,
+} from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import { useSlicerStore } from '../stores/slicerStore'
-import type { InfillPattern, PolarityMode } from '../types/slicer'
+import type { InfillPattern, PlateInstance, PolarityMode } from '../types/slicer'
 import { DPI_PRESETS } from '../utils/slicing'
 import { isTauriRuntime } from '../utils/tauriRuntime'
 import {
@@ -19,6 +29,34 @@ const locked = computed(() => store.slicingInProgress)
 const transformLocked = computed(
   () => locked.value || (store.instances.length > 0 && !store.selectedInstanceId),
 )
+
+const batchOpen = ref(store.instances.length > 1)
+
+watch(
+  () => store.instances.length,
+  (next, prev) => {
+    if (next > 1 && (prev ?? 0) <= 1) {
+      batchOpen.value = true
+    }
+  },
+)
+
+function setBatchOpen(value: boolean) {
+  batchOpen.value = value
+}
+
+type PositionCoordMode = 'world' | 'object'
+const positionCoordMode = ref<PositionCoordMode>('world')
+const positionCoordOptions: UiSegmentedOption[] = [
+  { label: '世界', value: 'world' },
+  { label: '对象', value: 'object' },
+]
+
+function setPositionCoordMode(value: string | number) {
+  if (value === 'world' || value === 'object') {
+    positionCoordMode.value = value
+  }
+}
 
 const dpiOptions: UiSegmentedOption[] = DPI_PRESETS.map((dpi) => ({
   label: String(dpi),
@@ -137,6 +175,78 @@ function instanceFormatLabel(modelId: string): string {
   return ''
 }
 
+interface PlateOutlineGroupItem {
+  kind: 'group'
+  groupId: string
+  label: string
+  members: PlateInstance[]
+  outOfBounds: boolean
+}
+
+interface PlateOutlineInstanceItem {
+  kind: 'instance'
+  instance: PlateInstance
+  outOfBounds: boolean
+}
+
+type PlateOutlineItem = PlateOutlineGroupItem | PlateOutlineInstanceItem
+
+const collapsedGroupIds = ref<Record<string, boolean>>({})
+
+const plateOutlineItems = computed<PlateOutlineItem[]>(() => {
+  const items: PlateOutlineItem[] = []
+  const groupIndexById = new Map<string, number>()
+  const outOfBoundsIds = store.instanceDiagnostics.outOfBoundsIds
+  for (const inst of store.instances) {
+    const outOfBounds = outOfBoundsIds.has(inst.id)
+    const groupId = inst.groupId
+    if (!groupId) {
+      items.push({ kind: 'instance', instance: inst, outOfBounds })
+      continue
+    }
+    const existingIndex = groupIndexById.get(groupId)
+    if (existingIndex !== undefined) {
+      const existing = items[existingIndex]
+      if (existing.kind === 'group') {
+        existing.members.push(inst)
+        if (outOfBounds) existing.outOfBounds = true
+      }
+      continue
+    }
+    groupIndexById.set(groupId, items.length)
+    items.push({
+      kind: 'group',
+      groupId,
+      label: store.getGroupLabel(groupId) ?? '组合',
+      members: [inst],
+      outOfBounds,
+    })
+  }
+  return items
+})
+
+function isGroupCollapsed(groupId: string): boolean {
+  return Boolean(collapsedGroupIds.value[groupId])
+}
+
+function toggleGroupCollapsed(groupId: string) {
+  collapsedGroupIds.value = {
+    ...collapsedGroupIds.value,
+    [groupId]: !collapsedGroupIds.value[groupId],
+  }
+}
+
+function isOutlineGroupSelected(members: PlateInstance[]): boolean {
+  return members.length > 0 && members.every((member) => store.isInstanceSelected(member.id))
+}
+
+function onPlateGroupClick(e: MouseEvent, groupId: string) {
+  if (locked.value) return
+  const anchor = store.getGroupMembers(groupId)[0]
+  if (!anchor) return
+  onPlateRowClick(e, anchor.id)
+}
+
 function onPlateRowClick(e: MouseEvent, id: string) {
   if (locked.value) return
   if (e.ctrlKey || e.metaKey) {
@@ -191,11 +301,22 @@ const scaleAxes = computed<UiAxisField[]>(() => {
   ]
 })
 
-const positionAxes = computed<UiAxisField[]>(() => [
-  { key: 'x', prefix: 'X', value: store.transform.position_mm.x, step: 1, precision: 1 },
-  { key: 'y', prefix: 'Y', value: store.transform.position_mm.y, step: 1, precision: 1 },
-  { key: 'z', prefix: 'Z', value: store.transform.position_mm.z, step: 1, precision: 1 },
-])
+const positionAxes = computed<UiAxisField[]>(() => {
+  if (positionCoordMode.value === 'object') {
+    return [
+      { key: 'x', prefix: 'X', value: 0, step: 1, precision: 1 },
+      { key: 'y', prefix: 'Y', value: 0, step: 1, precision: 1 },
+      { key: 'z', prefix: 'Z', value: 0, step: 1, precision: 1 },
+    ]
+  }
+  const source =
+    store.selectedInstanceIds.length > 1 ? store.selectedGroupCenter : store.transform.position_mm
+  return [
+    { key: 'x', prefix: 'X', value: source.x, step: 1, precision: 1 },
+    { key: 'y', prefix: 'Y', value: source.y, step: 1, precision: 1 },
+    { key: 'z', prefix: 'Z', value: source.z, step: 1, precision: 1 },
+  ]
+})
 
 const rotationAxes = computed<UiAxisField[]>(() => [
   {
@@ -314,6 +435,16 @@ function commitAxis(
   }
 }
 
+function commitPosition(payload: UiAxisCommitPayload) {
+  commitAxis(payload, (axis, value) => {
+    if (positionCoordMode.value === 'object') {
+      store.offsetPositionAxis(axis, value)
+    } else {
+      store.setPositionAxis(axis, value)
+    }
+  })
+}
+
 function setDpi(value: string | number) {
   if (locked.value) return
   store.updateSliceParam('dpi', Number(value))
@@ -378,36 +509,99 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
           未打开模型
         </div>
         <div v-else class="plate-model-list" role="list">
-          <div
-            v-for="inst in store.instances"
-            :key="inst.id"
-            role="listitem"
-            class="plate-model-row"
-            :class="{
-              selected: store.isInstanceSelected(inst.id),
-              hidden: !store.isInstanceVisible(inst.id),
-              'out-of-bounds': store.instanceDiagnostics.outOfBoundsIds.has(inst.id),
-            }"
-            :title="`${instanceDisplayName(inst)}（单击选中 · Ctrl+单击多选）`"
-            @click="(e) => onPlateRowClick(e, inst.id)"
+          <template
+            v-for="item in plateOutlineItems"
+            :key="item.kind === 'group' ? `group:${item.groupId}` : item.instance.id"
           >
-            <Box :size="13" class="plate-model-icon" />
-            <span class="plate-model-name">{{ instanceDisplayName(inst) }}</span>
-            <span v-if="instanceFormatLabel(inst.modelId)" class="format-tag">
-              {{ instanceFormatLabel(inst.modelId) }}
-            </span>
-            <button
-              type="button"
-              class="plate-eye-btn"
-              :aria-label="store.isInstanceVisible(inst.id) ? '隐藏模型' : '显示模型'"
-              :aria-pressed="store.isInstanceVisible(inst.id)"
-              :title="store.isInstanceVisible(inst.id) ? '隐藏模型' : '显示模型'"
-              @click.stop="store.toggleInstanceVisibility(inst.id)"
+            <div v-if="item.kind === 'group'" class="plate-group-block" role="group">
+              <div
+                role="listitem"
+                class="plate-model-row plate-group-row"
+                :class="{
+                  selected: isOutlineGroupSelected(item.members),
+                  hidden: !store.isGroupVisible(item.groupId),
+                  'out-of-bounds': item.outOfBounds,
+                }"
+                :title="`${item.label} (${item.members.length})（单击选中整组 · Ctrl+单击多选）`"
+                @click="(e) => onPlateGroupClick(e, item.groupId)"
+              >
+                <button
+                  type="button"
+                  class="group-collapse-btn"
+                  :aria-label="isGroupCollapsed(item.groupId) ? '展开组合' : '折叠组合'"
+                  :aria-expanded="!isGroupCollapsed(item.groupId)"
+                  :title="isGroupCollapsed(item.groupId) ? '展开组合' : '折叠组合'"
+                  @click.stop="toggleGroupCollapsed(item.groupId)"
+                >
+                  <ChevronRight v-if="isGroupCollapsed(item.groupId)" :size="13" />
+                  <ChevronDown v-else :size="13" />
+                </button>
+                <Box :size="13" class="plate-model-icon" />
+                <span class="plate-model-name">{{ item.label }} ({{ item.members.length }})</span>
+                <button
+                  type="button"
+                  class="plate-eye-btn"
+                  :aria-label="store.isGroupVisible(item.groupId) ? '隐藏组合' : '显示组合'"
+                  :aria-pressed="store.isGroupVisible(item.groupId)"
+                  :title="store.isGroupVisible(item.groupId) ? '隐藏组合' : '显示组合'"
+                  @click.stop="store.toggleGroupVisibility(item.groupId)"
+                >
+                  <Eye v-if="store.isGroupVisible(item.groupId)" :size="13" />
+                  <EyeOff v-else :size="13" />
+                </button>
+              </div>
+              <div v-if="!isGroupCollapsed(item.groupId)" class="plate-group-members" role="list">
+                <div
+                  v-for="member in item.members"
+                  :key="member.id"
+                  role="listitem"
+                  class="plate-model-row group-member-row"
+                  :class="{
+                    selected: store.isInstanceSelected(member.id),
+                    hidden: !store.isInstanceVisible(member.id),
+                    'out-of-bounds': store.instanceDiagnostics.outOfBoundsIds.has(member.id),
+                  }"
+                  :title="`${instanceDisplayName(member)}（单击选中整组 · Ctrl+单击多选）`"
+                  @click="(e) => onPlateRowClick(e, member.id)"
+                >
+                  <Box :size="12" class="plate-model-icon" />
+                  <span class="plate-model-name">{{ instanceDisplayName(member) }}</span>
+                  <span v-if="instanceFormatLabel(member.modelId)" class="format-tag">
+                    {{ instanceFormatLabel(member.modelId) }}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div
+              v-else
+              role="listitem"
+              class="plate-model-row"
+              :class="{
+                selected: store.isInstanceSelected(item.instance.id),
+                hidden: !store.isInstanceVisible(item.instance.id),
+                'out-of-bounds': item.outOfBounds,
+              }"
+              :title="`${instanceDisplayName(item.instance)}（单击选中 · Ctrl+单击多选）`"
+              @click="(e) => onPlateRowClick(e, item.instance.id)"
             >
-              <Eye v-if="store.isInstanceVisible(inst.id)" :size="13" />
-              <EyeOff v-else :size="13" />
-            </button>
-          </div>
+              <Box :size="13" class="plate-model-icon" />
+              <span class="plate-model-name">{{ instanceDisplayName(item.instance) }}</span>
+              <span v-if="instanceFormatLabel(item.instance.modelId)" class="format-tag">
+                {{ instanceFormatLabel(item.instance.modelId) }}
+              </span>
+              <button
+                type="button"
+                class="plate-eye-btn"
+                :aria-label="store.isInstanceVisible(item.instance.id) ? '隐藏模型' : '显示模型'"
+                :aria-pressed="store.isInstanceVisible(item.instance.id)"
+                :title="store.isInstanceVisible(item.instance.id) ? '隐藏模型' : '显示模型'"
+                @click.stop="store.toggleInstanceVisibility(item.instance.id)"
+              >
+                <Eye v-if="store.isInstanceVisible(item.instance.id)" :size="13" />
+                <EyeOff v-else :size="13" />
+              </button>
+            </div>
+          </template>
         </div>
 
         <div v-if="overflowMessages.length" class="warning-box" role="alert">
@@ -425,48 +619,12 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         </div>
       </UiSection>
 
-      <UiSection title="模型变换">
-        <div v-if="store.instances.length > 0 && !store.selectedInstanceId" class="selection-note">
-          未选中模型：单击模型或实例选中，按住 Ctrl 单击可加选/减选
-        </div>
-        <UiJoinedAxisInput
-          label="位置 (mm)"
-          :axes="positionAxes"
-          :disabled="transformLocked"
-          @commit="(payload) => commitAxis(payload, store.setPositionAxis)"
-        />
-        <UiJoinedAxisInput
-          label="旋转 (°)"
-          :axes="rotationAxes"
-          :active-key="store.activeRotateAxis"
-          :disabled="transformLocked"
-          @commit="(payload) => commitAxis(payload, store.setRotationDeg)"
-        />
-        <UiJoinedAxisInput
-          label="缩放 (%)"
-          :axes="scaleAxes"
-          :disabled="transformLocked"
-          @commit="(payload) => commitAxis(payload, store.setScaleAxisPct)"
-        >
-          <template #label-extra>
-            <UiButton
-              variant="toggle"
-              class="scale-lock-btn"
-              :active="store.scaleUniformLock"
-              :disabled="transformLocked"
-              :title="store.scaleUniformLock ? '等比缩放已锁定（点击解锁三轴独立拉伸）' : '三轴独立缩放（点击锁定等比）'"
-              aria-label="等比缩放锁定"
-              @click="store.toggleScaleUniformLock()"
-            >
-              <Lock v-if="store.scaleUniformLock" :size="10" />
-              <LockOpen v-else :size="10" />
-              <span>等比</span>
-            </UiButton>
-          </template>
-        </UiJoinedAxisInput>
-      </UiSection>
-
-      <UiSection title="批量排版" :default-open="false">
+      <UiSection
+        title="批量排版"
+        :open="batchOpen"
+        :default-open="false"
+        @update:open="setBatchOpen"
+      >
         <UiButton
           variant="toggle"
           class="array-apply-btn"
@@ -556,6 +714,59 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         >
           检测到 {{ store.instanceDiagnostics.collisionCount }} 处件间间距不足（&lt; {{ store.minClearanceMm }} mm）
         </div>
+      </UiSection>
+
+      <UiSection title="模型变换">
+        <div v-if="store.instances.length > 0 && !store.selectedInstanceId" class="selection-note">
+          未选中模型：单击模型或实例选中，按住 Ctrl 单击可加选/减选
+        </div>
+        <UiJoinedAxisInput
+          label="位置 (mm)"
+          :axes="positionAxes"
+          :disabled="transformLocked"
+          @commit="commitPosition"
+        >
+          <template #label-extra>
+            <div class="position-coord-switch">
+              <UiSegmented
+                :model-value="positionCoordMode"
+                :options="positionCoordOptions"
+                :disabled="transformLocked"
+                aria-label="位置坐标系"
+                @update:model-value="setPositionCoordMode"
+              />
+            </div>
+          </template>
+        </UiJoinedAxisInput>
+        <UiJoinedAxisInput
+          label="旋转 (°)"
+          :axes="rotationAxes"
+          :active-key="store.activeRotateAxis"
+          :disabled="transformLocked"
+          @commit="(payload) => commitAxis(payload, store.setRotationDeg)"
+        />
+        <UiJoinedAxisInput
+          label="缩放 (%)"
+          :axes="scaleAxes"
+          :disabled="transformLocked"
+          @commit="(payload) => commitAxis(payload, store.setScaleAxisPct)"
+        >
+          <template #label-extra>
+            <UiButton
+              variant="toggle"
+              class="scale-lock-btn"
+              :active="store.scaleUniformLock"
+              :disabled="transformLocked"
+              :title="store.scaleUniformLock ? '等比缩放已锁定（点击解锁三轴独立拉伸）' : '三轴独立缩放（点击锁定等比）'"
+              aria-label="等比缩放锁定"
+              @click="store.toggleScaleUniformLock()"
+            >
+              <Lock v-if="store.scaleUniformLock" :size="10" />
+              <LockOpen v-else :size="10" />
+              <span>等比</span>
+            </UiButton>
+          </template>
+        </UiJoinedAxisInput>
       </UiSection>
 
       <UiSection title="打印缸尺寸">
@@ -844,6 +1055,13 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
   gap: 3px;
 }
 
+.plate-group-block,
+.plate-group-members {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
 .plate-model-row {
   min-width: 0;
   min-height: 28px;
@@ -855,6 +1073,33 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
+}
+
+.plate-group-row {
+  font-weight: 500;
+}
+
+.group-member-row {
+  padding-left: 26px;
+}
+
+.group-collapse-btn {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.group-collapse-btn:hover {
+  background: var(--bg-input);
+  color: var(--text-primary);
 }
 
 .plate-model-row:hover {
@@ -1023,6 +1268,15 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
   gap: 3px;
   font-size: var(--font-size-micro);
   line-height: 1;
+}
+
+.position-coord-switch {
+  flex: 0 0 88px;
+  width: 88px;
+}
+
+.position-coord-switch :deep(.ui-segmented) {
+  width: 100%;
 }
 
 .layer-range {

@@ -8,6 +8,7 @@ import {
   EyeOff,
   FlipVertical2,
   Focus,
+  Group,
   Layers3,
   MousePointer2,
   Move3d,
@@ -15,6 +16,7 @@ import {
   Rotate3d,
   Ruler,
   Undo2,
+  Ungroup,
   Upload,
   X,
 } from 'lucide-vue-next'
@@ -42,6 +44,7 @@ import { SelectionOverlay, type SelectionOverlayItem } from '../three/SelectionO
 import { SliceClipPreview } from '../three/SliceClipPreview'
 import type { CameraViewPreset, GizmoMode, Vec3 } from '../types/slicer'
 import { isTauriRuntime } from '../utils/tauriRuntime'
+import ModelContextMenu, { type ModelContextMenuAction } from './ModelContextMenu.vue'
 import { UiButton, UiSegmented } from './ui'
 import type { UiSegmentedOption } from './ui'
 
@@ -59,6 +62,15 @@ const wireframeEnabled = ref(false)
 const measureActive = ref(false)
 const measurePoints = ref<[Vec3 | null, Vec3 | null]>([null, null])
 const measureRaycaster = new THREE.Raycaster()
+const contextMenuRaycaster = new THREE.Raycaster()
+const modelContextMenu = ref<{ visible: boolean; x: number; y: number }>({
+  visible: false,
+  x: 0,
+  y: 0,
+})
+const viewportSize = ref({ width: 0, height: 0 })
+const CONTEXT_MENU_DRAG_TOLERANCE_PX = 4
+let contextMenuDown: { x: number; y: number; pointerId: number } | null = null
 
 const measureResult = computed(() => {
   const [a, b] = measurePoints.value
@@ -218,6 +230,154 @@ function hitSelectedInstanceBox(ndc: THREE.Vector2): THREE.Vector3 | null {
   return bestHit
 }
 
+function canOpenModelContextMenu(): boolean {
+  if (!store.uploadedModel || store.instances.length === 0) return false
+  if (store.slicingInProgress) return false
+  if (isPreviewSliceActive.value) return false
+  if (measureActive.value) return false
+  return true
+}
+
+function closeModelContextMenu() {
+  if (!modelContextMenu.value.visible) return
+  modelContextMenu.value = { ...modelContextMenu.value, visible: false }
+}
+
+function openModelContextMenuAt(clientX: number, clientY: number) {
+  const el = containerRef.value
+  if (!el) return
+  const rect =
+    typeof el.getBoundingClientRect === 'function'
+      ? el.getBoundingClientRect()
+      : { left: 0, top: 0, width: el.clientWidth, height: el.clientHeight }
+  viewportSize.value = { width: rect.width, height: rect.height }
+  modelContextMenu.value = {
+    visible: true,
+    x: clientX - rect.left,
+    y: clientY - rect.top,
+  }
+}
+
+function pickVisibleInstanceAt(ndc: THREE.Vector2): string | null {
+  if (!sceneMgr || !modelRig) return null
+  const targets: THREE.Object3D[] = []
+  const model = modelRig.getModelObject()
+  if (model) targets.push(model)
+  const extrasRoot = modelRig.getExtraInstancesRoot()
+  if (extrasRoot.children.length > 0) targets.push(extrasRoot)
+  if (targets.length === 0) return null
+
+  const isPickable = (obj: THREE.Object3D): boolean => {
+    let cur: THREE.Object3D | null = obj
+    while (cur) {
+      if (!cur.visible || cur.userData?.isOutline === true) return false
+      cur = cur.parent
+    }
+    return true
+  }
+
+  contextMenuRaycaster.setFromCamera(ndc, sceneMgr.camera)
+  const hits = contextMenuRaycaster
+    .intersectObjects(targets, true)
+    .filter((hit) => isPickable(hit.object))
+  if (hits.length === 0) return null
+
+  let hitId: string | null = null
+  let cur: THREE.Object3D | null = hits[0].object
+  while (cur) {
+    if (typeof cur.userData?.instanceId === 'string' && cur.userData.instanceId) {
+      hitId = cur.userData.instanceId
+      break
+    }
+    cur = cur.parent
+  }
+  const resolvedId = hitId ?? primaryRigInstanceId.value
+  if (!resolvedId) return null
+  if (!store.instances.some((inst) => inst.id === resolvedId)) return null
+  if (!store.isInstanceVisible(resolvedId)) return null
+  return resolvedId
+}
+
+function handleContextMenuPointerUp(e: PointerEvent) {
+  const down = contextMenuDown
+  contextMenuDown = null
+  if (!down || down.pointerId !== e.pointerId) return
+  if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > CONTEXT_MENU_DRAG_TOLERANCE_PX) {
+    return
+  }
+  if (!canOpenModelContextMenu()) return
+  const ndc = getPointerNdc(e)
+  if (!ndc) return
+  const hitId = pickVisibleInstanceAt(ndc)
+  if (!hitId) return
+  if (!store.selectedInstanceIds.includes(hitId)) {
+    store.selectInstance(hitId)
+  }
+  openModelContextMenuAt(e.clientX, e.clientY)
+}
+
+function onWindowPointerDown(e: PointerEvent) {
+  if (!modelContextMenu.value.visible) return
+  const target = e.target as HTMLElement | null
+  if (target && typeof target.closest === 'function' && target.closest('.model-context-menu')) {
+    return
+  }
+  closeModelContextMenu()
+}
+
+function onWindowWheel() {
+  closeModelContextMenu()
+}
+
+function onCanvasContextMenu(e: Event) {
+  e.preventDefault()
+}
+
+function onModelContextMenuAction(action: ModelContextMenuAction) {
+  closeModelContextMenu()
+  switch (action) {
+    case 'center':
+      store.centerXY()
+      break
+    case 'drop_to_bed':
+      store.dropToBed()
+      break
+    case 'lay_on_face':
+      if (store.selectedInstanceIds.length === 1) {
+        store.toggleLayOnFace()
+      }
+      break
+    case 'reset_transform':
+      store.resetTransform()
+      break
+    case 'mode_translate':
+      measureActive.value = false
+      clearMeasurePoints()
+      store.setGizmoMode('translate')
+      break
+    case 'mode_rotate':
+      measureActive.value = false
+      clearMeasurePoints()
+      store.setGizmoMode('rotate')
+      break
+    case 'group':
+      store.groupSelectedInstances()
+      break
+    case 'ungroup':
+      store.ungroupSelectedInstances()
+      break
+    case 'clone':
+      store.cloneSelectedInstance()
+      break
+    case 'hide':
+      store.hideSelectedInstances()
+      break
+    case 'delete':
+      store.removeSelectedInstances()
+      break
+  }
+}
+
 function onWindowPointerMove(e: PointerEvent) {
   updateLastPointerNdc(e)
   if (planeTranslateDragState && modelRig && sceneMgr) {
@@ -270,25 +430,50 @@ function onWindowPointerMove(e: PointerEvent) {
     rotateDragState.accumDeltaDeg,
     inSnapZone,
   )
-  const { normal } = getRotatePlaneBasis(axis)
-  const qTarget = new THREE.Quaternion()
-    .setFromAxisAngle(normal, THREE.MathUtils.degToRad(effectiveDeltaDeg))
-    .multiply(startQuat)
-    .normalize()
-  modelRig.gizmoProxy.quaternion.copy(qTarget)
-  modelRig.gizmoProxy.rotation.setFromQuaternion(qTarget, 'XYZ')
+  if (store.selectedInstanceIds.length > 1) {
+    store.syncGroupRotationFromGizmo(
+      axis.toLowerCase() as 'x' | 'y' | 'z',
+      effectiveDeltaDeg,
+    )
+    const primaryTr = store.transform
+    modelRig.gizmoProxy.position.set(
+      primaryTr.position_mm.x,
+      primaryTr.position_mm.y,
+      primaryTr.position_mm.z,
+    )
+    modelRig.gizmoProxy.rotation.set(
+      THREE.MathUtils.degToRad(primaryTr.rotation_deg.x),
+      THREE.MathUtils.degToRad(primaryTr.rotation_deg.y),
+      THREE.MathUtils.degToRad(primaryTr.rotation_deg.z),
+      'XYZ',
+    )
+    modelRig.syncFromGizmoProxy()
+  } else {
+    const { normal } = getRotatePlaneBasis(axis)
+    const qTarget = new THREE.Quaternion()
+      .setFromAxisAngle(normal, THREE.MathUtils.degToRad(effectiveDeltaDeg))
+      .multiply(startQuat)
+      .normalize()
+    modelRig.gizmoProxy.quaternion.copy(qTarget)
+    modelRig.gizmoProxy.rotation.setFromQuaternion(qTarget, 'XYZ')
 
-  const { position, rotationDeg } = modelRig.syncFromGizmoProxy()
-  store.syncTransformFromGizmo(
-    { x: position.x, y: position.y, z: position.z },
-    { x: rotationDeg.x, y: rotationDeg.y, z: rotationDeg.z },
-  )
+    const { position, rotationDeg } = modelRig.syncFromGizmoProxy()
+    store.syncTransformFromGizmo(
+      { x: position.x, y: position.y, z: position.z },
+      { x: rotationDeg.x, y: rotationDeg.y, z: rotationDeg.z },
+    )
+  }
   syncRotationDial(true, effectiveDeltaDeg, inSnapZone)
   updateRotateHudPosition(axis, effectiveDeltaDeg, inSnapZone)
   sceneMgr.requestRender()
 }
 
-function onWindowPointerUp() {
+function onWindowPointerUp(e: PointerEvent) {
+  if (e.button === 2) {
+    handleContextMenuPointerUp(e)
+    return
+  }
+  if (e.button !== 0) return
   if (planeTranslateDragState) {
     const wasMoved = planeTranslateDragState.moved
     planeTranslateDragState = null
@@ -353,6 +538,17 @@ let pointerDownPos: { x: number; y: number } | null = null
 const isPreviewSliceActive = computed(
   () => store.clipPreviewEnabled && store.hasCompletedSlice,
 )
+
+const contextMenuActiveTool = computed<
+  'translate' | 'rotate' | 'lay_on_face' | 'measure' | null
+>(() => {
+  if (measureActive.value) return 'measure'
+  if (store.layOnFaceActive) return 'lay_on_face'
+  if (store.gizmoMode === 'translate' || store.gizmoMode === 'rotate') {
+    return store.gizmoMode
+  }
+  return null
+})
 
 const sliceRasterSize = computed(() => {
   const job = store.sliceJob
@@ -421,6 +617,12 @@ const isRotateDialActive = computed(
 )
 
 function getActiveDialBoundsAndCenter() {
+  if (store.selectedInstanceIds.length > 1) {
+    const bounds = store.selectedGroupBounds
+    if (!bounds) return null
+    const center = store.selectedGroupCenter
+    return { bounds, center: new THREE.Vector3(center.x, center.y, center.z) }
+  }
   const id = store.selectedInstanceId
   const diag = store.instanceDiagnostics
   const bounds = (id ? diag.boundsMap.get(id) : undefined) ?? store.worldBounds
@@ -434,6 +636,13 @@ function getActiveDialBoundsAndCenter() {
 }
 
 function getActiveDialRadii(axis: RotateAxisName, bounds: { min: [number, number, number]; max: [number, number, number]; size: [number, number, number] }): DialRadii {
+  if (store.selectedInstanceIds.length > 1) {
+    return computeInvariantDialRadii(
+      bounds.size,
+      { x: 1, y: 1, z: 1 },
+      { x: 1, y: 1, z: 1 },
+    )
+  }
   const id = store.selectedInstanceId
   const inst = id ? store.instances.find((item) => item.id === id) : undefined
   const model = inst ? store.getModelById(inst.modelId) : store.uploadedModel
@@ -799,6 +1008,10 @@ function onViewportPointerMove(e: PointerEvent) {
 }
 
 function onViewportPointerDown(e: PointerEvent) {
+  if (e.button === 2) {
+    contextMenuDown = { x: e.clientX, y: e.clientY, pointerId: e.pointerId }
+    return
+  }
   if (e.button !== 0) return
   updateLastPointerNdc(e)
   if (
@@ -968,6 +1181,7 @@ function onViewportPointerUp(e: PointerEvent) {
 
 function onViewportPointerCancel() {
   pointerDownPos = null
+  contextMenuDown = null
   cancelGizmoDrag()
 }
 
@@ -983,8 +1197,19 @@ function handleKeyDown(e: KeyboardEvent) {
     return
   }
   if (e.ctrlKey || e.metaKey) {
-    if (e.altKey || !store.uploadedModel || store.slicingInProgress) return
     const lower = e.key.toLowerCase()
+    if (lower === 'g') {
+      e.preventDefault()
+      if (!store.slicingInProgress) {
+        if (e.shiftKey) {
+          if (store.canUngroupSelected) store.ungroupSelectedInstances()
+        } else if (store.canGroupSelected) {
+          store.groupSelectedInstances()
+        }
+      }
+      return
+    }
+    if (e.altKey || !store.uploadedModel || store.slicingInProgress) return
     if (lower === 'z' && !e.shiftKey) {
       e.preventDefault()
       store.undoTransform()
@@ -1101,11 +1326,13 @@ onMounted(() => {
   sceneMgr = new SceneManager(el)
   store.setMaxTextureSize(sceneMgr.renderer.capabilities.maxTextureSize)
   modelRig = new ModelRig(sceneMgr.scene)
+  viewportSize.value = { width: el.clientWidth, height: el.clientHeight }
   modelRig.setOutlineViewportSize(el.clientWidth || 1280, el.clientHeight || 720)
   if (typeof ResizeObserver !== 'undefined') {
     outlineResizeObserver = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect
       if (rect && modelRig) {
+        viewportSize.value = { width: rect.width, height: rect.height }
         modelRig.setOutlineViewportSize(rect.width, rect.height)
         sceneMgr?.requestRender()
       }
@@ -1168,9 +1395,12 @@ onMounted(() => {
   dom.addEventListener('pointermove', onViewportPointerMove)
   window.addEventListener('pointermove', onWindowPointerMove, true)
   window.addEventListener('pointerup', onWindowPointerUp, true)
+  window.addEventListener('pointerdown', onWindowPointerDown, true)
+  window.addEventListener('wheel', onWindowWheel, { passive: true })
   dom.addEventListener('pointerdown', onViewportPointerDown, true)
   dom.addEventListener('pointerup', onViewportPointerUp)
   dom.addEventListener('pointercancel', onViewportPointerCancel)
+  dom.addEventListener('contextmenu', onCanvasContextMenu)
   window.addEventListener('blur', onViewportPointerCancel)
   window.addEventListener('keydown', handleKeyDown)
 
@@ -1190,12 +1420,15 @@ onBeforeUnmount(() => {
   window.removeEventListener('blur', onViewportPointerCancel)
   window.removeEventListener('pointermove', onWindowPointerMove, true)
   window.removeEventListener('pointerup', onWindowPointerUp, true)
+  window.removeEventListener('pointerdown', onWindowPointerDown, true)
+  window.removeEventListener('wheel', onWindowWheel)
   if (sceneMgr) {
     const dom = sceneMgr.renderer.domElement
     dom.removeEventListener('pointermove', onViewportPointerMove)
     dom.removeEventListener('pointerdown', onViewportPointerDown, true)
     dom.removeEventListener('pointerup', onViewportPointerUp)
     dom.removeEventListener('pointercancel', onViewportPointerCancel)
+    dom.removeEventListener('contextmenu', onCanvasContextMenu)
   }
   outlineResizeObserver?.disconnect()
   outlineResizeObserver = null
@@ -1303,6 +1536,13 @@ watch(wireframeEnabled, (enabled) => {
   modelRig?.setWireframe(enabled)
   sceneMgr?.requestRender()
 })
+
+watch(
+  () => [store.slicingInProgress, isPreviewSliceActive.value, measureActive.value],
+  ([slicing, preview, measuring]) => {
+    if (slicing || preview || measuring) closeModelContextMenu()
+  },
+)
 
 watch(
   () => [
@@ -1426,6 +1666,26 @@ watch(
         @click="store.dropToBed()"
       >
         <ArrowDownToLine :size="16" />
+      </UiButton>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :disabled="!store.canGroupSelected || store.slicingInProgress"
+        title="组合 (Ctrl+G)"
+        aria-label="组合"
+        @click="store.groupSelectedInstances()"
+      >
+        <Group :size="16" />
+      </UiButton>
+      <UiButton
+        variant="icon"
+        class="hud-icon-btn"
+        :disabled="!store.canUngroupSelected || store.slicingInProgress"
+        title="拆分 (Ctrl+Shift+G)"
+        aria-label="拆分"
+        @click="store.ungroupSelectedInstances()"
+      >
+        <Ungroup :size="16" />
       </UiButton>
       <UiButton
         variant="icon"
@@ -1640,6 +1900,25 @@ watch(
         <X :size="13" />
       </button>
     </div>
+
+    <ModelContextMenu
+      :visible="modelContextMenu.visible"
+      :x="modelContextMenu.x"
+      :y="modelContextMenu.y"
+      :container-width="viewportSize.width"
+      :container-height="viewportSize.height"
+      :selected-count="store.selectedInstanceIds.length"
+      :can-lay-on-face="store.selectedInstanceIds.length === 1"
+      :can-group="store.canGroupSelected"
+      :can-ungroup="store.canUngroupSelected"
+      :can-delete="
+        store.selectedInstanceIds.length > 0 &&
+        store.selectedInstanceIds.length < store.instances.length
+      "
+      :active-tool="contextMenuActiveTool"
+      @action="onModelContextMenuAction"
+      @close="closeModelContextMenu"
+    />
   </div>
 </template>
 
