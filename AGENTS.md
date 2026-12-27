@@ -28,7 +28,7 @@
   - `src/styles/`：`tokens.css`（唯一视觉变量源）、`native-feel.css`
   - `src/api/client.ts`：HTTP 请求封装（Tauri 动态端口解析与浏览器 `/api` 代理兼容）
   - `src/stores/slicerStore.ts`：全局排版、切片任务快照、图层原子发布与共享 LRU 缓存调度
-  - `src/three/`：`SceneManager.ts`（按需渲染与打印盘舞台）、`ModelRig.ts`（含多实例共享几何）、`LayOnFaceOverlay.ts`、`SliceClipPreview.ts`、`MeasureTool.ts`（多实例表面点到点测量尺）
+  - `src/three/`：`SceneManager.ts`（按需渲染、打印盘舞台与低饱和工业平移 Gizmo 重涂）、`ModelRig.ts`（异构多模型模板缓存、共享几何与 `aOutlineNormal` `1.5px` 外轮廓描边）、`SelectionOverlay.ts`（`Z=0` 蓝色投影底框与 8 顶点 L 形角标）、`RotationDialOverlay.ts`（单轴 `5°` 分级刻度盘与旋转不变半径）、`LayOnFaceOverlay.ts`、`SliceClipPreview.ts`、`MeasureTool.ts`（多实例表面点到点测量尺）
   - `src/components/ui/`：6 个原子基础组件（`UiSection`、`UiJoinedAxisInput`、`UiNumberInput`、`UiSegmented`、`UiButton`、`UiTelemetryStrip`）及开发期 `UiShowcase.vue`
   - `src/components/`：`TopBar.vue`（40px 无边框标题栏）、`ParamPanel.vue`（Blender 扁平侧栏）、`Viewport3D.vue`、`LayerSlider.vue`、`StatusBar.vue`（24px 底栏）、`CommitNumberInput.vue`
   - `src/utils/`：`geometry.ts`、`slicing.ts`、`layerCache.ts`（1-bit filter-0 PNG 紧致 R8 解码与 30 层 / 512 MiB `SharedLayerLruCache`）、`numberInput.ts`、`tauriRuntime.ts`
@@ -86,6 +86,13 @@ npm run build
    - 共享图层 LRU 缓存受层数（30 层）与字节预算（512 MiB）双重限制；淘汰/切任务时必须调用 `image.close()`（统一覆盖 `Packed1BitLayer` 与 `ImageBitmap`）和 `texture.dispose()`；退出 3D 剖切预览时释放 GPU 纹理。
    - 后端壳体与填充滑动窗口缓存必须按字节对齐紧包围盒裁剪存储，受内存预算守卫（默认 `1 GiB`）与分批取消信号约束，严禁常驻全画布未压缩掩码。
    - 异步请求（切片提交、轮询、GLB 载入、切层、导出）必须带请求代次/取消控制与快照隔离，防止迟到响应复活已取消任务或覆盖用户新编辑。
+5. **V4.0 工艺校验与 3D 交互红线**：
+   - **壳体厚度校验**：`wall_thickness_mm` / `top_thickness_mm` / `bottom_thickness_mm` 均允许 `0`，但 `top_thickness_mm > 0` 或 `bottom_thickness_mm > 0` **必须是层厚（`layer_height_um / 1000`）的整数倍**（浮点容差 `1e-6`），前后端双重拦截。
+   - **Undo / Redo 范围**：侧栏全部数值/参数修改**不入撤销栈**；仅 3D 视口直接操作（平移/旋转/选底面/居中/贴底/重置）与多模型同盘实例操作（追加模型/复制/阵列/排盘/删除）入栈；实例显隐眼睛开关为纯视口态、不标脏不入栈。
+   - **异构多模型同盘与选中联动**：导入新模型默认**追加到当前打印盘**（显式「替换当前盘面模型」才清空）；左侧栏顶部为 `盘面模型 (N)` 大纲（文件名 + `STEP/STL` 微标 + 显隐眼睛），顶栏同步 `盘面 · N 个模型`；支持单击切换、空白/`Esc` 取消选中、`Ctrl/Cmd`+点击多选。
+   - **旋转模式（`R`）与平移模式（`G`）交互**：
+     - 旋转模式不挂载 `TransformControls` 原生 RGB 三轴环，完全由 `RotationDialOverlay` 单轴 `5°` 刻度盘驱动（旋转不变半径、盘内 `5°` 吸附 / 盘外自由旋转、旋转按钮正下方 `X/Y/Z` 切换条 + `X/Y/Z` 快捷键）；进入旋转态临时隐藏 `SelectionOverlay` 的底面蓝框与 8 角标，只留模型 `1.5px` 外轮廓蓝边。
+     - 平移模式保留低饱和工业重涂的三轴箭头（悬停切 `--accent-primary`），并支持直接按住选中模型 3D 包围盒/底框做锁定当前 `Z` 的水平 `XY` 自由平移（多选同步移动）；直接拖拽在捕获阶段拦截 `pointerdown` 防止 `OrbitControls` 抢事件，且 `updateGizmoState()` 严禁在直接拖拽期间误调 `cancelGizmoDrag()`。
 
 ### UI 设计系统与组件复用铁律
 - **严禁硬编码样式**：所有前端组件禁止手写 `#hex`/`rgba()` 颜色或裸 `border-radius`，必须引用 `frontend/src/styles/tokens.css` 中的 CSS 变量。
