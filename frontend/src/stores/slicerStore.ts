@@ -59,6 +59,7 @@ import {
   matchBuildVolumePresetId,
   persistBuildVolume,
   SINTERING_IDENTITY,
+  validateShellLayerMultiples,
 } from '../utils/slicing'
 
 const MAX_UPLOAD_BYTES = 200 * 1024 * 1024
@@ -90,6 +91,7 @@ export const useSlicerStore = defineStore('slicer', () => {
   // Workbench & UI mode
   const clipPreviewEnabled = ref(false)
   const gizmoMode = ref<GizmoMode>('view')
+  const activeRotateAxis = ref<'x' | 'y' | 'z' | null>(null)
   const layOnFaceActive = ref(false)
   const sidebarCollapsed = ref(false)
   const externalDragOver = ref(false)
@@ -98,10 +100,41 @@ export const useSlicerStore = defineStore('slicer', () => {
   const buildVolume = reactive<Vec3>(loadPersistedBuildVolume())
   const selectedPresetId = computed(() => matchBuildVolumePresetId(buildVolume))
 
-  // Model state
+  // Model registry (supports heterogeneous multi-model nesting on one plate)
+  const modelsById = ref<Record<string, UploadedModel>>({})
+  const meshVerticesByModelId = shallowRef<Record<string, Float32Array>>({})
+  // Active model view (mirrors the currently selected instance's model)
   const uploadedModel = ref<UploadedModel | null>(null)
   const meshVertices = shallowRef<Float32Array | null>(null)
   const loadRevision = ref(0)
+
+  function getModelById(modelId: string | null | undefined): UploadedModel | null {
+    if (!modelId) return null
+    return (
+      modelsById.value[modelId] ??
+      (uploadedModel.value?.model_id === modelId ? uploadedModel.value : null)
+    )
+  }
+
+  function getVerticesByModelId(modelId: string | null | undefined): Float32Array | null {
+    if (!modelId) return null
+    return (
+      meshVerticesByModelId.value[modelId] ??
+      (uploadedModel.value?.model_id === modelId ? meshVertices.value : null)
+    )
+  }
+
+  function getRawBoundsForModel(modelId: string | null | undefined): BoundsMM | null {
+    const model = getModelById(modelId)
+    if (!model) return null
+    return rawExtentsToBounds(model.raw_extents_mm)
+  }
+
+  function syncActiveModelFromId(modelId: string | null | undefined) {
+    const nextModel = getModelById(modelId)
+    uploadedModel.value = nextModel
+    meshVertices.value = nextModel ? getVerticesByModelId(nextModel.model_id) : null
+  }
   const uploadState = reactive({
     uploading: false,
     progressPct: 0,
@@ -122,11 +155,13 @@ export const useSlicerStore = defineStore('slicer', () => {
   interface SceneHistorySnapshot {
     instances: PlateInstance[]
     selectedInstanceId: string | null
+    selectedInstanceIds: string[]
   }
   const gizmoSnapshot = shallowRef<SceneHistorySnapshot | null>(null)
   const MAX_HISTORY = 50
   const instances = ref<PlateInstance[]>([])
   const selectedInstanceId = ref<string | null>(null)
+  const selectedInstanceIds = ref<string[]>([])
   const minClearanceMm = ref(2.0)
   let nextInstanceSeq = 1
   const undoStack = ref<SceneHistorySnapshot[]>([])
@@ -258,10 +293,12 @@ export const useSlicerStore = defineStore('slicer', () => {
     const entries: Array<{ id: string; bounds: BoundsMM }> = []
     for (const inst of list) {
       const tr = inst.id === selectedInstanceId.value ? transform : inst.transform
+      const instVerts = getVerticesByModelId(inst.modelId)
+      const instRawBounds = getRawBoundsForModel(inst.modelId) ?? rb
       const b =
-        meshVertices.value && meshVertices.value.length >= 3
-          ? computeTransformedBoundsFromVertices(meshVertices.value, tr)
-          : computeTransformedBoundsFromBox(rb, tr)
+        instVerts && instVerts.length >= 3
+          ? computeTransformedBoundsFromVertices(instVerts, tr)
+          : computeTransformedBoundsFromBox(instRawBounds, tr)
       boundsMap.set(inst.id, b)
       entries.push({ id: inst.id, bounds: b })
       const val = validateBoundsAgainstBuildVolume(b, buildVolume)
@@ -317,6 +354,9 @@ export const useSlicerStore = defineStore('slicer', () => {
       Boolean(serverOutOfBoundsError.value),
   )
 
+  const shellThicknessErrors = computed(() => validateShellLayerMultiples(sliceParams))
+  const shellThicknessBlocked = computed(() => shellThicknessErrors.value.length > 0)
+
   const sliceEstimates = computed(() =>
     computeSliceEstimates(
       buildVolume,
@@ -336,29 +376,46 @@ export const useSlicerStore = defineStore('slicer', () => {
   )
 
   const previewSnapshot = computed(() =>
-    clipPreviewEnabled.value &&
-    sliceSnapshot.value?.model_id === uploadedModel.value?.model_id
+    clipPreviewEnabled.value && sliceSnapshot.value !== null && hasCompletedSlice.value
       ? sliceSnapshot.value
       : null,
   )
   const viewBedSize = computed(() => previewSnapshot.value?.bed_size_mm ?? buildVolume)
-  const viewTransform = computed(
+  const viewPrimaryModelId = computed(
     () =>
-      previewSnapshot.value?.items?.[0]?.transform ??
-      previewSnapshot.value?.transform ??
-      transform,
+      previewSnapshot.value?.items?.[0]?.model_id ??
+      previewSnapshot.value?.model_id ??
+      (selectedInstanceId.value
+        ? uploadedModel.value?.model_id
+        : instances.value[0]?.modelId) ??
+      uploadedModel.value?.model_id ??
+      null,
   )
+  const viewTransform = computed(() => {
+    if (previewSnapshot.value) {
+      return (
+        previewSnapshot.value.items?.[0]?.transform ??
+        previewSnapshot.value.transform ??
+        transform
+      )
+    }
+    if (selectedInstanceId.value) return transform
+    return instances.value[0]?.transform ?? transform
+  })
   const viewExtraInstances = computed(() => {
     if (previewSnapshot.value) {
       return (previewSnapshot.value.items ?? []).slice(1).map((item, idx) => ({
         id: `preview_inst_${idx + 1}`,
+        modelId: item.model_id,
         transform: item.transform,
       }))
     }
+    const primaryId = selectedInstanceId.value ?? instances.value[0]?.id ?? null
     return instances.value
-      .filter((inst) => inst.id !== selectedInstanceId.value)
+      .filter((inst) => inst.id !== primaryId)
       .map((inst) => ({
         id: inst.id,
+        modelId: inst.modelId,
         transform: inst.transform,
       }))
   })
@@ -373,7 +430,10 @@ export const useSlicerStore = defineStore('slicer', () => {
   const canStartSlice = computed(() => {
     if (!uploadedModel.value || !meshVertices.value?.length || gizmoSnapshot.value) return false
     if (uploadState.uploading || slicingInProgress.value) return false
-    if (boundsBlocked.value) return false
+    if (boundsBlocked.value || shellThicknessBlocked.value) return false
+    for (const inst of instances.value) {
+      if (!getVerticesByModelId(inst.modelId)?.length) return false
+    }
     return true
   })
 
@@ -757,6 +817,13 @@ export const useSlicerStore = defineStore('slicer', () => {
     layOnFaceActive.value = false
     setClipPreviewEnabled(false)
     gizmoMode.value = mode
+    if (mode !== 'rotate') {
+      activeRotateAxis.value = null
+    }
+  }
+
+  function setActiveRotateAxis(axis: 'x' | 'y' | 'z' | null) {
+    activeRotateAxis.value = axis
   }
 
   function toggleLayOnFace(force?: boolean) {
@@ -796,9 +863,30 @@ export const useSlicerStore = defineStore('slicer', () => {
         label: '#1',
         modelId: uploadedModel.value.model_id,
         transform: cloneTransform(),
+        visible: true,
       },
     ]
     selectedInstanceId.value = id
+    selectedInstanceIds.value = [id]
+  }
+
+  function isInstanceSelected(id: string): boolean {
+    return selectedInstanceIds.value.includes(id)
+  }
+
+  function isInstanceVisible(id: string): boolean {
+    const inst = instances.value.find((item) => item.id === id)
+    return inst ? inst.visible !== false : true
+  }
+
+  function toggleInstanceVisibility(id: string) {
+    const inst = instances.value.find((item) => item.id === id)
+    if (!inst) return
+    const nextVisible = inst.visible === false
+    inst.visible = nextVisible
+    if (!nextVisible && selectedInstanceId.value === id) {
+      layOnFaceActive.value = false
+    }
   }
 
   function syncSelectedInstanceFromTransform() {
@@ -817,8 +905,10 @@ export const useSlicerStore = defineStore('slicer', () => {
         label: inst.label,
         modelId: inst.modelId,
         transform: cloneTransformOf(inst.transform),
+        visible: inst.visible !== false,
       })),
       selectedInstanceId: selectedInstanceId.value,
+      selectedInstanceIds: [...selectedInstanceIds.value],
     }
   }
 
@@ -828,16 +918,35 @@ export const useSlicerStore = defineStore('slicer', () => {
       label: inst.label,
       modelId: inst.modelId,
       transform: cloneTransformOf(inst.transform),
+      visible: inst.visible !== false,
     }))
-    const fallback = instances.value[0]?.id ?? null
-    selectedInstanceId.value =
+    const validIds = new Set(instances.value.map((inst) => inst.id))
+    const rawIds =
+      snap.selectedInstanceIds !== undefined
+        ? snap.selectedInstanceIds
+        : snap.selectedInstanceId
+          ? [snap.selectedInstanceId]
+          : []
+    const nextIds = rawIds.filter((id) => validIds.has(id))
+    selectedInstanceIds.value = nextIds
+    if (
       snap.selectedInstanceId &&
-      instances.value.some((inst) => inst.id === snap.selectedInstanceId)
-        ? snap.selectedInstanceId
-        : fallback
+      validIds.has(snap.selectedInstanceId) &&
+      nextIds.includes(snap.selectedInstanceId)
+    ) {
+      selectedInstanceId.value = snap.selectedInstanceId
+    } else {
+      selectedInstanceId.value = nextIds.length > 0 ? nextIds[nextIds.length - 1] : null
+    }
     const active = instances.value.find((inst) => inst.id === selectedInstanceId.value)
     if (active) {
+      syncActiveModelFromId(active.modelId)
       applyTransformSnapshot(active.transform)
+    } else {
+      layOnFaceActive.value = false
+      if (instances.value[0]) {
+        syncActiveModelFromId(instances.value[0].modelId)
+      }
     }
   }
 
@@ -895,23 +1004,79 @@ export const useSlicerStore = defineStore('slicer', () => {
     if (clipPreviewEnabled.value) {
       setClipPreviewEnabled(false)
     }
-    if (id === selectedInstanceId.value) return
+    if (
+      id === selectedInstanceId.value &&
+      selectedInstanceIds.value.length === 1 &&
+      selectedInstanceIds.value[0] === id
+    ) {
+      return
+    }
     syncSelectedInstanceFromTransform()
     const target = instances.value.find((inst) => inst.id === id)
     if (!target) return
     selectedInstanceId.value = id
+    selectedInstanceIds.value = [id]
+    syncActiveModelFromId(target.modelId)
     applyTransformSnapshot(target.transform)
   }
 
-  function cloneSelectedInstance(gapMm = 3.0) {
-    if (!uploadedModel.value || !rawBounds.value || slicingInProgress.value) return
-    ensurePrimaryInstance()
+  function toggleSelectInstance(id: string) {
+    if (slicingInProgress.value) return
+    if (clipPreviewEnabled.value) {
+      setClipPreviewEnabled(false)
+    }
+    const target = instances.value.find((inst) => inst.id === id)
+    if (!target) return
     syncSelectedInstanceFromTransform()
-    const active = instances.value.find((inst) => inst.id === selectedInstanceId.value)
-    if (!active) return
-    const before = captureSceneSnapshot()
-    const baseTr = cloneTransformOf(active.transform)
-    const rsBounds = computeRotatedScaledBounds(baseTr, meshVertices.value, rawBounds.value)
+
+    const idx = selectedInstanceIds.value.indexOf(id)
+    if (idx !== -1) {
+      const nextIds = selectedInstanceIds.value.filter((entry) => entry !== id)
+      selectedInstanceIds.value = nextIds
+      if (selectedInstanceId.value === id) {
+        const nextPrimary = nextIds.length > 0 ? nextIds[nextIds.length - 1] : null
+        selectedInstanceId.value = nextPrimary
+        if (nextPrimary) {
+          const nextInst = instances.value.find((inst) => inst.id === nextPrimary)
+          if (nextInst) {
+            syncActiveModelFromId(nextInst.modelId)
+            applyTransformSnapshot(nextInst.transform)
+          }
+        } else {
+          layOnFaceActive.value = false
+          if (instances.value[0]) {
+            syncActiveModelFromId(instances.value[0].modelId)
+          }
+        }
+      }
+      return
+    }
+
+    selectedInstanceIds.value = [...selectedInstanceIds.value, id]
+    selectedInstanceId.value = id
+    syncActiveModelFromId(target.modelId)
+    applyTransformSnapshot(target.transform)
+  }
+
+  function clearSelection() {
+    if (slicingInProgress.value) return
+    if (selectedInstanceIds.value.length === 0 && selectedInstanceId.value === null) return
+    syncSelectedInstanceFromTransform()
+    selectedInstanceIds.value = []
+    selectedInstanceId.value = null
+    activeRotateAxis.value = null
+    layOnFaceActive.value = false
+    if (instances.value[0]) {
+      syncActiveModelFromId(instances.value[0].modelId)
+    }
+  }
+
+  function findFreePlacementForModel(
+    baseTr: ModelTransform,
+    rsBounds: BoundsMM,
+    gapMm = 3.0,
+    preferredAnchorMin?: [number, number, number],
+  ): ModelTransform {
     const sizeX = rsBounds.max[0] - rsBounds.min[0]
     const sizeY = rsBounds.max[1] - rsBounds.min[1]
     const sizeZ = rsBounds.max[2] - rsBounds.min[2]
@@ -922,14 +1087,13 @@ export const useSlicerStore = defineStore('slicer', () => {
 
     const existingBounds = instances.value.map((inst) => {
       const tr = inst.id === selectedInstanceId.value ? transform : inst.transform
-      return meshVertices.value && meshVertices.value.length >= 3
-        ? computeTransformedBoundsFromVertices(meshVertices.value, tr)
-        : computeTransformedBoundsFromBox(rawBounds.value!, tr)
+      const verts = getVerticesByModelId(inst.modelId)
+      const rb = getRawBoundsForModel(inst.modelId) ?? rsBounds
+      return verts && verts.length >= 3
+        ? computeTransformedBoundsFromVertices(verts, tr)
+        : computeTransformedBoundsFromBox(rb, tr)
     })
 
-    const activeMinX = rsBounds.min[0] + baseTr.position_mm.x
-    const activeMinY = rsBounds.min[1] + baseTr.position_mm.y
-    const activeMinZ = rsBounds.min[2] + baseTr.position_mm.z
     const marginX = sizeX + 2 * gap <= buildVolume.x ? gap : Math.max(0, (buildVolume.x - sizeX) / 2)
     const marginY = sizeY + 2 * gap <= buildVolume.y ? gap : Math.max(0, (buildVolume.y - sizeY) / 2)
 
@@ -955,54 +1119,85 @@ export const useSlicerStore = defineStore('slicer', () => {
       return true
     }
 
-    const clonedTr = cloneTransformOf(baseTr)
-    // Default fallback: one X-step to the right of active instance.
-    clonedTr.position_mm.x = roundTo(baseTr.position_mm.x + stepX, 3)
-
     const makeCandidate = (minX: number, minY: number, minZ: number): BoundsMM => ({
       min: [minX, minY, minZ],
       max: [minX + sizeX, minY + sizeY, minZ + sizeZ],
       size: [sizeX, sizeY, sizeZ],
     })
 
-    let found = false
-    // 1. Try stepping along +X / +Y from the active instance first.
-    const directCandidates: Array<[number, number, number]> = [
-      [activeMinX + stepX, activeMinY, activeMinZ],
-      [activeMinX, activeMinY + stepY, activeMinZ],
-      [marginX, activeMinY + stepY, activeMinZ],
-    ]
+    const placed = cloneTransformOf(baseTr)
+    const anchorMinX = preferredAnchorMin ? preferredAnchorMin[0] : rsBounds.min[0] + baseTr.position_mm.x
+    const anchorMinY = preferredAnchorMin ? preferredAnchorMin[1] : rsBounds.min[1] + baseTr.position_mm.y
+    const anchorMinZ = preferredAnchorMin ? preferredAnchorMin[2] : rsBounds.min[2] + baseTr.position_mm.z
+
+    // Default fallback: one X-step to the right of anchor.
+    placed.position_mm.x = roundTo(anchorMinX + stepX - rsBounds.min[0], 3)
+    placed.position_mm.y = roundTo(anchorMinY - rsBounds.min[1], 3)
+    placed.position_mm.z = roundTo(anchorMinZ - rsBounds.min[2], 3)
+
+    // 1. Try centered position first when adding a new model, or nearby steps around anchor.
+    const centeredMinX = (buildVolume.x - sizeX) / 2
+    const centeredMinY = (buildVolume.y - sizeY) / 2
+    const directCandidates: Array<[number, number, number]> = preferredAnchorMin
+      ? [
+          [anchorMinX + stepX, anchorMinY, anchorMinZ],
+          [anchorMinX, anchorMinY + stepY, anchorMinZ],
+          [marginX, anchorMinY + stepY, anchorMinZ],
+        ]
+      : [
+          [centeredMinX, centeredMinY, 0],
+          [marginX, marginY, 0],
+        ]
     for (const [cx, cy, cz] of directCandidates) {
       if (isFree(makeCandidate(cx, cy, cz))) {
-        clonedTr.position_mm.x = roundTo(cx - rsBounds.min[0], 3)
-        clonedTr.position_mm.y = roundTo(cy - rsBounds.min[1], 3)
-        clonedTr.position_mm.z = roundTo(cz - rsBounds.min[2], 3)
-        found = true
-        break
+        placed.position_mm.x = roundTo(cx - rsBounds.min[0], 3)
+        placed.position_mm.y = roundTo(cy - rsBounds.min[1], 3)
+        placed.position_mm.z = roundTo(cz - rsBounds.min[2], 3)
+        return placed
       }
     }
 
     // 2. Otherwise scan grid slots across X/Y/Z within build volume.
-    if (!found && stepX > 1e-3 && stepY > 1e-3 && stepZ > 1e-3) {
+    if (stepX > 1e-3 && stepY > 1e-3 && stepZ > 1e-3) {
       const maxCols = Math.max(1, Math.floor((buildVolume.x - marginX + gap) / stepX))
       const maxRows = Math.max(1, Math.floor((buildVolume.y - marginY + gap) / stepY))
       const maxLayers = Math.max(1, Math.floor((buildVolume.z + gap) / stepZ))
-      outer: for (let lz = 0; lz < maxLayers; lz++) {
+      for (let lz = 0; lz < maxLayers; lz++) {
         const cz = lz * stepZ
         for (let ry = 0; ry < maxRows; ry++) {
           const cy = marginY + ry * stepY
           for (let cx = 0; cx < maxCols; cx++) {
             const cminX = marginX + cx * stepX
             if (isFree(makeCandidate(cminX, cy, cz))) {
-              clonedTr.position_mm.x = roundTo(cminX - rsBounds.min[0], 3)
-              clonedTr.position_mm.y = roundTo(cy - rsBounds.min[1], 3)
-              clonedTr.position_mm.z = roundTo(cz - rsBounds.min[2], 3)
-              break outer
+              placed.position_mm.x = roundTo(cminX - rsBounds.min[0], 3)
+              placed.position_mm.y = roundTo(cy - rsBounds.min[1], 3)
+              placed.position_mm.z = roundTo(cz - rsBounds.min[2], 3)
+              return placed
             }
           }
         }
       }
     }
+
+    return placed
+  }
+
+  function cloneSelectedInstance(gapMm = 3.0) {
+    if (!uploadedModel.value || !rawBounds.value || slicingInProgress.value) return
+    ensurePrimaryInstance()
+    syncSelectedInstanceFromTransform()
+    const active = instances.value.find((inst) => inst.id === selectedInstanceId.value)
+    if (!active) return
+    const before = captureSceneSnapshot()
+    const baseTr = cloneTransformOf(active.transform)
+    const activeVerts = getVerticesByModelId(active.modelId)
+    const activeRawBounds = getRawBoundsForModel(active.modelId) ?? rawBounds.value
+    const rsBounds = computeRotatedScaledBounds(baseTr, activeVerts, activeRawBounds)
+    const clonedTr = findFreePlacementForModel(baseTr, rsBounds, gapMm, [
+      rsBounds.min[0] + baseTr.position_mm.x,
+      rsBounds.min[1] + baseTr.position_mm.y,
+      rsBounds.min[2] + baseTr.position_mm.z,
+    ])
 
     const newId = `inst_${nextInstanceSeq++}`
     instances.value.push({
@@ -1010,8 +1205,10 @@ export const useSlicerStore = defineStore('slicer', () => {
       label: `#${instances.value.length + 1}`,
       modelId: active.modelId,
       transform: clonedTr,
+      visible: true,
     })
     selectedInstanceId.value = newId
+    selectedInstanceIds.value = [newId]
     applyTransformSnapshot(clonedTr)
     recordHistory(before)
     markSliceDirty()
@@ -1055,12 +1252,14 @@ export const useSlicerStore = defineStore('slicer', () => {
             label: `#${nextList.length + 1}`,
             modelId: active.modelId,
             transform: itemTr,
+            visible: true,
           })
         }
       }
     }
     instances.value = nextList
     selectedInstanceId.value = nextList[0].id
+    selectedInstanceIds.value = [nextList[0].id]
     applyTransformSnapshot(nextList[0].transform)
     recordHistory(before)
     markSliceDirty()
@@ -1075,11 +1274,50 @@ export const useSlicerStore = defineStore('slicer', () => {
     instances.value.forEach((inst, i) => {
       inst.label = `#${i + 1}`
     })
+    const remainingIds = selectedInstanceIds.value.filter((entry) => entry !== id)
     if (selectedInstanceId.value === id) {
-      const next = instances.value[Math.min(idx, instances.value.length - 1)]
-      selectedInstanceId.value = next.id
-      applyTransformSnapshot(next.transform)
+      if (remainingIds.length > 0) {
+        const nextPrimary = remainingIds[remainingIds.length - 1]
+        const next = instances.value.find((inst) => inst.id === nextPrimary)
+        selectedInstanceIds.value = remainingIds
+        if (next) {
+          selectedInstanceId.value = next.id
+          syncActiveModelFromId(next.modelId)
+          applyTransformSnapshot(next.transform)
+        }
+      } else {
+        const next = instances.value[Math.min(idx, instances.value.length - 1)]
+        selectedInstanceId.value = next.id
+        selectedInstanceIds.value = [next.id]
+        syncActiveModelFromId(next.modelId)
+        applyTransformSnapshot(next.transform)
+      }
+    } else {
+      selectedInstanceIds.value = remainingIds
     }
+    recordHistory(before)
+    markSliceDirty()
+  }
+
+  function removeSelectedInstances() {
+    if (slicingInProgress.value) return
+    if (
+      selectedInstanceIds.value.length === 0 ||
+      selectedInstanceIds.value.length >= instances.value.length
+    ) {
+      return
+    }
+    const before = captureSceneSnapshot()
+    const removeSet = new Set(selectedInstanceIds.value)
+    instances.value = instances.value.filter((inst) => !removeSet.has(inst.id))
+    instances.value.forEach((inst, i) => {
+      inst.label = `#${i + 1}`
+    })
+    const next = instances.value[0]
+    selectedInstanceId.value = next.id
+    selectedInstanceIds.value = [next.id]
+    syncActiveModelFromId(next.modelId)
+    applyTransformSnapshot(next.transform)
     recordHistory(before)
     markSliceDirty()
   }
@@ -1094,8 +1332,8 @@ export const useSlicerStore = defineStore('slicer', () => {
     const gap = Math.max(0, gapMm)
     const firstBounds = computeRotatedScaledBounds(
       instances.value[0].transform,
-      meshVertices.value,
-      rawBounds.value,
+      getVerticesByModelId(instances.value[0].modelId),
+      getRawBoundsForModel(instances.value[0].modelId) ?? rawBounds.value,
     )
     const firstSx = firstBounds.max[0] - firstBounds.min[0]
     const firstSy = firstBounds.max[1] - firstBounds.min[1]
@@ -1108,7 +1346,11 @@ export const useSlicerStore = defineStore('slicer', () => {
     let layerHeight = 0
 
     for (const inst of instances.value) {
-      const rb = computeRotatedScaledBounds(inst.transform, meshVertices.value, rawBounds.value)
+      const rb = computeRotatedScaledBounds(
+        inst.transform,
+        getVerticesByModelId(inst.modelId),
+        getRawBoundsForModel(inst.modelId) ?? rawBounds.value,
+      )
       const sx = rb.max[0] - rb.min[0]
       const sy = rb.max[1] - rb.min[1]
       const sz = rb.max[2] - rb.min[2]
@@ -1145,17 +1387,22 @@ export const useSlicerStore = defineStore('slicer', () => {
   }
 
   const processAnalytics = computed(() => {
-    const rawVolMm3 = uploadedModel.value?.volume_mm3 ?? 0
-    const rawVolumeCm3 = rawVolMm3 / 1000
+    const activeRawVolMm3 = uploadedModel.value?.volume_mm3 ?? 0
+    const rawVolumeCm3 = activeRawVolMm3 / 1000
     let greenVolumeCm3 = 0
     let sinteredMassG = 0
+    let volumeApproximate = Boolean(uploadedModel.value && !uploadedModel.value.is_watertight)
     if (instances.value.length > 0) {
+      volumeApproximate = false
       for (const inst of instances.value) {
+        const instModel = getModelById(inst.modelId)
+        if (instModel && !instModel.is_watertight) volumeApproximate = true
+        const instVolMm3 = instModel?.volume_mm3 ?? activeRawVolMm3
         const tr = inst.id === selectedInstanceId.value ? transform : inst.transform
         const sf = tr.scale.x * tr.scale.y * tr.scale.z
         const kf = tr.shrinkage.x * tr.shrinkage.y * tr.shrinkage.z
-        greenVolumeCm3 += rawVolumeCm3 * sf * kf
-        sinteredMassG += rawVolumeCm3 * sf * powderDensityGCm3.value
+        greenVolumeCm3 += (instVolMm3 / 1000) * sf * kf
+        sinteredMassG += (instVolMm3 / 1000) * sf * powderDensityGCm3.value
       }
     } else {
       const scaleFactor = transform.scale.x * transform.scale.y * transform.scale.z
@@ -1200,7 +1447,7 @@ export const useSlicerStore = defineStore('slicer', () => {
       jettedVolumeCm3,
       estimatedBinderMl,
       hasSliceStats: layers.length > 0,
-      volumeApproximate: Boolean(uploadedModel.value && !uploadedModel.value.is_watertight),
+      volumeApproximate,
     }
   })
 
@@ -1415,7 +1662,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     const active = snap.instances.find((inst) => inst.id === snap.selectedInstanceId)
     if (!active) return false
     const t = active.transform
-    return (
+    if (
       t.position_mm.x !== transform.position_mm.x ||
       t.position_mm.y !== transform.position_mm.y ||
       t.position_mm.z !== transform.position_mm.z ||
@@ -1425,20 +1672,69 @@ export const useSlicerStore = defineStore('slicer', () => {
       t.scale.x !== transform.scale.x ||
       t.scale.y !== transform.scale.y ||
       t.scale.z !== transform.scale.z
-    )
+    ) {
+      return true
+    }
+    for (const prevInst of snap.instances) {
+      const curInst = instances.value.find((inst) => inst.id === prevInst.id)
+      if (!curInst) continue
+      const p = prevInst.transform.position_mm
+      const c = curInst.transform.position_mm
+      if (p.x !== c.x || p.y !== c.y || p.z !== c.z) return true
+    }
+    return false
   }
 
   /**
    * Live sync during gizmo drag (objectChange): updates position/rotation only, never drops to bed.
+   * When multiple instances are selected, translates all other selected instances by the same delta.
    */
   function syncTransformFromGizmo(nextPos: Vec3, nextRotDeg: Vec3) {
+    const prevX = transform.position_mm.x
+    const prevY = transform.position_mm.y
+    const prevZ = transform.position_mm.z
+    const rx = roundTo(nextPos.x, 3)
+    const ry = roundTo(nextPos.y, 3)
+    const rz = roundTo(nextPos.z, 3)
+
     transform.rotation_deg.x = roundTo(nextRotDeg.x, 2)
     transform.rotation_deg.y = roundTo(nextRotDeg.y, 2)
     transform.rotation_deg.z = roundTo(nextRotDeg.z, 2)
-    transform.position_mm.x = roundTo(nextPos.x, 3)
-    transform.position_mm.y = roundTo(nextPos.y, 3)
-    transform.position_mm.z = roundTo(nextPos.z, 3)
+    transform.position_mm.x = rx
+    transform.position_mm.y = ry
+    transform.position_mm.z = rz
     syncSelectedInstanceFromTransform()
+
+    if (selectedInstanceIds.value.length > 1) {
+      const selectedSet = new Set(selectedInstanceIds.value)
+      const snap = gizmoSnapshot.value
+      const snapPrimary = snap?.instances.find((inst) => inst.id === selectedInstanceId.value)
+      if (snap && snapPrimary) {
+        const totalDx = rx - snapPrimary.transform.position_mm.x
+        const totalDy = ry - snapPrimary.transform.position_mm.y
+        const totalDz = rz - snapPrimary.transform.position_mm.z
+        for (const inst of instances.value) {
+          if (inst.id === selectedInstanceId.value || !selectedSet.has(inst.id)) continue
+          const orig = snap.instances.find((entry) => entry.id === inst.id)
+          if (!orig) continue
+          inst.transform.position_mm.x = roundTo(orig.transform.position_mm.x + totalDx, 3)
+          inst.transform.position_mm.y = roundTo(orig.transform.position_mm.y + totalDy, 3)
+          inst.transform.position_mm.z = roundTo(orig.transform.position_mm.z + totalDz, 3)
+        }
+      } else {
+        const dx = rx - prevX
+        const dy = ry - prevY
+        const dz = rz - prevZ
+        if (dx !== 0 || dy !== 0 || dz !== 0) {
+          for (const inst of instances.value) {
+            if (inst.id === selectedInstanceId.value || !selectedSet.has(inst.id)) continue
+            inst.transform.position_mm.x = roundTo(inst.transform.position_mm.x + dx, 3)
+            inst.transform.position_mm.y = roundTo(inst.transform.position_mm.y + dy, 3)
+            inst.transform.position_mm.z = roundTo(inst.transform.position_mm.z + dz, 3)
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -1446,6 +1742,7 @@ export const useSlicerStore = defineStore('slicer', () => {
    * restores pre-drag snapshot without dropping to bed or marking dirty.
    */
   function cancelGizmoTransform() {
+    activeRotateAxis.value = null
     const snap = gizmoSnapshot.value
     if (!snap) return
     gizmoSnapshot.value = null
@@ -1457,6 +1754,7 @@ export const useSlicerStore = defineStore('slicer', () => {
    * No-op clicks (zero effective change) skip drop & dirty; only changed rotate/scale drop to bed.
    */
   function finishGizmoTransform(mode: GizmoMode | 'scale') {
+    activeRotateAxis.value = null
     const snap = gizmoSnapshot.value
     gizmoSnapshot.value = null
     const changed = snap ? hasTransformChangedFromSnapshot(snap) : true
@@ -1508,7 +1806,8 @@ export const useSlicerStore = defineStore('slicer', () => {
       key === 'top_thickness_mm' ||
       key === 'bottom_thickness_mm'
     ) {
-      const next = roundTo(Math.max(0, Math.min(50, num)), 2)
+      const decimals = key === 'wall_thickness_mm' ? 2 : 3
+      const next = roundTo(Math.max(0, Math.min(50, num)), decimals)
       if (next === sliceParams[key]) return
       const shellKey: 'wall_thickness_mm' | 'top_thickness_mm' | 'bottom_thickness_mm' = key
       sliceParams[shellKey] = next
@@ -1536,14 +1835,88 @@ export const useSlicerStore = defineStore('slicer', () => {
     displayOptions.ghost_enabled = enabled
   }
 
-  function onPreviewMeshLoaded(vertices: Float32Array, modelRevision: number) {
-    if (modelRevision === loadRevision.value) meshVertices.value = vertices
+  function onPreviewMeshLoaded(
+    vertices: Float32Array,
+    modelRevision: number,
+    modelId?: string,
+  ) {
+    const targetModelId = modelId ?? uploadedModel.value?.model_id
+    if (modelId) {
+      meshVerticesByModelId.value = {
+        ...meshVerticesByModelId.value,
+        [modelId]: vertices,
+      }
+      if (uploadedModel.value?.model_id === modelId) {
+        meshVertices.value = vertices
+      }
+      return
+    }
+    if (modelRevision === loadRevision.value) {
+      meshVertices.value = vertices
+      if (targetModelId) {
+        meshVerticesByModelId.value = {
+          ...meshVerticesByModelId.value,
+          [targetModelId]: vertices,
+        }
+      }
+    }
   }
 
-  function applyLoadedModel(model: UploadedModel) {
+  function applyLoadedModel(
+    model: UploadedModel,
+    options: { append?: boolean } = {},
+  ) {
+    const shouldAppend = Boolean(options.append) && instances.value.length > 0
+    if (shouldAppend) {
+      ensurePrimaryInstance()
+      syncSelectedInstanceFromTransform()
+      const before = captureSceneSnapshot()
+      modelsById.value = {
+        ...modelsById.value,
+        [model.model_id]: model,
+      }
+      const existingVerts = meshVerticesByModelId.value[model.model_id] ?? null
+      const baseTr: ModelTransform = {
+        position_mm: { x: buildVolume.x / 2, y: buildVolume.y / 2, z: 0 },
+        rotation_deg: { x: 0, y: 0, z: 0 },
+        scale: { x: 1.0, y: 1.0, z: 1.0 },
+        shrinkage: { ...SINTERING_IDENTITY },
+      }
+      const rsBounds = computeRotatedScaledBounds(
+        baseTr,
+        existingVerts,
+        rawExtentsToBounds(model.raw_extents_mm),
+      )
+      const placedTr = findFreePlacementForModel(baseTr, rsBounds, 3.0)
+      const newId = `inst_${nextInstanceSeq++}`
+      instances.value.push({
+        id: newId,
+        label: `#${instances.value.length + 1}`,
+        modelId: model.model_id,
+        transform: placedTr,
+        visible: true,
+      })
+      selectedInstanceId.value = newId
+      selectedInstanceIds.value = [newId]
+      uploadedModel.value = model
+      meshVertices.value = existingVerts
+      applyTransformSnapshot(placedTr)
+      layOnFaceActive.value = false
+      sliceError.value = null
+      serverOutOfBoundsError.value = null
+      clipPreviewEnabled.value = false
+      gizmoMode.value = 'view'
+      loadRevision.value++
+      recordHistory(before)
+      markSliceDirty()
+      return
+    }
+
     loadRevision.value++
     clearHistory()
     gizmoSnapshot.value = null
+    modelsById.value = { [model.model_id]: model }
+    meshVerticesByModelId.value = {}
     meshVertices.value = null
     uploadedModel.value = model
     transform.rotation_deg = { x: 0, y: 0, z: 0 }
@@ -1563,10 +1936,19 @@ export const useSlicerStore = defineStore('slicer', () => {
         label: '#1',
         modelId: model.model_id,
         transform: cloneTransform(),
+        visible: true,
       },
     ]
     selectedInstanceId.value = instances.value[0].id
+    selectedInstanceIds.value = [instances.value[0].id]
     clearHistory()
+  }
+
+  function resolveAppendMode(options?: { append?: boolean }): boolean {
+    if (options?.append !== undefined) {
+      return options.append && instances.value.length > 0
+    }
+    return instances.value.length > 0
   }
 
   function resetCurrentJobState() {
@@ -1590,7 +1972,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     clipPreviewEnabled.value = false
   }
 
-  async function handleModelUpload(file: File) {
+  async function handleModelUpload(file: File, options?: { append?: boolean }) {
     const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
     if (!['stl', 'step', 'stp'].includes(ext)) {
       uploadState.error = `不支持的文件格式 ".${ext || '未知'}"，请上传 .stl、.step 或 .stp 文件。`
@@ -1601,15 +1983,18 @@ export const useSlicerStore = defineStore('slicer', () => {
       return
     }
 
+    const append = resolveAppendMode(options)
     activeUploadController?.abort()
     const controller = new AbortController()
     activeUploadController = controller
 
     uploadState.uploading = true
     uploadState.progressPct = 0
-    uploadState.stageText = '正在上传模型...'
+    uploadState.stageText = append ? '正在添加模型...' : '正在上传模型...'
     uploadState.error = null
-    resetCurrentJobState()
+    if (!append) {
+      resetCurrentJobState()
+    }
 
     try {
       const model = await uploadModelFile(file, {
@@ -1622,7 +2007,7 @@ export const useSlicerStore = defineStore('slicer', () => {
         },
       })
       if (controller.signal.aborted) return
-      applyLoadedModel(model)
+      applyLoadedModel(model, { append })
     } catch (err) {
       if (controller.signal.aborted) return
       uploadState.error =
@@ -1637,24 +2022,27 @@ export const useSlicerStore = defineStore('slicer', () => {
     }
   }
 
-  async function handleOpenLocalPath(filePath: string) {
+  async function handleOpenLocalPath(filePath: string, options?: { append?: boolean }) {
     const trimmed = filePath.trim()
     if (!trimmed) return
 
+    const append = resolveAppendMode(options)
     activeUploadController?.abort()
     const controller = new AbortController()
     activeUploadController = controller
 
     uploadState.uploading = true
     uploadState.progressPct = 100
-    uploadState.stageText = '正在读取本地模型...'
+    uploadState.stageText = append ? '正在添加本地模型...' : '正在读取本地模型...'
     uploadState.error = null
-    resetCurrentJobState()
+    if (!append) {
+      resetCurrentJobState()
+    }
 
     try {
       const model = await openModelByPath(trimmed, controller.signal)
       if (controller.signal.aborted) return
-      applyLoadedModel(model)
+      applyLoadedModel(model, { append })
     } catch (err) {
       if (controller.signal.aborted) return
       uploadState.error =
@@ -1671,14 +2059,20 @@ export const useSlicerStore = defineStore('slicer', () => {
     externalDragOver.value = active
   }
 
-  async function pickAndOpenModel() {
+  async function pickAndOpenModel(options?: { append?: boolean }) {
     if (!isTauriRuntime()) return
     try {
       const { open } = await import('@tauri-apps/plugin-dialog')
+      const isReplace = options?.append === false
+      const dialogTitle = isReplace
+        ? '替换当前盘面模型'
+        : instances.value.length > 0
+          ? '添加模型到当前打印盘'
+          : '打开模型'
       const selected = await open({
-        multiple: false,
+        multiple: !isReplace,
         directory: false,
-        title: '打开模型',
+        title: dialogTitle,
         filters: [
           {
             name: '3D CAD Models',
@@ -1686,8 +2080,14 @@ export const useSlicerStore = defineStore('slicer', () => {
           },
         ],
       })
-      if (typeof selected === 'string' && selected) {
-        await handleOpenLocalPath(selected)
+      const paths = Array.isArray(selected)
+        ? selected.filter((p): p is string => typeof p === 'string' && Boolean(p))
+        : typeof selected === 'string' && selected
+          ? [selected]
+          : []
+      for (let i = 0; i < paths.length; i++) {
+        const mode = i === 0 ? options : { append: true }
+        await handleOpenLocalPath(paths[i], mode)
       }
     } catch (err) {
       uploadState.error =
@@ -1903,6 +2303,8 @@ export const useSlicerStore = defineStore('slicer', () => {
     checkHealth,
     clipPreviewEnabled,
     gizmoMode,
+    activeRotateAxis,
+    setActiveRotateAxis,
     layOnFaceActive,
     sidebarCollapsed,
     setClipPreviewEnabled,
@@ -1914,6 +2316,8 @@ export const useSlicerStore = defineStore('slicer', () => {
     selectedPresetId,
     setBuildVolume,
     applyBuildVolumeDimensions,
+    modelsById,
+    getModelById,
     uploadedModel,
     loadRevision,
     meshVertices,
@@ -1948,12 +2352,19 @@ export const useSlicerStore = defineStore('slicer', () => {
     resetTransform,
     instances,
     selectedInstanceId,
+    selectedInstanceIds,
+    isInstanceSelected,
+    isInstanceVisible,
+    toggleInstanceVisibility,
     minClearanceMm,
     instanceDiagnostics,
     selectInstance,
+    toggleSelectInstance,
+    clearSelection,
     cloneSelectedInstance,
     generateArrayCopies,
     removeInstance,
+    removeSelectedInstances,
     autoArrangeInstances,
     canUndo,
     canRedo,
@@ -1969,6 +2380,8 @@ export const useSlicerStore = defineStore('slicer', () => {
     exportSlicePackage,
     sliceParams,
     updateSliceParam,
+    shellThicknessErrors,
+    shellThicknessBlocked,
     displayOptions,
     setPolarity,
     setMirrorAxis,
@@ -1976,6 +2389,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     sliceEstimates,
     sliceDirty,
     viewTransform,
+    viewPrimaryModelId,
     viewExtraInstances,
     viewBedSize,
     viewBounds,

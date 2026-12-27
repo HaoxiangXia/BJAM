@@ -6,11 +6,12 @@ import type { UiTelemetryItem } from './ui'
 
 const store = useSlicerStore()
 
-const shortcutHint = computed(() =>
-  store.layOnFaceActive
-    ? '点击高亮平面贴底 · Esc 退出选择底面'
-    : 'F 选底面 · ↑/↓ 切层 · 滚轮缩放',
-)
+const shortcutHint = computed(() => {
+  if (store.layOnFaceActive) return '点击高亮平面贴底 · Esc 退出选择底面'
+  if (store.gizmoMode === 'translate') return '拖动选框/模型 水平平移 · 拖动箭头 单轴移动 · Esc 取消'
+  if (store.gizmoMode === 'rotate') return '拖动刻度盘 5°吸附 · 盘外拖动 自由旋转 · Esc 取消'
+  return 'F 选底面 · ↑/↓ 切层 · 滚轮缩放'
+})
 
 const leftItems = computed<UiTelemetryItem[]>(() => [{ value: shortcutHint.value }])
 
@@ -44,6 +45,9 @@ const centerItems = computed<UiTelemetryItem[]>(() => {
   }
   if (store.boundsBlocked) {
     return [{ value: '模型超出打印缸范围' }, { value: '请调整排版参数' }]
+  }
+  if (store.shellThicknessBlocked) {
+    return [{ value: '壳体厚度非层厚整数倍' }, { value: '请调整顶层厚/底层厚' }]
   }
   if (store.sliceError) {
     return [{ value: `切片失败：${store.sliceError}` }]
@@ -83,6 +87,7 @@ const systemStatus = computed(() => {
   if (store.exportError) return '导出失败'
   if (!store.uploadedModel) return '待导入'
   if (store.boundsBlocked) return '越界'
+  if (store.shellThicknessBlocked) return '参数错误'
   if (store.sliceError) return '切片失败'
   if (store.layerLoadError) return '图层加载失败'
   if (store.hasCompletedSlice && !store.sliceDirty) return '就绪'

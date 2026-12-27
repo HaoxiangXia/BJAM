@@ -7,9 +7,11 @@ const props = withDefaults(
     label?: string
     axes: UiAxisField[]
     disabled?: boolean
+    activeKey?: string | null
   }>(),
   {
     disabled: false,
+    activeKey: null,
   },
 )
 
@@ -35,7 +37,12 @@ function axisAriaLabel(axis: UiAxisField): string {
       </div>
     </div>
     <div class="ui-joined-axis-row" :class="{ disabled }">
-      <div v-for="axis in axes" :key="axis.key" class="ui-axis-cell">
+      <div
+        v-for="axis in axes"
+        :key="axis.key"
+        class="ui-axis-cell"
+        :class="{ 'is-active': activeKey === axis.key }"
+      >
         <span class="ui-axis-prefix">{{ axis.prefix }}</span>
         <CommitNumberInput
           bare
@@ -104,6 +111,15 @@ function axisAriaLabel(axis: UiAxisField): string {
 
 .ui-axis-cell + .ui-axis-cell {
   border-left: 1px solid var(--border-divider);
+}
+
+.ui-axis-cell.is-active {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--border-focus);
+}
+
+.ui-axis-cell.is-active .ui-axis-prefix {
+  color: var(--accent-primary);
 }
 
 .ui-axis-prefix {

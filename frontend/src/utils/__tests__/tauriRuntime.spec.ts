@@ -91,7 +91,7 @@ it('opens the native-dialog path through the local-file API', async () => {
   await store.pickAndOpenModel()
 
   expect(dialogOpenMock).toHaveBeenCalledWith({
-    multiple: false,
+    multiple: true,
     directory: false,
     title: '打开模型',
     filters: [

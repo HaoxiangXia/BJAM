@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { AlertTriangle, ChevronLeft, ChevronRight, Lock, LockOpen } from 'lucide-vue-next'
+import { AlertTriangle, Box, ChevronLeft, ChevronRight, Eye, EyeOff, Lock, LockOpen } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import { useSlicerStore } from '../stores/slicerStore'
 import type { InfillPattern, PolarityMode } from '../types/slicer'
 import { DPI_PRESETS } from '../utils/slicing'
+import { isTauriRuntime } from '../utils/tauriRuntime'
 import {
   UiButton,
   UiJoinedAxisInput,
@@ -15,6 +16,9 @@ import type { UiAxisCommitPayload, UiAxisField, UiSegmentedOption } from './ui'
 
 const store = useSlicerStore()
 const locked = computed(() => store.slicingInProgress)
+const transformLocked = computed(
+  () => locked.value || (store.instances.length > 0 && !store.selectedInstanceId),
+)
 
 const dpiOptions: UiSegmentedOption[] = DPI_PRESETS.map((dpi) => ({
   label: String(dpi),
@@ -41,35 +45,39 @@ const infillPatternOptions: Array<{ label: string; value: InfillPattern }> = [
   { label: '八角星', value: 'octagram_spiral' },
 ]
 
-const shellThicknessAxes = computed<UiAxisField[]>(() => [
-  {
-    key: 'wall_thickness_mm',
-    prefix: '壁',
-    value: store.sliceParams.wall_thickness_mm,
-    min: 0,
-    max: 50,
-    step: 0.2,
-    precision: 2,
-  },
-  {
-    key: 'top_thickness_mm',
-    prefix: '顶',
-    value: store.sliceParams.top_thickness_mm,
-    min: 0,
-    max: 50,
-    step: 0.2,
-    precision: 2,
-  },
-  {
-    key: 'bottom_thickness_mm',
-    prefix: '底',
-    value: store.sliceParams.bottom_thickness_mm,
-    min: 0,
-    max: 50,
-    step: 0.2,
-    precision: 2,
-  },
-])
+const shellThicknessAxes = computed<UiAxisField[]>(() => {
+  const layerMm = store.sliceParams.layer_height_um / 1000
+  const layerPrecision = store.sliceParams.layer_height_um % 10 === 0 ? 2 : 3
+  return [
+    {
+      key: 'wall_thickness_mm',
+      prefix: '壁',
+      value: store.sliceParams.wall_thickness_mm,
+      min: 0,
+      max: 50,
+      step: 0.2,
+      precision: 2,
+    },
+    {
+      key: 'top_thickness_mm',
+      prefix: '顶',
+      value: store.sliceParams.top_thickness_mm,
+      min: 0,
+      max: 50,
+      step: layerMm,
+      precision: layerPrecision,
+    },
+    {
+      key: 'bottom_thickness_mm',
+      prefix: '底',
+      value: store.sliceParams.bottom_thickness_mm,
+      min: 0,
+      max: 50,
+      step: layerMm,
+      precision: layerPrecision,
+    },
+  ]
+})
 
 const infillControlsDisabled = computed(
   () => store.sliceParams.infill_density_pct <= 0 || store.sliceParams.infill_density_pct >= 100,
@@ -90,6 +98,15 @@ function commitArrayCount(payload: UiAxisCommitPayload) {
   }
 }
 
+function addModelToPlate() {
+  if (locked.value) return
+  if (isTauriRuntime()) {
+    void store.pickAndOpenModel({ append: true })
+    return
+  }
+  window.dispatchEvent(new Event('bjam:add-model'))
+}
+
 function runArrayCopy() {
   if (locked.value) return
   store.generateArrayCopies(
@@ -100,23 +117,34 @@ function runArrayCopy() {
   )
 }
 
-const fileFormatLabel = computed(() => {
-  const format = store.uploadedModel?.format?.toLowerCase()
+const modelCountById = computed(() => {
+  const counts = new Map<string, number>()
+  for (const inst of store.instances) {
+    counts.set(inst.modelId, (counts.get(inst.modelId) ?? 0) + 1)
+  }
+  return counts
+})
+
+function instanceDisplayName(inst: { modelId: string; label: string }): string {
+  const name = store.getModelById(inst.modelId)?.filename ?? inst.modelId
+  return (modelCountById.value.get(inst.modelId) ?? 0) > 1 ? `${name} ${inst.label}` : name
+}
+
+function instanceFormatLabel(modelId: string): string {
+  const format = store.getModelById(modelId)?.format?.toLowerCase()
   if (format === 'step' || format === 'stp') return 'STEP'
   if (format === 'stl') return 'STL'
   return ''
-})
-
-function formatMm(value: number): string {
-  const rounded = Math.round(value * 10) / 10
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
 }
 
-const dimensionsText = computed(() => {
-  const bounds = store.worldBounds
-  if (!bounds) return '—'
-  return `${formatMm(bounds.size[0])} × ${formatMm(bounds.size[1])} × ${formatMm(bounds.size[2])} mm`
-})
+function onPlateRowClick(e: MouseEvent, id: string) {
+  if (locked.value) return
+  if (e.ctrlKey || e.metaKey) {
+    store.toggleSelectInstance(id)
+  } else {
+    store.selectInstance(id)
+  }
+}
 
 const overflowMessages = computed(() => {
   const overflows = store.boundsValidation?.overflows ?? []
@@ -333,26 +361,53 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
     </UiButton>
 
     <div v-else class="panel-scroll">
-      <section class="file-summary">
-        <div class="file-head">
-          <span class="file-name" :title="store.uploadedModel?.filename ?? '未打开模型'">
-            {{ store.uploadedModel?.filename ?? '未打开模型' }}
-          </span>
-          <div class="file-head-meta">
-            <span v-if="fileFormatLabel" class="format-tag">{{ fileFormatLabel }}</span>
-            <UiButton
-              variant="icon"
-              class="collapse-btn"
-              aria-label="折叠参数面板"
-              title="折叠参数面板"
-              @click="store.sidebarCollapsed = true"
-            >
-              <ChevronLeft :size="14" />
-            </UiButton>
-          </div>
+      <UiSection :title="`盘面模型 (${store.instances.length})`" class="plate-models-section">
+        <template #extra>
+          <UiButton
+            variant="icon"
+            class="collapse-btn"
+            aria-label="折叠参数面板"
+            title="折叠参数面板"
+            @click.stop="store.sidebarCollapsed = true"
+          >
+            <ChevronLeft :size="14" />
+          </UiButton>
+        </template>
+
+        <div v-if="store.instances.length === 0" class="empty-plate-note">
+          未打开模型
         </div>
-        <div v-if="store.uploadedModel" class="file-dims tabular-nums">
-          {{ dimensionsText }}
+        <div v-else class="plate-model-list" role="list">
+          <div
+            v-for="inst in store.instances"
+            :key="inst.id"
+            role="listitem"
+            class="plate-model-row"
+            :class="{
+              selected: store.isInstanceSelected(inst.id),
+              hidden: !store.isInstanceVisible(inst.id),
+              'out-of-bounds': store.instanceDiagnostics.outOfBoundsIds.has(inst.id),
+            }"
+            :title="`${instanceDisplayName(inst)}（单击选中 · Ctrl+单击多选）`"
+            @click="(e) => onPlateRowClick(e, inst.id)"
+          >
+            <Box :size="13" class="plate-model-icon" />
+            <span class="plate-model-name">{{ instanceDisplayName(inst) }}</span>
+            <span v-if="instanceFormatLabel(inst.modelId)" class="format-tag">
+              {{ instanceFormatLabel(inst.modelId) }}
+            </span>
+            <button
+              type="button"
+              class="plate-eye-btn"
+              :aria-label="store.isInstanceVisible(inst.id) ? '隐藏模型' : '显示模型'"
+              :aria-pressed="store.isInstanceVisible(inst.id)"
+              :title="store.isInstanceVisible(inst.id) ? '隐藏模型' : '显示模型'"
+              @click.stop="store.toggleInstanceVisibility(inst.id)"
+            >
+              <Eye v-if="store.isInstanceVisible(inst.id)" :size="13" />
+              <EyeOff v-else :size="13" />
+            </button>
+          </div>
         </div>
 
         <div v-if="overflowMessages.length" class="warning-box" role="alert">
@@ -368,25 +423,29 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         <div v-if="modelWarnings.length" class="model-warning">
           {{ modelWarnings[0] }}
         </div>
-      </section>
+      </UiSection>
 
       <UiSection title="模型变换">
+        <div v-if="store.instances.length > 0 && !store.selectedInstanceId" class="selection-note">
+          未选中模型：单击模型或实例选中，按住 Ctrl 单击可加选/减选
+        </div>
         <UiJoinedAxisInput
           label="位置 (mm)"
           :axes="positionAxes"
-          :disabled="locked"
+          :disabled="transformLocked"
           @commit="(payload) => commitAxis(payload, store.setPositionAxis)"
         />
         <UiJoinedAxisInput
           label="旋转 (°)"
           :axes="rotationAxes"
-          :disabled="locked"
+          :active-key="store.activeRotateAxis"
+          :disabled="transformLocked"
           @commit="(payload) => commitAxis(payload, store.setRotationDeg)"
         />
         <UiJoinedAxisInput
           label="缩放 (%)"
           :axes="scaleAxes"
-          :disabled="locked"
+          :disabled="transformLocked"
           @commit="(payload) => commitAxis(payload, store.setScaleAxisPct)"
         >
           <template #label-extra>
@@ -394,7 +453,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
               variant="toggle"
               class="scale-lock-btn"
               :active="store.scaleUniformLock"
-              :disabled="locked"
+              :disabled="transformLocked"
               :title="store.scaleUniformLock ? '等比缩放已锁定（点击解锁三轴独立拉伸）' : '三轴独立缩放（点击锁定等比）'"
               aria-label="等比缩放锁定"
               @click="store.toggleScaleUniformLock()"
@@ -408,11 +467,19 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
       </UiSection>
 
       <UiSection title="批量排版" :default-open="false">
+        <UiButton
+          variant="toggle"
+          class="array-apply-btn"
+          :disabled="locked"
+          @click="addModelToPlate"
+        >
+          + 添加模型
+        </UiButton>
         <div class="batch-actions">
           <UiButton
             variant="toggle"
             class="batch-btn"
-            :disabled="!store.uploadedModel || locked"
+            :disabled="!store.uploadedModel || transformLocked"
             @click="store.cloneSelectedInstance(arrayGapMm)"
           >
             复制 +1
@@ -428,8 +495,8 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
           <UiButton
             variant="toggle"
             class="batch-btn"
-            :disabled="locked || store.instances.length <= 1 || !store.selectedInstanceId"
-            @click="store.selectedInstanceId && store.removeInstance(store.selectedInstanceId)"
+            :disabled="locked || store.selectedInstanceIds.length === 0 || store.selectedInstanceIds.length >= store.instances.length"
+            @click="store.removeSelectedInstances()"
           >
             删除
           </UiButton>
@@ -437,7 +504,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         <UiJoinedAxisInput
           label="阵列数量"
           :axes="arrayCountAxes"
-          :disabled="!store.uploadedModel || locked"
+          :disabled="!store.uploadedModel || transformLocked"
           @commit="commitArrayCount"
         />
         <UiNumberInput
@@ -454,7 +521,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         <UiButton
           variant="toggle"
           class="array-apply-btn"
-          :disabled="!store.uploadedModel || locked"
+          :disabled="!store.uploadedModel || transformLocked"
           @click="runArrayCopy"
         >
           生成 {{ arrayCounts.x }}×{{ arrayCounts.y }}×{{ arrayCounts.z }} 阵列
@@ -466,9 +533,10 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
             :key="inst.id"
             variant="toggle"
             class="instance-chip"
-            :active="store.selectedInstanceId === inst.id"
+            :active="store.isInstanceSelected(inst.id)"
             :disabled="locked"
-            @click="store.selectInstance(inst.id)"
+            :title="`${inst.label} · ${store.getModelById(inst.modelId)?.filename ?? inst.modelId}（单击选中 · Ctrl+单击多选）`"
+            @click="(e: MouseEvent) => (e.ctrlKey || e.metaKey ? store.toggleSelectInstance(inst.id) : store.selectInstance(inst.id))"
           >
             {{ inst.label }}
             <span
@@ -561,6 +629,19 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
           :disabled="locked"
           @commit="commitShellThickness"
         />
+        <div v-if="store.shellThicknessBlocked" class="warning-box" role="alert">
+          <AlertTriangle :size="14" class="warning-icon" />
+          <div class="warning-copy">
+            <div class="warning-title">壳体厚度校验失败</div>
+            <div
+              v-for="message in store.shellThicknessErrors"
+              :key="message"
+              class="warning-line mono"
+            >
+              {{ message }}
+            </div>
+          </div>
+        </div>
         <UiNumberInput
           label="填充密度"
           :model-value="store.sliceParams.infill_density_pct"
@@ -605,7 +686,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         <UiJoinedAxisInput
           label="世界轴向"
           :axes="shrinkageAxes"
-          :disabled="locked"
+          :disabled="transformLocked"
           @commit="(payload) => commitAxis(payload, store.setShrinkageAxis)"
         />
       </UiSection>
@@ -742,38 +823,105 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
   color: var(--text-secondary);
 }
 
-.file-summary {
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border-subtle);
+.plate-models-section {
+  border-top: none;
 }
 
-.file-head {
+.plate-models-section :deep(.ui-section-extra) {
+  display: inline-flex;
+  align-items: center;
+}
+
+.empty-plate-note {
+  color: var(--text-muted);
+  font-size: var(--font-size-caption);
+  padding: 2px 0;
+}
+
+.plate-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.plate-model-row {
   min-width: 0;
+  min-height: 28px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
 }
 
-.file-name {
+.plate-model-row:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.plate-model-row.selected {
+  border-color: var(--border-focus);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.plate-model-row.selected.out-of-bounds {
+  border-color: var(--status-danger);
+  background: var(--status-danger-soft);
+}
+
+.plate-model-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.plate-model-row.selected .plate-model-icon {
+  color: var(--accent-primary);
+}
+
+.plate-model-row.selected.out-of-bounds .plate-model-icon {
+  color: var(--status-danger);
+}
+
+.plate-model-name {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text-primary);
-  font-size: var(--font-size-section);
-  font-weight: 600;
+  font-size: var(--font-size-caption);
 }
 
-.file-head-meta {
+.plate-model-row.hidden .plate-model-name,
+.plate-model-row.hidden .plate-model-icon {
+  opacity: 0.45;
+}
+
+.plate-eye-btn {
   flex-shrink: 0;
+  width: 22px;
+  height: 22px;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.plate-eye-btn:hover {
+  background: var(--bg-input);
+  color: var(--text-primary);
 }
 
 .format-tag {
-  padding: 2px 6px;
+  flex-shrink: 0;
+  padding: 1px 5px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-xs);
   background: var(--bg-input);
@@ -784,17 +932,11 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
 }
 
 .collapse-btn {
-  width: 26px;
-  min-width: 26px;
-  height: 26px;
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
   padding: 0;
   color: var(--text-muted);
-}
-
-.file-dims {
-  margin-top: 4px;
-  color: var(--text-secondary);
-  font-size: var(--font-size-caption);
 }
 
 .warning-box {
@@ -938,6 +1080,12 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
 .dirty-note {
   color: var(--status-warning);
   font-size: var(--font-size-micro);
+}
+
+.selection-note {
+  color: var(--text-muted);
+  font-size: var(--font-size-micro);
+  line-height: 1.35;
 }
 
 .pattern-row {

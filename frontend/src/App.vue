@@ -77,11 +77,15 @@ function onTauriWindowDragOver(e: DragEvent) {
 
 function onWindowDrop(e: DragEvent) {
   if (isTauriRuntime()) return
-  const file = e.dataTransfer?.files?.[0]
-  if (file) {
+  const files = e.dataTransfer?.files
+  if (files?.length) {
     e.preventDefault()
     hideExternalDragOver()
-    void store.handleModelUpload(file)
+    void (async () => {
+      for (const file of Array.from(files)) {
+        await store.handleModelUpload(file)
+      }
+    })()
   }
 }
 
@@ -139,14 +143,23 @@ function setupNativeDragDrop() {
     }
     hideExternalDragOver()
     if (payload.type !== 'drop' || !payload.paths?.length) return
-    const path = payload.paths[0]
-    if (!path) return
-    const fileName = path.split(/[/\\]/).pop() ?? path
-    const ext = fileName.includes('.') ? (fileName.split('.').pop()?.toLowerCase() ?? '') : ''
-    if (['stl', 'step', 'stp'].includes(ext)) {
-      void store.handleOpenLocalPath(path)
-    } else {
-      store.uploadState.error = `不支持的文件格式 ".${ext || '未知'}"，请拖入 .stl、.step 或 .stp 文件。`
+    const validPaths: string[] = []
+    for (const path of payload.paths) {
+      if (!path) continue
+      const fileName = path.split(/[/\\]/).pop() ?? path
+      const ext = fileName.includes('.') ? (fileName.split('.').pop()?.toLowerCase() ?? '') : ''
+      if (['stl', 'step', 'stp'].includes(ext)) {
+        validPaths.push(path)
+      } else {
+        store.uploadState.error = `不支持的文件格式 ".${ext || '未知'}"，请拖入 .stl、.step 或 .stp 文件。`
+      }
+    }
+    if (validPaths.length > 0) {
+      void (async () => {
+        for (const path of validPaths) {
+          await store.handleOpenLocalPath(path)
+        }
+      })()
     }
   })
     .then((unlisten) => {

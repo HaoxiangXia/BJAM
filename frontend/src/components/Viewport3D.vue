@@ -26,11 +26,24 @@ import { useSlicerStore } from '../stores/slicerStore'
 import { LayOnFaceOverlay } from '../three/LayOnFaceOverlay'
 import { MeasureTool } from '../three/MeasureTool'
 import { ModelRig } from '../three/ModelRig'
+import {
+  computeDialRadii,
+  computeInvariantDialRadii,
+  computeSnappedOrFreeAngleDeg,
+  type DialRadii,
+  formatRotateReadout,
+  getRotatePlaneBasis,
+  isPointerInDialSnapZone,
+  type RotateAxisName,
+  RotationDialOverlay,
+} from '../three/RotationDialOverlay'
 import { disposeObjectHierarchy, SceneManager } from '../three/SceneManager'
+import { SelectionOverlay, type SelectionOverlayItem } from '../three/SelectionOverlay'
 import { SliceClipPreview } from '../three/SliceClipPreview'
 import type { CameraViewPreset, GizmoMode, Vec3 } from '../types/slicer'
 import { isTauriRuntime } from '../utils/tauriRuntime'
-import { UiButton } from './ui'
+import { UiButton, UiSegmented } from './ui'
+import type { UiSegmentedOption } from './ui'
 
 const store = useSlicerStore()
 
@@ -64,8 +77,250 @@ const measureResult = computed(() => {
 let sceneMgr: SceneManager | null = null
 let modelRig: ModelRig | null = null
 let layOnFaceOverlay: LayOnFaceOverlay | null = null
+let selectionOverlay: SelectionOverlay | null = null
+let rotationDial: RotationDialOverlay | null = null
 let sliceClipPreview: SliceClipPreview | null = null
 let measureTool: MeasureTool | null = null
+let outlineResizeObserver: ResizeObserver | null = null
+
+const activeDialAxis = ref<RotateAxisName>('Z')
+const dialHovered = ref(false)
+const rotateAxisOptions: UiSegmentedOption[] = [
+  { label: 'X 轴', value: 'X' },
+  { label: 'Y 轴', value: 'Y' },
+  { label: 'Z 轴', value: 'Z' },
+]
+
+function setActiveDialAxis(axis: string | number) {
+  if (axis !== 'X' && axis !== 'Y' && axis !== 'Z') return
+  if (isDirectDialDragging || store.slicingInProgress) return
+  if (activeDialAxis.value === axis) return
+  activeDialAxis.value = axis
+  dialHovered.value = false
+  syncRotationDial(false, 0, false)
+  sceneMgr?.requestRender()
+}
+
+const rotateHud = ref<{ visible: boolean; x: number; y: number; text: string }>({
+  visible: false,
+  x: 0,
+  y: 0,
+  text: '',
+})
+const lastPointerNdc = new THREE.Vector2(0, 0)
+
+interface RotateDragState {
+  axis: RotateAxisName
+  startQuat: THREE.Quaternion
+  planeCenter: THREE.Vector3
+  innerRadius: number
+  outerRadius: number
+  startAngleRad: number
+  prevRawRad: number
+  accumDeltaDeg: number
+}
+let rotateDragState: RotateDragState | null = null
+let isDirectDialDragging = false
+interface PlaneTranslateDragState {
+  dragPlane: THREE.Plane
+  startHit: THREE.Vector3
+  startPrimaryPos: THREE.Vector3
+  startPointer: { x: number; y: number }
+  moved: boolean
+}
+let planeTranslateDragState: PlaneTranslateDragState | null = null
+const translateBoxTemp = new THREE.Box3()
+const translateHitTemp = new THREE.Vector3()
+const dialRaycaster = new THREE.Raycaster()
+const dialPlane = new THREE.Plane()
+const dialHitPoint = new THREE.Vector3()
+
+function updateLastPointerNdc(e: PointerEvent) {
+  if (!sceneMgr) return
+  const rect = sceneMgr.renderer.domElement.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  lastPointerNdc.set(
+    ((e.clientX - rect.left) / rect.width) * 2 - 1,
+    -((e.clientY - rect.top) / rect.height) * 2 + 1,
+  )
+}
+
+function intersectDialPlane(
+  ndc: THREE.Vector2,
+  planeCenter: THREE.Vector3,
+  axis: RotateAxisName,
+): { point: THREE.Vector3; radius: number; angleRad: number } | null {
+  if (!sceneMgr) return null
+  const { normal, u, v } = getRotatePlaneBasis(axis)
+  dialPlane.setFromNormalAndCoplanarPoint(normal, planeCenter)
+  dialRaycaster.setFromCamera(ndc, sceneMgr.camera)
+  const hit = dialRaycaster.ray.intersectPlane(dialPlane, dialHitPoint)
+  if (!hit) return null
+  const dx = hit.x - planeCenter.x
+  const dy = hit.y - planeCenter.y
+  const dz = hit.z - planeCenter.z
+  const cu = dx * u.x + dy * u.y + dz * u.z
+  const cv = dx * v.x + dy * v.y + dz * v.z
+  return {
+    point: hit.clone(),
+    radius: Math.hypot(cu, cv),
+    angleRad: Math.atan2(cv, cu),
+  }
+}
+
+function updateRotateHudPosition(axis: RotateAxisName, deltaDeg: number, snapped: boolean) {
+  if (!sceneMgr || !rotationDial || !containerRef.value) {
+    rotateHud.value.visible = false
+    return
+  }
+  const worldPos = rotationDial.getHandleWorldPosition()
+  if (!worldPos) {
+    rotateHud.value.visible = false
+    return
+  }
+  const projected = worldPos.project(sceneMgr.camera)
+  const width = containerRef.value.clientWidth || 1
+  const height = containerRef.value.clientHeight || 1
+  const px = Math.max(12, Math.min(width - 170, ((projected.x + 1) / 2) * width + 12))
+  const py = Math.max(12, Math.min(height - 40, ((-projected.y + 1) / 2) * height + 10))
+  rotateHud.value = {
+    visible: true,
+    x: Math.round(px),
+    y: Math.round(py),
+    text: formatRotateReadout(axis, deltaDeg, snapped),
+  }
+}
+
+function hitSelectedInstanceBox(ndc: THREE.Vector2): THREE.Vector3 | null {
+  if (!sceneMgr) return null
+  dialRaycaster.setFromCamera(ndc, sceneMgr.camera)
+  const diag = store.instanceDiagnostics
+  let bestHit: THREE.Vector3 | null = null
+  let bestDistSq = Infinity
+
+  const testBounds = (b: { min: [number, number, number]; max: [number, number, number] }) => {
+    translateBoxTemp.min.set(b.min[0], b.min[1], Math.min(0, b.min[2]))
+    translateBoxTemp.max.set(b.max[0], b.max[1], Math.max(0.2, b.max[2]))
+    const hit = dialRaycaster.ray.intersectBox(translateBoxTemp, translateHitTemp)
+    if (!hit) return
+    const distSq = hit.distanceToSquared(sceneMgr!.camera.position)
+    if (distSq < bestDistSq) {
+      bestDistSq = distSq
+      bestHit = hit.clone()
+    }
+  }
+
+  for (const inst of store.instances) {
+    if (!store.isInstanceSelected(inst.id) || !store.isInstanceVisible(inst.id)) continue
+    const b = diag.boundsMap.get(inst.id) ?? store.worldBounds
+    if (b) testBounds(b)
+  }
+  return bestHit
+}
+
+function onWindowPointerMove(e: PointerEvent) {
+  updateLastPointerNdc(e)
+  if (planeTranslateDragState && modelRig && sceneMgr) {
+    if (!planeTranslateDragState.moved) {
+      const dist = Math.hypot(
+        e.clientX - planeTranslateDragState.startPointer.x,
+        e.clientY - planeTranslateDragState.startPointer.y,
+      )
+      if (dist <= 3) return
+      planeTranslateDragState.moved = true
+      isGizmoDragging = true
+      activeGizmoDragMode = 'translate'
+      pointerDownPos = null
+      store.beginGizmoTransform()
+    }
+    const hit = dialRaycaster.ray
+    dialRaycaster.setFromCamera(lastPointerNdc, sceneMgr.camera)
+    if (hit.intersectPlane(planeTranslateDragState.dragPlane, translateHitTemp)) {
+      const dx = translateHitTemp.x - planeTranslateDragState.startHit.x
+      const dy = translateHitTemp.y - planeTranslateDragState.startHit.y
+      const nextPos = {
+        x: planeTranslateDragState.startPrimaryPos.x + dx,
+        y: planeTranslateDragState.startPrimaryPos.y + dy,
+        z: planeTranslateDragState.startPrimaryPos.z,
+      }
+      modelRig.gizmoProxy.position.set(nextPos.x, nextPos.y, nextPos.z)
+      const { position, rotationDeg } = modelRig.syncFromGizmoProxy()
+      store.syncTransformFromGizmo(
+        { x: position.x, y: position.y, z: position.z },
+        { x: rotationDeg.x, y: rotationDeg.y, z: rotationDeg.z },
+      )
+      sceneMgr.requestRender()
+    }
+    return
+  }
+  if (!isDirectDialDragging || !rotateDragState || !modelRig || !sceneMgr) return
+  const { axis, startQuat, planeCenter, innerRadius, outerRadius } = rotateDragState
+  const hit = intersectDialPlane(lastPointerNdc, planeCenter, axis)
+  if (!hit) return
+
+  const stepRad = Math.atan2(
+    Math.sin(hit.angleRad - rotateDragState.prevRawRad),
+    Math.cos(hit.angleRad - rotateDragState.prevRawRad),
+  )
+  rotateDragState.prevRawRad = hit.angleRad
+  rotateDragState.accumDeltaDeg += THREE.MathUtils.radToDeg(stepRad)
+
+  const inSnapZone = isPointerInDialSnapZone(hit.radius, innerRadius, outerRadius)
+  const effectiveDeltaDeg = computeSnappedOrFreeAngleDeg(
+    rotateDragState.accumDeltaDeg,
+    inSnapZone,
+  )
+  const { normal } = getRotatePlaneBasis(axis)
+  const qTarget = new THREE.Quaternion()
+    .setFromAxisAngle(normal, THREE.MathUtils.degToRad(effectiveDeltaDeg))
+    .multiply(startQuat)
+    .normalize()
+  modelRig.gizmoProxy.quaternion.copy(qTarget)
+  modelRig.gizmoProxy.rotation.setFromQuaternion(qTarget, 'XYZ')
+
+  const { position, rotationDeg } = modelRig.syncFromGizmoProxy()
+  store.syncTransformFromGizmo(
+    { x: position.x, y: position.y, z: position.z },
+    { x: rotationDeg.x, y: rotationDeg.y, z: rotationDeg.z },
+  )
+  syncRotationDial(true, effectiveDeltaDeg, inSnapZone)
+  updateRotateHudPosition(axis, effectiveDeltaDeg, inSnapZone)
+  sceneMgr.requestRender()
+}
+
+function onWindowPointerUp() {
+  if (planeTranslateDragState) {
+    const wasMoved = planeTranslateDragState.moved
+    planeTranslateDragState = null
+    if (sceneMgr) {
+      sceneMgr.orbitControls.enabled = true
+    }
+    if (wasMoved) {
+      isGizmoDragging = false
+      activeGizmoDragMode = null
+      store.finishGizmoTransform('translate')
+      syncRigFromStore()
+    }
+    return
+  }
+  if (!isDirectDialDragging) return
+  isDirectDialDragging = false
+  isGizmoDragging = false
+  activeGizmoDragMode = null
+  clearRotateDragUi()
+  if (sceneMgr) {
+    sceneMgr.orbitControls.enabled = true
+  }
+  store.finishGizmoTransform('rotate')
+  syncRigFromStore()
+}
+
+function clearRotateDragUi() {
+  isDirectDialDragging = false
+  rotateDragState = null
+  rotateHud.value.visible = false
+  store.setActiveRotateAxis(null)
+}
 
 function clearMeasurePoints() {
   measurePoints.value = [null, null]
@@ -92,7 +347,7 @@ function toggleMeasureMode(force?: boolean) {
 let isGizmoDragging = false
 let isCancellingGizmo = false
 let activeGizmoDragMode: GizmoMode | null = null
-let glbAbortController: AbortController | null = null
+const loadingModelControllers = new Map<string, AbortController>()
 let pointerDownPos: { x: number; y: number } | null = null
 
 const isPreviewSliceActive = computed(
@@ -121,7 +376,10 @@ const auxiliaryTitle = computed(() => {
 function cancelGizmoDrag() {
   if (!sceneMgr) return
   const tc = sceneMgr.transformControls
-  if (!isGizmoDragging && !tc.dragging) return
+  if (!isGizmoDragging && !isDirectDialDragging && !planeTranslateDragState && !tc.dragging) {
+    clearRotateDragUi()
+    return
+  }
 
   isCancellingGizmo = true
   try {
@@ -135,16 +393,109 @@ function cancelGizmoDrag() {
     if (tc.dragging) {
       tcInternal.pointerUp?.(null)
     }
+    const hadStartedTranslate = Boolean(planeTranslateDragState?.moved)
+    const hadActiveDrag = isGizmoDragging || isDirectDialDragging || hadStartedTranslate || tc.dragging
     isGizmoDragging = false
+    isDirectDialDragging = false
+    planeTranslateDragState = null
     activeGizmoDragMode = null
+    clearRotateDragUi()
     sceneMgr.orbitControls.enabled = true
     sceneMgr.resetOrbitPointerState()
-    store.cancelGizmoTransform()
-    syncRigFromStore()
+    if (hadActiveDrag) {
+      store.cancelGizmoTransform()
+      syncRigFromStore()
+    }
   } finally {
     isCancellingGizmo = false
   }
 }
+
+const isRotateDialActive = computed(
+  () =>
+    !isPreviewSliceActive.value &&
+    !store.layOnFaceActive &&
+    store.gizmoMode === 'rotate' &&
+    Boolean(store.selectedInstanceId) &&
+    store.isInstanceVisible(store.selectedInstanceId!),
+)
+
+function getActiveDialBoundsAndCenter() {
+  const id = store.selectedInstanceId
+  const diag = store.instanceDiagnostics
+  const bounds = (id ? diag.boundsMap.get(id) : undefined) ?? store.worldBounds
+  if (!bounds) return null
+  const center = new THREE.Vector3(
+    (bounds.min[0] + bounds.max[0]) / 2,
+    (bounds.min[1] + bounds.max[1]) / 2,
+    (bounds.min[2] + bounds.max[2]) / 2,
+  )
+  return { bounds, center }
+}
+
+function getActiveDialRadii(axis: RotateAxisName, bounds: { min: [number, number, number]; max: [number, number, number]; size: [number, number, number] }): DialRadii {
+  const id = store.selectedInstanceId
+  const inst = id ? store.instances.find((item) => item.id === id) : undefined
+  const model = inst ? store.getModelById(inst.modelId) : store.uploadedModel
+  if (model?.raw_extents_mm) {
+    const tr = inst ? (id === store.selectedInstanceId ? store.transform : inst.transform) : store.transform
+    return computeInvariantDialRadii(model.raw_extents_mm, tr.scale, tr.shrinkage)
+  }
+  return computeDialRadii(bounds, axis)
+}
+
+function syncRotationDial(dragging = false, deltaDeg = 0, snapped = false) {
+  if (!rotationDial) return
+  if (!isRotateDialActive.value) {
+    rotationDial.update({
+      enabled: false,
+      axis: activeDialAxis.value,
+      center: new THREE.Vector3(),
+      bounds: { min: [0, 0, 0], max: [0, 0, 0], size: [0, 0, 0] },
+      dragging: false,
+      startAngleRad: 0,
+      deltaDeg: 0,
+      snapped: false,
+    })
+    return
+  }
+  const info = getActiveDialBoundsAndCenter()
+  if (!info) {
+    rotationDial.update({
+      enabled: false,
+      axis: activeDialAxis.value,
+      center: new THREE.Vector3(),
+      bounds: { min: [0, 0, 0], max: [0, 0, 0], size: [0, 0, 0] },
+      dragging: false,
+      startAngleRad: 0,
+      deltaDeg: 0,
+      snapped: false,
+    })
+    return
+  }
+  const axis = rotateDragState ? rotateDragState.axis : activeDialAxis.value
+  const fixedRadii = rotateDragState
+    ? { outerRadius: rotateDragState.outerRadius, innerRadius: rotateDragState.innerRadius }
+    : getActiveDialRadii(axis, info.bounds)
+  rotationDial.update({
+    enabled: true,
+    axis,
+    center: rotateDragState ? rotateDragState.planeCenter : info.center,
+    bounds: info.bounds,
+    fixedRadii,
+    dragging,
+    startAngleRad: rotateDragState ? rotateDragState.startAngleRad : 0,
+    deltaDeg,
+    snapped,
+    hovered: dialHovered.value,
+  })
+}
+
+const primaryRigInstanceId = computed(() =>
+  isPreviewSliceActive.value
+    ? null
+    : (store.selectedInstanceId ?? store.instances[0]?.id ?? null),
+)
 
 function updateGizmoState() {
   if (!sceneMgr || !modelRig) return
@@ -152,11 +503,15 @@ function updateGizmoState() {
 
   if (
     !modelRig.hasModel() ||
+    !store.selectedInstanceId ||
+    !store.isInstanceVisible(store.selectedInstanceId) ||
     store.clipPreviewEnabled ||
     store.layOnFaceActive ||
-    store.gizmoMode === 'view'
+    store.gizmoMode !== 'translate'
   ) {
-    cancelGizmoDrag()
+    if (!(isDirectDialDragging && isRotateDialActive.value)) {
+      cancelGizmoDrag()
+    }
     tc.detach()
     tc.enabled = false
     tc.getHelper().visible = false
@@ -192,77 +547,178 @@ function updateSliceClipState() {
 
 function syncRigFromStore() {
   if (!modelRig) return
+  const activeId = store.viewPrimaryModelId
+  if (activeId && modelRig.hasModelTemplate(activeId) && modelRig.getActiveModelId() !== activeId) {
+    modelRig.setActiveModel(activeId)
+    modelRig.setWireframe(wireframeEnabled.value)
+    const activeModel = store.getModelById(activeId)
+    layOnFaceOverlay?.setCandidateFaces(activeModel?.candidate_faces ?? [])
+  }
   if (!isGizmoDragging) modelRig.applyTransform(store.viewTransform)
+  modelRig.setSelectionOutlineEnabled(!isPreviewSliceActive.value)
   const diag = store.instanceDiagnostics
-  const selectedId = store.selectedInstanceId
-  const selectedOut = selectedId ? diag.outOfBoundsIds.has(selectedId) : store.boundsBlocked
-  const selectedColliding = selectedId ? diag.collidingIds.has(selectedId) : false
-  modelRig.setOutOfBounds(!isPreviewSliceActive.value && selectedOut, !isPreviewSliceActive.value && selectedColliding)
+  const primaryId = primaryRigInstanceId.value
+  const primaryVisible = isPreviewSliceActive.value
+    ? true
+    : primaryId
+      ? store.isInstanceVisible(primaryId)
+      : true
+  modelRig.setPrimaryVisible(primaryVisible)
+  const primarySelected = isPreviewSliceActive.value
+    ? true
+    : primaryId
+      ? store.isInstanceSelected(primaryId)
+      : store.selectedInstanceId !== null
+  const selectedOut = primaryId ? diag.outOfBoundsIds.has(primaryId) : store.boundsBlocked
+  const selectedColliding = primaryId ? diag.collidingIds.has(primaryId) : false
+  modelRig.setOutOfBounds(
+    !isPreviewSliceActive.value && selectedOut,
+    !isPreviewSliceActive.value && selectedColliding,
+    primarySelected,
+  )
   const extras = store.viewExtraInstances.map((inst) => ({
     id: inst.id,
+    modelId: inst.modelId,
     transform: inst.transform,
     outOfBounds: !isPreviewSliceActive.value && diag.outOfBoundsIds.has(inst.id),
     colliding: !isPreviewSliceActive.value && diag.collidingIds.has(inst.id),
+    selected: isPreviewSliceActive.value ? true : store.isInstanceSelected(inst.id),
+    visible: isPreviewSliceActive.value ? true : store.isInstanceVisible(inst.id),
   }))
   modelRig.syncExtraInstances(extras)
+
+  const overlayItems: SelectionOverlayItem[] = []
+  const showSelectionBox = !isPreviewSliceActive.value && !isRotateDialActive.value
+  if (showSelectionBox) {
+    for (const inst of store.instances) {
+      if (!store.isInstanceSelected(inst.id) || !store.isInstanceVisible(inst.id)) continue
+      const bounds = diag.boundsMap.get(inst.id) ?? store.worldBounds
+      if (!bounds) continue
+      overlayItems.push({
+        bounds,
+        outOfBounds: diag.outOfBoundsIds.has(inst.id),
+      })
+    }
+  }
+  selectionOverlay?.update(overlayItems, showSelectionBox)
+  if (!rotateDragState) {
+    syncRotationDial(false, 0, false)
+  }
   sceneMgr?.requestRender()
 }
 
-async function loadGlbModel(revision: number) {
-  glbAbortController?.abort()
-  glbAbortController = null
-  meshLoadError.value = null
-  meshLoading.value = false
+function updateMeshLoadingFlag() {
+  meshLoading.value = loadingModelControllers.size > 0
+}
 
-  if (!modelRig || !layOnFaceOverlay) return
-  cancelGizmoDrag()
-  modelRig.setModelObject(null)
-  layOnFaceOverlay.setCandidateFaces([])
-  hoveredFaceId.value = null
-  hoveredFaceArea.value = null
-  updateGizmoState()
-  updateSliceClipState()
-  const model = store.uploadedModel
-  if (!model) return
-
+async function ensureModelTemplateLoaded(modelId: string, url: string) {
+  if (!modelRig || modelRig.hasModelTemplate(modelId) || loadingModelControllers.has(modelId)) {
+    return
+  }
   const controller = new AbortController()
-  glbAbortController = controller
-  meshLoading.value = true
+  loadingModelControllers.set(modelId, controller)
+  updateMeshLoadingFlag()
 
   try {
-    const buffer = await fetchModelGlbBuffer(model.preview_mesh_url, controller.signal)
-    if (controller.signal.aborted || revision !== store.loadRevision) return
+    const buffer = await fetchModelGlbBuffer(url, controller.signal)
+    if (controller.signal.aborted || !store.getModelById(modelId)) return
 
     const loader = new GLTFLoader()
     const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
       loader.parse(buffer, '', resolve, reject)
     })
-    if (controller.signal.aborted || revision !== store.loadRevision) {
+    if (controller.signal.aborted || !store.getModelById(modelId)) {
       disposeObjectHierarchy(gltf.scene)
       return
     }
 
-    const vertices = modelRig.setModelObject(gltf.scene)
-    if (!vertices?.length) {
-      modelRig.setModelObject(null)
+    const vertices = modelRig.registerModelTemplate(modelId, gltf.scene)
+    if (!vertices.length) {
       throw new Error('模型网格没有顶点')
     }
-    modelRig.setWireframe(wireframeEnabled.value)
-    store.onPreviewMeshLoaded(vertices, revision)
-    layOnFaceOverlay.setCandidateFaces(model.candidate_faces)
-    layOnFaceOverlay.setActive(store.layOnFaceActive)
+    store.onPreviewMeshLoaded(vertices, store.loadRevision, modelId)
+    if (store.viewPrimaryModelId === modelId) {
+      modelRig.setActiveModel(modelId)
+      modelRig.setWireframe(wireframeEnabled.value)
+      const activeModel = store.getModelById(modelId)
+      layOnFaceOverlay?.setCandidateFaces(activeModel?.candidate_faces ?? [])
+      layOnFaceOverlay?.setActive(store.layOnFaceActive)
+    }
     syncRigFromStore()
     updateGizmoState()
     updateSliceClipState()
     sceneMgr?.requestRender()
   } catch (err) {
-    if (controller.signal.aborted || revision !== store.loadRevision) return
+    if (controller.signal.aborted || !store.getModelById(modelId)) return
     meshLoadError.value = `模型预览加载失败。${err instanceof Error ? err.message : ''}`
   } finally {
-    if (glbAbortController === controller) {
-      meshLoading.value = false
+    if (loadingModelControllers.get(modelId) === controller) {
+      loadingModelControllers.delete(modelId)
+      updateMeshLoadingFlag()
     }
   }
+}
+
+function syncModelTemplates() {
+  if (!modelRig || !layOnFaceOverlay) return
+  meshLoadError.value = null
+  const registry = store.modelsById
+  const ids = Object.keys(registry)
+  const keepIds = new Set(ids)
+  if (store.uploadedModel && ids.length === 0) {
+    keepIds.add(store.uploadedModel.model_id)
+  }
+
+  for (const [id, ctrl] of Array.from(loadingModelControllers.entries())) {
+    if (!keepIds.has(id)) {
+      ctrl.abort()
+      loadingModelControllers.delete(id)
+    }
+  }
+  updateMeshLoadingFlag()
+
+  modelRig.pruneUnusedTemplates(keepIds)
+
+  if (keepIds.size === 0) {
+    cancelGizmoDrag()
+    modelRig.setModelObject(null)
+    layOnFaceOverlay.setCandidateFaces([])
+    hoveredFaceId.value = null
+    hoveredFaceArea.value = null
+    updateGizmoState()
+    updateSliceClipState()
+    return
+  }
+
+  const allModels: Array<{ id: string; url: string }> = ids.map((id) => ({
+    id,
+    url: registry[id].preview_mesh_url,
+  }))
+  if (allModels.length === 0 && store.uploadedModel?.preview_mesh_url) {
+    allModels.push({
+      id: store.uploadedModel.model_id,
+      url: store.uploadedModel.preview_mesh_url,
+    })
+  }
+
+  for (const entry of allModels) {
+    void ensureModelTemplateLoaded(entry.id, entry.url)
+  }
+
+  const primaryId = store.viewPrimaryModelId
+  if (primaryId && modelRig.hasModelTemplate(primaryId)) {
+    modelRig.setActiveModel(primaryId)
+    modelRig.setWireframe(wireframeEnabled.value)
+    const activeModel = store.getModelById(primaryId)
+    layOnFaceOverlay.setCandidateFaces(activeModel?.candidate_faces ?? [])
+    layOnFaceOverlay.setActive(store.layOnFaceActive)
+  } else {
+    hoveredFaceId.value = null
+    hoveredFaceArea.value = null
+  }
+  syncRigFromStore()
+  updateGizmoState()
+  updateSliceClipState()
 }
 
 function setCameraView(preset: CameraViewPreset) {
@@ -295,6 +751,32 @@ function getPointerNdc(e: PointerEvent): THREE.Vector2 | null {
 }
 
 function onViewportPointerMove(e: PointerEvent) {
+  updateLastPointerNdc(e)
+  if (isRotateDialActive.value && !isDirectDialDragging && !store.slicingInProgress) {
+    const info = getActiveDialBoundsAndCenter()
+    let nextHovered = false
+    if (info) {
+      const axis = activeDialAxis.value
+      const { outerRadius, innerRadius } = getActiveDialRadii(axis, info.bounds)
+      const planeCenter = info.center.clone()
+      if (axis === 'Z') {
+        planeCenter.z = Math.max(0.06, info.bounds.min[2] + 0.06)
+      }
+      const hit = intersectDialPlane(lastPointerNdc, planeCenter, axis)
+      nextHovered = Boolean(
+        hit && hit.radius >= innerRadius * 0.55 && hit.radius <= outerRadius * 1.2,
+      )
+    }
+    if (nextHovered !== dialHovered.value) {
+      dialHovered.value = nextHovered
+      syncRotationDial(false, 0, false)
+      sceneMgr?.requestRender()
+    }
+  } else if (dialHovered.value && !isDirectDialDragging) {
+    dialHovered.value = false
+    syncRotationDial(false, 0, false)
+    sceneMgr?.requestRender()
+  }
   const model = modelRig?.getModelObject()
   if (!sceneMgr || !layOnFaceOverlay || !store.layOnFaceActive || !model) {
     if (hoveredFaceId.value !== null) {
@@ -317,9 +799,84 @@ function onViewportPointerMove(e: PointerEvent) {
 }
 
 function onViewportPointerDown(e: PointerEvent) {
-  if (e.button === 0) {
-    pointerDownPos = { x: e.clientX, y: e.clientY }
+  if (e.button !== 0) return
+  updateLastPointerNdc(e)
+  if (
+    isRotateDialActive.value &&
+    !store.slicingInProgress &&
+    sceneMgr &&
+    modelRig
+  ) {
+    const info = getActiveDialBoundsAndCenter()
+    if (info) {
+      const axis = activeDialAxis.value
+      const { outerRadius, innerRadius } = getActiveDialRadii(axis, info.bounds)
+      const planeCenter = info.center.clone()
+      if (axis === 'Z') {
+        planeCenter.z = Math.max(0.06, info.bounds.min[2] + 0.06)
+      }
+      const hit = intersectDialPlane(lastPointerNdc, planeCenter, axis)
+      if (hit && hit.radius >= innerRadius * 0.55 && hit.radius <= outerRadius * 1.2) {
+        e.stopPropagation()
+        isDirectDialDragging = true
+        isGizmoDragging = true
+        activeGizmoDragMode = 'rotate'
+        pointerDownPos = null
+        sceneMgr.orbitControls.enabled = false
+        sceneMgr.resetOrbitPointerState()
+        store.beginGizmoTransform()
+        store.setActiveRotateAxis(axis.toLowerCase() as 'x' | 'y' | 'z')
+        rotateDragState = {
+          axis,
+          startQuat: modelRig.gizmoProxy.quaternion.clone(),
+          planeCenter,
+          innerRadius,
+          outerRadius,
+          startAngleRad: hit.angleRad,
+          prevRawRad: hit.angleRad,
+          accumDeltaDeg: 0,
+        }
+        syncRotationDial(true, 0, true)
+        updateRotateHudPosition(axis, 0, true)
+        sceneMgr.requestRender()
+        return
+      }
+    }
   }
+  if (
+    !isPreviewSliceActive.value &&
+    !store.layOnFaceActive &&
+    !measureActive.value &&
+    !store.slicingInProgress &&
+    store.gizmoMode === 'translate' &&
+    !(e.ctrlKey || e.metaKey) &&
+    sceneMgr &&
+    modelRig &&
+    !sceneMgr.transformControls.dragging &&
+    !sceneMgr.transformControls.axis &&
+    store.selectedInstanceId
+  ) {
+    const hitPt = hitSelectedInstanceBox(lastPointerNdc)
+    if (hitPt) {
+      e.stopPropagation()
+      sceneMgr.orbitControls.enabled = false
+      sceneMgr.resetOrbitPointerState()
+      planeTranslateDragState = {
+        dragPlane: new THREE.Plane(new THREE.Vector3(0, 0, 1), -hitPt.z),
+        startHit: hitPt.clone(),
+        startPrimaryPos: new THREE.Vector3(
+          store.transform.position_mm.x,
+          store.transform.position_mm.y,
+          store.transform.position_mm.z,
+        ),
+        startPointer: { x: e.clientX, y: e.clientY },
+        moved: false,
+      }
+      pointerDownPos = { x: e.clientX, y: e.clientY }
+      return
+    }
+  }
+  pointerDownPos = { x: e.clientX, y: e.clientY }
 }
 
 function onViewportPointerUp(e: PointerEvent) {
@@ -359,14 +916,43 @@ function onViewportPointerUp(e: PointerEvent) {
 
   if (!layOnFaceOverlay || !store.layOnFaceActive) {
     if (!isPreviewSliceActive.value && !store.slicingInProgress && !isGizmoDragging && modelRig) {
+      const targets: THREE.Object3D[] = [model]
       const extrasRoot = modelRig.getExtraInstancesRoot()
       if (extrasRoot.children.length > 0) {
-        measureRaycaster.setFromCamera(ndc, sceneMgr.camera)
-        const hits = measureRaycaster.intersectObject(extrasRoot, true)
-        const hitId = hits[0]?.object?.userData?.instanceId
-        if (typeof hitId === 'string' && hitId) {
-          store.selectInstance(hitId)
+        targets.push(extrasRoot)
+      }
+      measureRaycaster.setFromCamera(ndc, sceneMgr.camera)
+      const isPickable = (obj: THREE.Object3D): boolean => {
+        let cur: THREE.Object3D | null = obj
+        while (cur) {
+          if (!cur.visible || cur.userData?.isOutline === true) return false
+          cur = cur.parent
         }
+        return true
+      }
+      const hits = measureRaycaster
+        .intersectObjects(targets, true)
+        .filter((hit) => isPickable(hit.object))
+      if (hits.length > 0) {
+        let hitId: string | null = null
+        let cur: THREE.Object3D | null = hits[0].object
+        while (cur) {
+          if (typeof cur.userData?.instanceId === 'string' && cur.userData.instanceId) {
+            hitId = cur.userData.instanceId
+            break
+          }
+          cur = cur.parent
+        }
+        const resolvedId = hitId ?? primaryRigInstanceId.value
+        if (resolvedId) {
+          if (e.ctrlKey || e.metaKey) {
+            store.toggleSelectInstance(resolvedId)
+          } else {
+            store.selectInstance(resolvedId)
+          }
+        }
+      } else if (!(e.ctrlKey || e.metaKey) && store.selectedInstanceIds.length > 0) {
+        store.clearSelection()
       }
     }
     return
@@ -425,6 +1011,8 @@ function handleKeyDown(e: KeyboardEvent) {
       store.setClipPreviewEnabled(false)
     } else if (store.gizmoMode !== 'view') {
       store.setGizmoMode('view')
+    } else if (store.selectedInstanceIds.length > 0) {
+      store.clearSelection()
     }
   } else if (e.key === 'm' || e.key === 'M') {
     if (store.slicingInProgress) return
@@ -439,6 +1027,15 @@ function handleKeyDown(e: KeyboardEvent) {
   } else if (e.key === 'g' || e.key === 'G') {
     if (store.slicingInProgress) return
     store.setGizmoMode('translate')
+  } else if (store.gizmoMode === 'rotate' && isRotateDialActive.value && !isGizmoDragging && (e.key === 'x' || e.key === 'X')) {
+    if (store.slicingInProgress) return
+    setActiveDialAxis('X')
+  } else if (store.gizmoMode === 'rotate' && isRotateDialActive.value && !isGizmoDragging && (e.key === 'y' || e.key === 'Y')) {
+    if (store.slicingInProgress) return
+    setActiveDialAxis('Y')
+  } else if (store.gizmoMode === 'rotate' && isRotateDialActive.value && !isGizmoDragging && (e.key === 'z' || e.key === 'Z')) {
+    if (store.slicingInProgress) return
+    setActiveDialAxis('Z')
   } else if (e.key === 'r' || e.key === 'R') {
     if (store.slicingInProgress) return
     store.setGizmoMode('rotate')
@@ -464,14 +1061,20 @@ function onDragLeave(e: DragEvent) {
   }
 }
 
+async function uploadFilesSequentially(files: FileList | File[]) {
+  const list = Array.from(files)
+  for (const file of list) {
+    await store.handleModelUpload(file)
+  }
+}
+
 function onDrop(e: DragEvent) {
   if (isTauriRuntime()) return
   e.preventDefault()
   e.stopPropagation()
   isDragOver.value = false
-  const file = e.dataTransfer?.files?.[0]
-  if (file) {
-    void store.handleModelUpload(file)
+  if (e.dataTransfer?.files?.length) {
+    void uploadFilesSequentially(e.dataTransfer.files)
   }
 }
 
@@ -485,9 +1088,8 @@ function triggerFilePicker() {
 
 function onFilePicked(e: Event) {
   const input = e.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (file) {
-    void store.handleModelUpload(file)
+  if (input.files?.length) {
+    void uploadFilesSequentially(input.files)
   }
   input.value = ''
 }
@@ -499,7 +1101,20 @@ onMounted(() => {
   sceneMgr = new SceneManager(el)
   store.setMaxTextureSize(sceneMgr.renderer.capabilities.maxTextureSize)
   modelRig = new ModelRig(sceneMgr.scene)
+  modelRig.setOutlineViewportSize(el.clientWidth || 1280, el.clientHeight || 720)
+  if (typeof ResizeObserver !== 'undefined') {
+    outlineResizeObserver = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect
+      if (rect && modelRig) {
+        modelRig.setOutlineViewportSize(rect.width, rect.height)
+        sceneMgr?.requestRender()
+      }
+    })
+    outlineResizeObserver.observe(el)
+  }
   layOnFaceOverlay = new LayOnFaceOverlay(modelRig.modelNode)
+  selectionOverlay = new SelectionOverlay(sceneMgr.scene)
+  rotationDial = new RotationDialOverlay(sceneMgr.scene)
   sliceClipPreview = new SliceClipPreview(sceneMgr.scene, modelRig)
   measureTool = new MeasureTool(sceneMgr.scene)
 
@@ -551,31 +1166,44 @@ onMounted(() => {
 
   const dom = sceneMgr.renderer.domElement
   dom.addEventListener('pointermove', onViewportPointerMove)
-  dom.addEventListener('pointerdown', onViewportPointerDown)
+  window.addEventListener('pointermove', onWindowPointerMove, true)
+  window.addEventListener('pointerup', onWindowPointerUp, true)
+  dom.addEventListener('pointerdown', onViewportPointerDown, true)
   dom.addEventListener('pointerup', onViewportPointerUp)
   dom.addEventListener('pointercancel', onViewportPointerCancel)
   window.addEventListener('blur', onViewportPointerCancel)
   window.addEventListener('keydown', handleKeyDown)
 
-  if (store.uploadedModel?.preview_mesh_url) {
-    void loadGlbModel(store.loadRevision)
+  if (store.uploadedModel?.preview_mesh_url || Object.keys(store.modelsById).length > 0) {
+    syncModelTemplates()
   }
   sceneMgr.setActive(true)
 })
 
 onBeforeUnmount(() => {
-  glbAbortController?.abort()
+  for (const ctrl of loadingModelControllers.values()) {
+    ctrl.abort()
+  }
+  loadingModelControllers.clear()
   cancelGizmoDrag()
   window.removeEventListener('keydown', handleKeyDown)
   window.removeEventListener('blur', onViewportPointerCancel)
+  window.removeEventListener('pointermove', onWindowPointerMove, true)
+  window.removeEventListener('pointerup', onWindowPointerUp, true)
   if (sceneMgr) {
     const dom = sceneMgr.renderer.domElement
     dom.removeEventListener('pointermove', onViewportPointerMove)
-    dom.removeEventListener('pointerdown', onViewportPointerDown)
+    dom.removeEventListener('pointerdown', onViewportPointerDown, true)
     dom.removeEventListener('pointerup', onViewportPointerUp)
     dom.removeEventListener('pointercancel', onViewportPointerCancel)
   }
+  outlineResizeObserver?.disconnect()
+  outlineResizeObserver = null
   layOnFaceOverlay?.dispose()
+  selectionOverlay?.dispose()
+  selectionOverlay = null
+  rotationDial?.dispose()
+  rotationDial = null
   sliceClipPreview?.dispose()
   measureTool?.dispose()
   modelRig?.dispose()
@@ -592,11 +1220,11 @@ watch(
 )
 
 watch(
-  () => store.loadRevision,
-  (revision) => {
+  () => [store.loadRevision, store.viewPrimaryModelId, Object.keys(store.modelsById).join(',')],
+  () => {
     measureActive.value = false
     clearMeasurePoints()
-    void loadGlbModel(revision)
+    syncModelTemplates()
   },
 )
 
@@ -616,12 +1244,14 @@ watch(
     store.viewTransform.shrinkage.z,
     store.boundsBlocked,
     store.selectedInstanceId,
+    store.selectedInstanceIds,
     store.instances,
     store.viewExtraInstances,
     isPreviewSliceActive.value,
   ],
   () => {
     syncRigFromStore()
+    updateGizmoState()
   },
   { deep: true },
 )
@@ -664,6 +1294,7 @@ watch(
     }
     updateGizmoState()
     updateSliceClipState()
+    syncRigFromStore()
     sceneMgr?.requestRender()
   },
 )
@@ -703,6 +1334,7 @@ watch(
       ref="fileInputRef"
       type="file"
       accept=".stl,.step,.stp"
+      multiple
       class="sr-only"
       @change="onFilePicked"
     />
@@ -738,21 +1370,32 @@ watch(
       >
         <Move3d :size="16" />
       </UiButton>
-      <UiButton
-        variant="icon"
-        class="hud-icon-btn"
-        :active="
-          store.gizmoMode === 'rotate' &&
-          !store.layOnFaceActive &&
-          !store.clipPreviewEnabled
-        "
-        :disabled="!store.uploadedModel || store.slicingInProgress"
-        title="旋转 (R)"
-        aria-label="旋转"
-        @click="store.setGizmoMode('rotate')"
-      >
-        <Rotate3d :size="16" />
-      </UiButton>
+      <div class="rotate-tool-anchor">
+        <UiButton
+          variant="icon"
+          class="hud-icon-btn"
+          :active="
+            store.gizmoMode === 'rotate' &&
+            !store.layOnFaceActive &&
+            !store.clipPreviewEnabled
+          "
+          :disabled="!store.uploadedModel || store.slicingInProgress"
+          title="旋转 (R)"
+          aria-label="旋转"
+          @click="store.setGizmoMode('rotate')"
+        >
+          <Rotate3d :size="16" />
+        </UiButton>
+        <div v-if="isRotateDialActive" class="rotate-axis-bar" role="group" aria-label="旋转轴向">
+          <UiSegmented
+            :model-value="activeDialAxis"
+            :options="rotateAxisOptions"
+            :disabled="store.slicingInProgress"
+            aria-label="旋转轴向"
+            @update:model-value="setActiveDialAxis"
+          />
+        </div>
+      </div>
       <UiButton
         variant="icon"
         class="hud-icon-btn"
@@ -841,6 +1484,15 @@ watch(
       >
         <Focus :size="16" />
       </UiButton>
+    </div>
+
+    <div
+      v-if="rotateHud.visible"
+      class="rotate-readout-hud mono tabular-nums"
+      :style="{ left: `${rotateHud.x}px`, top: `${rotateHud.y}px` }"
+      role="status"
+    >
+      {{ rotateHud.text }}
     </div>
 
     <div v-if="measureActive" class="measure-hud" role="status">
@@ -950,7 +1602,7 @@ watch(
     <div v-if="isDragOver || store.externalDragOver" class="drag-overlay">
       <div class="drag-overlay-box">
         <Upload :size="24" />
-        <span>松开鼠标立即打开模型</span>
+        <span>{{ store.instances.length > 0 ? '松开鼠标添加到当前打印盘' : '松开鼠标立即打开模型' }}</span>
       </div>
     </div>
 
@@ -1271,6 +1923,49 @@ watch(
 
 .progress-fill.indeterminate {
   animation: progressPulse 1.2s ease-in-out infinite;
+}
+
+.rotate-tool-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.rotate-axis-bar {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: 150px;
+  z-index: 15;
+  padding: 3px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-hud);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-hud);
+  white-space: nowrap;
+}
+
+.rotate-axis-bar :deep(.ui-segmented) {
+  width: 100%;
+  border: none;
+  background: transparent;
+}
+
+.rotate-readout-hud {
+  position: absolute;
+  z-index: 20;
+  pointer-events: none;
+  padding: 3px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-hud);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-hud);
+  color: var(--text-primary);
+  font-size: var(--font-size-caption);
+  white-space: nowrap;
 }
 
 .vp-error-toast {

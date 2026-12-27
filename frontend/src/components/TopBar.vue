@@ -45,6 +45,9 @@ const statusInfo = computed<UiTelemetryStatus>(() => {
   if (store.boundsBlocked) {
     return { tone: 'error', text: '越界' }
   }
+  if (store.shellThicknessBlocked) {
+    return { tone: 'error', text: '参数错误' }
+  }
   if (store.sliceError) {
     return { tone: 'error', text: '切片失败' }
   }
@@ -75,28 +78,44 @@ const healthText = computed(() => {
   return store.health.cascadio_available ? '在线 · STEP 就绪' : '在线 · 仅 STL'
 })
 
+const platePickerLabel = computed(() => {
+  if (store.instances.length > 0) return `盘面 · ${store.instances.length} 个模型`
+  if (store.uploadedModel) return store.uploadedModel.filename
+  return '未打开模型'
+})
+
 const ctaTitle = computed(() => {
   if (store.boundsBlocked) return '模型超出打印缸范围'
+  if (store.shellThicknessBlocked) return '顶层厚与底层厚必须为层厚的整数倍（或 0）'
   if (!store.uploadedModel) return '请先打开模型'
   if (store.uploadState.uploading || !store.meshVertices?.length) return '模型正在准备中'
   return store.canStartSlice ? '提交异步切片任务' : '当前无法开始切片'
 })
 
-function triggerFileOpen() {
+let pendingAppendMode: boolean | undefined
+
+function triggerFileOpen(options?: { append?: boolean }) {
   fileMenuOpen.value = false
   localPathOpen.value = false
   if (isTauri) {
-    void store.pickAndOpenModel()
+    void store.pickAndOpenModel(options)
     return
   }
+  pendingAppendMode = options?.append
   fileInputRef.value?.click()
 }
 
 function onFileChange(e: Event) {
   const input = e.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (file) {
-    void store.handleModelUpload(file)
+  const files = input.files ? Array.from(input.files) : []
+  const mode = pendingAppendMode
+  pendingAppendMode = undefined
+  if (files.length > 0) {
+    void (async () => {
+      for (let i = 0; i < files.length; i++) {
+        await store.handleModelUpload(files[i], i === 0 ? { append: mode } : { append: true })
+      }
+    })()
   }
   input.value = ''
 }
@@ -120,6 +139,10 @@ function refreshHealth() {
 
 function onOpenModelShortcut() {
   triggerFileOpen()
+}
+
+function onAddModelShortcut() {
+  triggerFileOpen({ append: true })
 }
 
 async function syncWindowMaximized() {
@@ -193,6 +216,7 @@ onMounted(() => {
   document.addEventListener('pointerdown', onDocumentPointerDown)
   window.addEventListener('keydown', onWindowKeyDown)
   window.addEventListener('bjam:open-model', onOpenModelShortcut)
+  window.addEventListener('bjam:add-model', onAddModelShortcut)
   void setupWindowState()
 })
 
@@ -202,6 +226,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   window.removeEventListener('keydown', onWindowKeyDown)
   window.removeEventListener('bjam:open-model', onOpenModelShortcut)
+  window.removeEventListener('bjam:add-model', onAddModelShortcut)
 })
 </script>
 
@@ -211,6 +236,7 @@ onBeforeUnmount(() => {
       ref="fileInputRef"
       type="file"
       accept=".stl,.step,.stp"
+      multiple
       class="sr-only"
       @change="onFileChange"
     />
@@ -230,11 +256,11 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="file-main"
-          :title="store.uploadedModel?.filename ?? '选择 .stl / .step 模型'"
-          @click="triggerFileOpen"
+          :title="store.instances.length > 0 ? `${platePickerLabel}（点击打开或添加模型）` : (store.uploadedModel?.filename ?? '选择 .stl / .step 模型')"
+          @click="triggerFileOpen()"
         >
           <FolderOpen :size="14" />
-          <span class="file-name">{{ store.uploadedModel?.filename ?? '未打开模型' }}</span>
+          <span class="file-name">{{ platePickerLabel }}</span>
         </button>
         <button
           type="button"
@@ -252,9 +278,19 @@ onBeforeUnmount(() => {
             <span>·</span>
             {{ store.uploadedModel.cached ? '缓存命中' : '已解析' }}
           </div>
-          <button type="button" class="menu-item" role="menuitem" @click="triggerFileOpen">
+          <button type="button" class="menu-item" role="menuitem" @click="triggerFileOpen({ append: true })">
             <FolderOpen :size="14" />
-            <span>选择模型文件</span>
+            <span>{{ store.instances.length > 0 ? '添加模型到当前盘' : '选择模型文件' }}</span>
+          </button>
+          <button
+            v-if="store.instances.length > 0"
+            type="button"
+            class="menu-item"
+            role="menuitem"
+            @click="triggerFileOpen({ append: false })"
+          >
+            <FolderOpen :size="14" />
+            <span>替换当前盘面模型</span>
           </button>
           <button
             v-if="!isTauri"
@@ -264,7 +300,7 @@ onBeforeUnmount(() => {
             @click="openLocalPathPanel"
           >
             <Link :size="14" />
-            <span>通过本地路径打开</span>
+            <span>{{ store.instances.length > 0 ? '通过本地路径添加' : '通过本地路径打开' }}</span>
           </button>
           <button type="button" class="menu-item" role="menuitem" @click="refreshHealth">
             <RefreshCw :size="14" />

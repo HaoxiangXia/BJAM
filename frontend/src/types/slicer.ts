@@ -105,6 +105,7 @@ export interface PlateInstance {
   label: string
   modelId: string
   transform: ModelTransform
+  visible?: boolean
 }
 
 export interface SliceJobItemRequest {

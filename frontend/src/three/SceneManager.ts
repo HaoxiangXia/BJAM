@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
 import type { CameraViewPreset, Vec3 } from '../types/slicer'
+import { readSelectionColors } from './SelectionOverlay'
 
 // Enforce global Z-Up coordinate system before instantiating cameras or scenes (brief-v2.md §1)
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1)
@@ -241,6 +242,88 @@ export function restrictRotateGizmoToSingleAxes(transformControls: TransformCont
   })
 }
 
+const INDUSTRIAL_GIZMO_COLORS = {
+  X: 0xb86b6b,
+  Y: 0x6b9e78,
+  Z: 0x5b8bd9,
+  NEUTRAL: 0x8b949e,
+} as const
+
+function recolorGizmoHandle(
+  handle: THREE.Object3D,
+  hex: number,
+  opacity: number,
+): void {
+  const mat = (handle as THREE.Mesh).material as
+    | (THREE.Material & {
+        color?: THREE.Color
+        _color?: THREE.Color
+        _opacity?: number
+      })
+    | undefined
+  if (!mat || !mat.color) return
+  mat.color.setHex(hex)
+  mat._color = mat.color.clone()
+  mat.opacity = opacity
+  mat._opacity = opacity
+  mat.transparent = opacity < 1
+  mat.needsUpdate = true
+}
+
+/**
+ * Reskins TransformControls translate/scale gizmo handles into muted industrial
+ * tones matching the charcoal metal workbench and swaps Three.js's hardcoded
+ * neon yellow hover highlight (`0xffff00`) to `--accent-primary`.
+ */
+export function styleIndustrialGizmo(transformControls: TransformControls): void {
+  const { accent } = readSelectionColors()
+  const helperRoot = transformControls.getHelper() as unknown as THREE.Object3D
+
+  const styleModeGroup = (modeGroup: THREE.Object3D | undefined) => {
+    if (!modeGroup) return
+    for (const child of modeGroup.children) {
+      const name = child.name
+      if (name === 'X') recolorGizmoHandle(child, INDUSTRIAL_GIZMO_COLORS.X, 0.78)
+      else if (name === 'Y') recolorGizmoHandle(child, INDUSTRIAL_GIZMO_COLORS.Y, 0.78)
+      else if (name === 'Z') recolorGizmoHandle(child, INDUSTRIAL_GIZMO_COLORS.Z, 0.82)
+      else if (name === 'YZ') recolorGizmoHandle(child, INDUSTRIAL_GIZMO_COLORS.X, 0.24)
+      else if (name === 'XZ') recolorGizmoHandle(child, INDUSTRIAL_GIZMO_COLORS.Y, 0.24)
+      else if (name === 'XY') recolorGizmoHandle(child, INDUSTRIAL_GIZMO_COLORS.Z, 0.24)
+      else if (name === 'XYZ') recolorGizmoHandle(child, INDUSTRIAL_GIZMO_COLORS.NEUTRAL, 0.42)
+    }
+  }
+
+  helperRoot.traverse((obj) => {
+    const maybeGizmo = obj as unknown as {
+      gizmo?: { translate?: THREE.Object3D; scale?: THREE.Object3D }
+      updateMatrixWorld?: (force?: boolean) => void
+    }
+    if (!maybeGizmo.gizmo) return
+    styleModeGroup(maybeGizmo.gizmo.translate)
+    styleModeGroup(maybeGizmo.gizmo.scale)
+
+    if (typeof maybeGizmo.updateMatrixWorld === 'function') {
+      const origUpdate = maybeGizmo.updateMatrixWorld.bind(obj)
+      maybeGizmo.updateMatrixWorld = (force?: boolean) => {
+        origUpdate(force)
+        const targets = [maybeGizmo.gizmo?.translate, maybeGizmo.gizmo?.scale]
+        for (const group of targets) {
+          if (!group) continue
+          for (const child of group.children) {
+            const mat = (child as THREE.Mesh).material as
+              | (THREE.Material & { color?: THREE.Color })
+              | undefined
+            if (mat?.color && mat.color.getHex() === 0xffff00) {
+              mat.color.setHex(accent)
+              mat.opacity = 1.0
+            }
+          }
+        }
+      }
+    }
+  })
+}
+
 export class SceneManager {
   readonly scene: THREE.Scene
   readonly perspectiveCamera: THREE.PerspectiveCamera
@@ -400,6 +483,7 @@ export class SceneManager {
     this.transformControls.setSpace('world')
     this.transformControls.setSize(0.85)
     restrictRotateGizmoToSingleAxes(this.transformControls)
+    styleIndustrialGizmo(this.transformControls)
     this.transformControls.addEventListener('axis-changed', this.onTransformAxisChanged)
     this.transformControls.addEventListener('change', this.onTransformChange)
     this.transformControls.addEventListener('dragging-changed', this.onTransformChange)

@@ -204,6 +204,7 @@ describe('Phase 4 business assembly', () => {
         .filter((node) => node.props.class === 'ui-section-title')
         .map((node) => textOf(node))
       expect(sectionTitles).toEqual([
+        '盘面模型 (0)',
         '模型变换',
         '批量排版',
         '打印缸尺寸',
@@ -647,5 +648,311 @@ describe('Phase 4 business assembly', () => {
       app.unmount()
     }
     expect(typeof App).toBe('object')
+  })
+
+  it('supports heterogeneous multi-model append, independent volume, Undo/Redo, preview snapshot and explicit replace', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    const modelA: UploadedModel = { ...model, model_id: 'mdl_a', filename: 'partA.step', volume_mm3: 8000 }
+    const modelB: UploadedModel = {
+      ...model,
+      model_id: 'mdl_b',
+      filename: 'partB.stl',
+      format: 'stl',
+      raw_extents_mm: [10, 10, 10],
+      volume_mm3: 1000,
+    }
+    const vertsA = new Float32Array([
+      -10, -10, -10, 10, -10, -10, 10, 10, -10, -10, 10, -10,
+      -10, -10, 10, 10, -10, 10, 10, 10, 10, -10, 10, 10,
+    ])
+    const vertsB = new Float32Array([
+      -5, -5, -5, 5, -5, -5, 5, 5, -5, -5, 5, -5,
+      -5, -5, 5, 5, -5, 5, 5, 5, 5, -5, 5, 5,
+    ])
+
+    // Seed model A via openModelByPath
+    vi.spyOn(api, 'openModelByPath')
+      .mockResolvedValueOnce(modelA)
+      .mockResolvedValueOnce(modelB)
+      .mockResolvedValueOnce({ ...modelB, model_id: 'mdl_c', filename: 'partC.stl' })
+
+    await store.handleOpenLocalPath('/partA.step', { append: false })
+    store.onPreviewMeshLoaded(vertsA, store.loadRevision, modelA.model_id)
+    expect(store.instances).toHaveLength(1)
+    expect(store.processAnalytics.sinteredMassG).toBeCloseTo(8.0 * 7.9, 2)
+
+    // Importing second model WITHOUT explicit append=false appends and keeps model A
+    await store.handleOpenLocalPath('/partB.stl')
+    store.onPreviewMeshLoaded(vertsB, store.loadRevision, modelB.model_id)
+    expect(store.instances).toHaveLength(2)
+    expect(store.instances.map((i) => i.modelId)).toEqual(['mdl_a', 'mdl_b'])
+    expect(store.instanceDiagnostics.collisionCount).toBe(0)
+    expect(store.instanceDiagnostics.anyOutOfBounds).toBe(false)
+    expect(store.processAnalytics.sinteredMassG).toBeCloseTo((8.0 + 1.0) * 7.9, 2)
+    expect(store.canStartSlice).toBe(true)
+
+    // Slice heterogeneous items and verify preview snapshot preserves both modelIds
+    const sliceSpy = vi.spyOn(api, 'createSliceJob').mockResolvedValue({
+      job_id: 'job_hetero',
+      status: 'queued',
+      estimated_layers: 2,
+      image_width_px: 20,
+      image_height_px: 20,
+    })
+    vi.spyOn(api, 'fetchSliceJobStatus').mockResolvedValue({
+      ...completedJob,
+      job_id: 'job_hetero',
+      model_id: 'mdl_a',
+      status: 'completed',
+      total_layers: 2,
+      completed_layers: 2,
+      layers_meta: [
+        { index: 0, z_mm: 0.05, coverage_pct: 10 },
+        { index: 1, z_mm: 0.15, coverage_pct: 10 },
+      ],
+    })
+    vi.spyOn(api, 'fetchSliceLayerBlob').mockResolvedValue(new Blob())
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => ({ width: 20, height: 20, close: vi.fn() } as ImageBitmap)))
+
+    await store.startSlice()
+    expect(sliceSpy.mock.calls[0][0].items?.map((item) => item.model_id)).toEqual(['mdl_a', 'mdl_b'])
+    store.sliceJob = {
+      ...completedJob,
+      job_id: 'job_hetero',
+      model_id: 'mdl_a',
+      status: 'completed',
+      total_layers: 2,
+      completed_layers: 2,
+      layers_meta: [
+        { index: 0, z_mm: 0.05, coverage_pct: 10 },
+        { index: 1, z_mm: 0.15, coverage_pct: 10 },
+      ],
+    }
+    store.setClipPreviewEnabled(true)
+    expect(store.viewPrimaryModelId).toBe('mdl_a')
+    expect(store.viewExtraInstances).toHaveLength(1)
+    expect(store.viewExtraInstances[0].modelId).toBe('mdl_b')
+
+    // Undo appending model B -> back to model A only, Redo restores model B
+    store.undoTransform()
+    expect(store.instances).toHaveLength(1)
+    expect(store.uploadedModel?.model_id).toBe('mdl_a')
+    store.redoTransform()
+    expect(store.instances).toHaveLength(2)
+    expect(store.uploadedModel?.model_id).toBe('mdl_b')
+
+    // Explicit replace clears existing plate
+    await store.handleOpenLocalPath('/partC.stl', { append: false })
+    expect(store.instances).toHaveLength(1)
+    expect(store.uploadedModel?.model_id).toBe('mdl_c')
+    expect(Object.keys(store.modelsById)).toEqual(['mdl_c'])
+  })
+
+  it('supports single-select, deselect, Ctrl+click multi-select, group Gizmo move + undo, and batch delete', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    store.generateArrayCopies(3, 1, 1, 4)
+    expect(store.instances).toHaveLength(3)
+    const [i1, i2, i3] = store.instances
+
+    // Single select switches to only i2
+    store.selectInstance(i2.id)
+    expect(store.selectedInstanceId).toBe(i2.id)
+    expect(store.selectedInstanceIds).toEqual([i2.id])
+
+    // Ctrl+click toggles i3 into multi-selection
+    store.toggleSelectInstance(i3.id)
+    expect(store.selectedInstanceId).toBe(i3.id)
+    expect(store.selectedInstanceIds).toEqual([i2.id, i3.id])
+    expect(store.isInstanceSelected(i1.id)).toBe(false)
+    expect(store.isInstanceSelected(i2.id)).toBe(true)
+    expect(store.isInstanceSelected(i3.id)).toBe(true)
+
+    // Multi-select Gizmo drag moves both i2 and i3 by exact delta, leaves i1 untouched, undoes in 1 step
+    const before1X = i1.transform.position_mm.x
+    const before2X = i2.transform.position_mm.x
+    const before3X = i3.transform.position_mm.x
+    store.beginGizmoTransform()
+    store.syncTransformFromGizmo(
+      { x: before3X + 12.5, y: i3.transform.position_mm.y, z: i3.transform.position_mm.z },
+      { ...i3.transform.rotation_deg },
+    )
+    store.finishGizmoTransform('translate')
+    expect(store.instances[0].transform.position_mm.x).toBeCloseTo(before1X, 3)
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(before2X + 12.5, 3)
+    expect(store.instances[2].transform.position_mm.x).toBeCloseTo(before3X + 12.5, 3)
+
+    store.undoTransform()
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(before2X, 3)
+    expect(store.instances[2].transform.position_mm.x).toBeCloseTo(before3X, 3)
+    store.redoTransform()
+    expect(store.instances[1].transform.position_mm.x).toBeCloseTo(before2X + 12.5, 3)
+    expect(store.instances[2].transform.position_mm.x).toBeCloseTo(before3X + 12.5, 3)
+
+    // Batch delete removes selected subset (2 of 3) in 1 step
+    store.removeSelectedInstances()
+    expect(store.instances).toHaveLength(1)
+    expect(store.instances[0].id).toBe(i1.id)
+    store.undoTransform()
+    expect(store.instances).toHaveLength(3)
+
+    // Clear selection keeps uploadedModel active while disabling per-instance transform controls
+    store.clearSelection()
+    expect(store.selectedInstanceId).toBeNull()
+    expect(store.selectedInstanceIds).toEqual([])
+    expect(store.uploadedModel).not.toBeNull()
+    expect(store.canStartSlice).toBe(true)
+
+    // Ctrl+click toggles i1 back in, clicking again deselects cleanly
+    store.toggleSelectInstance(i1.id)
+    expect(store.selectedInstanceIds).toEqual([i1.id])
+    store.toggleSelectInstance(i1.id)
+    expect(store.selectedInstanceIds).toEqual([])
+    expect(store.selectedInstanceId).toBeNull()
+
+    // Refuses to delete all instances if all are selected
+    store.selectInstance(store.instances[0].id)
+    store.toggleSelectInstance(store.instances[1].id)
+    store.toggleSelectInstance(store.instances[2].id)
+    store.removeSelectedInstances()
+    expect(store.instances).toHaveLength(3)
+
+    // ParamPanel chip Ctrl+click & warning display for non-multiple shell thickness
+    const { host, app } = mount(ParamPanel, pinia)
+    try {
+      store.clearSelection()
+      await nextTick()
+      expect(textOf(host)).toContain('未选中模型')
+      store.updateSliceParam('layer_height_um', 100)
+      store.updateSliceParam('top_thickness_mm', 1.05)
+      await nextTick()
+      expect(store.shellThicknessBlocked).toBe(true)
+      expect(store.canStartSlice).toBe(false)
+      expect(textOf(host)).toContain('壳体厚度校验失败')
+      store.updateSliceParam('top_thickness_mm', 0)
+      store.updateSliceParam('bottom_thickness_mm', 0)
+      await nextTick()
+      expect(store.shellThicknessBlocked).toBe(false)
+      expect(store.canStartSlice).toBe(true)
+    } finally {
+      app.unmount()
+    }
+  })
+
+  it('blocks slicing and updates TopBar/StatusBar when top or bottom thickness is not a layer multiple', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    store.updateSliceParam('layer_height_um', 25)
+    store.updateSliceParam('top_thickness_mm', 0.075)
+    store.updateSliceParam('bottom_thickness_mm', 0.05)
+    expect(store.sliceParams.top_thickness_mm).toBeCloseTo(0.075, 4)
+    expect(store.shellThicknessBlocked).toBe(false)
+    expect(store.canStartSlice).toBe(true)
+
+    store.updateSliceParam('bottom_thickness_mm', 0.06)
+    expect(store.shellThicknessBlocked).toBe(true)
+    expect(store.canStartSlice).toBe(false)
+
+    const top = mount(TopBar, pinia)
+    const status = mount(StatusBar, pinia)
+    try {
+      await nextTick()
+      expect(textOf(top.host)).toContain('参数错误')
+      expect(textOf(status.host)).toContain('壳体厚度非层厚整数倍')
+    } finally {
+      top.app.unmount()
+      status.app.unmount()
+    }
+  })
+
+  it('syncs ParamPanel 盘面模型 (N) outliner, visibility eye toggle, and TopBar count label', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    const modelA: UploadedModel = { ...model, model_id: 'mdl_a', filename: 'impeller_v4.step', format: 'step', volume_mm3: 5000 }
+    const modelB: UploadedModel = { ...model, model_id: 'mdl_b', filename: 'gear_ring.stl', format: 'stl', volume_mm3: 3000 }
+    vi.spyOn(api, 'openModelByPath')
+      .mockResolvedValueOnce(modelA)
+      .mockResolvedValueOnce(modelB)
+
+    await store.handleOpenLocalPath('/impeller_v4.step', { append: false })
+    await store.handleOpenLocalPath('/gear_ring.stl')
+
+    const panel = mount(ParamPanel, pinia)
+    const top = mount(TopBar, pinia)
+    try {
+      await nextTick()
+      expect(textOf(panel.host)).toContain('盘面模型 (2)')
+      expect(textOf(panel.host)).toContain('impeller_v4.step')
+      expect(textOf(panel.host)).toContain('gear_ring.stl')
+      expect(textOf(panel.host)).toContain('STEP')
+      expect(textOf(panel.host)).toContain('STL')
+      expect(textOf(top.host)).toContain('盘面 · 2 个模型')
+
+      const rows = nodesOf(panel.host).filter((node) =>
+        String(node.props.class ?? '').includes('plate-model-row'),
+      )
+      expect(rows).toHaveLength(2)
+      expect(String(rows[1].props.class)).toContain('selected')
+
+      // Click first row -> single-select modelA
+      rows[0].dispatch('onClick', { ctrlKey: false, metaKey: false })
+      await nextTick()
+      expect(store.selectedInstanceIds).toEqual([store.instances[0].id])
+      expect(String(rows[0].props.class)).toContain('selected')
+
+      // Ctrl+click second row -> multi-select both
+      rows[1].dispatch('onClick', { ctrlKey: true, metaKey: false })
+      await nextTick()
+      expect(store.selectedInstanceIds).toEqual([store.instances[0].id, store.instances[1].id])
+
+      // Toggle visibility eye on first row (does not mark slice dirty or enter undo stack)
+      const eyeBtns = nodesOf(panel.host).filter((node) =>
+        String(node.props.class ?? '').includes('plate-eye-btn'),
+      )
+      expect(eyeBtns).toHaveLength(2)
+      eyeBtns[0].dispatch('onClick', { stopPropagation() {} })
+      await nextTick()
+      expect(store.isInstanceVisible(store.instances[0].id)).toBe(false)
+      expect(String(rows[0].props.class)).toContain('hidden')
+      expect(eyeBtns[0].props['aria-pressed']).toBe(false)
+      eyeBtns[0].dispatch('onClick', { stopPropagation() {} })
+      await nextTick()
+      expect(store.isInstanceVisible(store.instances[0].id)).toBe(true)
+    } finally {
+      panel.app.unmount()
+      top.app.unmount()
+    }
+  })
+
+  it('highlights active rotate axis cell in ParamPanel and updates StatusBar hint in rotate mode', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    const panel = mount(ParamPanel, pinia)
+    const status = mount(StatusBar, pinia)
+    try {
+      store.setGizmoMode('translate')
+      await nextTick()
+      expect(textOf(status.host)).toContain('拖动选框/模型 水平平移 · 拖动箭头 单轴移动 · Esc 取消')
+
+      store.setGizmoMode('rotate')
+      store.setActiveRotateAxis('z')
+      await nextTick()
+      expect(textOf(status.host)).toContain('拖动刻度盘 5°吸附 · 盘外拖动 自由旋转 · Esc 取消')
+      const activeCells = nodesOf(panel.host).filter((node) =>
+        String(node.props.class ?? '').includes('ui-axis-cell') &&
+        String(node.props.class ?? '').includes('is-active'),
+      )
+      expect(activeCells).toHaveLength(1)
+      expect(textOf(activeCells[0])).toContain('Z')
+
+      store.setGizmoMode('view')
+      await nextTick()
+      expect(store.activeRotateAxis).toBeNull()
+      expect(textOf(status.host)).toContain('F 选底面')
+    } finally {
+      panel.app.unmount()
+      status.app.unmount()
+    }
   })
 })

@@ -112,6 +112,36 @@ export function matchBuildVolumePresetId(volume: Vec3): string {
   return match ? match.id : 'custom'
 }
 
+export function isLayerHeightMultiple(thicknessMm: number, layerHeightUm: number): boolean {
+  if (!Number.isFinite(thicknessMm) || !Number.isFinite(layerHeightUm) || layerHeightUm <= 0) {
+    return false
+  }
+  if (thicknessMm <= 0) return true
+  const layerMm = layerHeightUm / 1000
+  const ratio = thicknessMm / layerMm
+  return Math.abs(ratio - Math.round(ratio)) <= 1e-6
+}
+
+export function validateShellLayerMultiples(
+  sliceParams: Pick<SliceParams, 'layer_height_um' | 'top_thickness_mm' | 'bottom_thickness_mm'>,
+): string[] {
+  const errors: string[] = []
+  const layerMm = sliceParams.layer_height_um / 1000
+  if (
+    sliceParams.top_thickness_mm > 0 &&
+    !isLayerHeightMultiple(sliceParams.top_thickness_mm, sliceParams.layer_height_um)
+  ) {
+    errors.push(`顶层厚 ${sliceParams.top_thickness_mm} mm 必须是层厚 ${layerMm} mm 的整数倍（或 0）`)
+  }
+  if (
+    sliceParams.bottom_thickness_mm > 0 &&
+    !isLayerHeightMultiple(sliceParams.bottom_thickness_mm, sliceParams.layer_height_um)
+  ) {
+    errors.push(`底层厚 ${sliceParams.bottom_thickness_mm} mm 必须是层厚 ${layerMm} mm 的整数倍（或 0）`)
+  }
+  return errors
+}
+
 export function loadPersistedBuildVolume(): Vec3 {
   if (typeof window === 'undefined' || !window.localStorage) {
     return { ...DEFAULT_BUILD_VOLUME }

@@ -9,8 +9,18 @@ import {
   SceneManager,
   disposeObjectHierarchy,
   restrictRotateGizmoToSingleAxes,
+  styleIndustrialGizmo,
 } from '../../three/SceneManager'
 import { LayOnFaceOverlay } from '../../three/LayOnFaceOverlay'
+import {
+  computeInvariantDialRadii,
+  computeSnappedOrFreeAngleDeg,
+  formatRotateReadout,
+  getRotatePlaneBasis,
+  isPointerInDialSnapZone,
+  RotationDialOverlay,
+} from '../../three/RotationDialOverlay'
+import { SelectionOverlay } from '../../three/SelectionOverlay'
 import { SliceClipPreview } from '../../three/SliceClipPreview'
 import type { ModelTransform } from '../../types/slicer'
 import {
@@ -32,7 +42,13 @@ import {
   imageBytes,
   textureBytes,
 } from '../layerCache'
-import { computeLayerZMm, computeSliceEstimates, matchBuildVolumePresetId } from '../slicing'
+import {
+  computeLayerZMm,
+  computeSliceEstimates,
+  isLayerHeightMultiple,
+  matchBuildVolumePresetId,
+  validateShellLayerMultiples,
+} from '../slicing'
 
 describe('V2 4-step transform & dual-layer Three.js AABB parity', () => {
   it('matches dual-layer worldGroup(shrinkage, pos) -> modelNode(u, Euler XYZ) Box3', () => {
@@ -617,7 +633,7 @@ describe('3D slice preview', () => {
       expect(slicePoint.x).toBeCloseTo(mirror_x ? width - x : x, 8)
       expect(slicePoint.y).toBeCloseTo(mirror_y ? height - y : y, 8)
       expect(rig.ghostNode.visible).toBe(true)
-      expect(solid.localToWorld(localPoint.clone()).distanceTo(slicePoint)).toBeLessThan(1e-8)
+      expect(rig.getModelObject()!.localToWorld(localPoint.clone()).distanceTo(slicePoint)).toBeLessThan(1e-8)
       expect(rig.ghostNode.children[0].localToWorld(localPoint.clone()).distanceTo(slicePoint)).toBeLessThan(1e-8)
       expect(rig.validMaterial.clippingPlanes![0].distanceToPoint(slicePoint)).toBeCloseTo(0, 8)
       expect(rig.gizmoProxy.position.toArray()).toEqual([115, 90, 10])
@@ -625,7 +641,7 @@ describe('3D slice preview', () => {
       preview.update({ ...state, enabled: false })
       expect(rig.ghostNode.visible).toBe(false)
       expect(rig.validMaterial.clippingPlanes).toBeNull()
-      expect(solid.localToWorld(localPoint.clone()).distanceTo(new THREE.Vector3(x, y, z))).toBeLessThan(1e-8)
+      expect(rig.getModelObject()!.localToWorld(localPoint.clone()).distanceTo(new THREE.Vector3(x, y, z))).toBeLessThan(1e-8)
       preview.dispose()
       rig.dispose()
       texture.dispose()
@@ -772,6 +788,53 @@ describe('3D slice preview', () => {
     rig.dispose()
     packedTex.dispose()
     rgbaTex.dispose()
+  })
+
+  it('registers multiple distinct model templates in ModelRig and renders heterogeneous extra instances', () => {
+    const scene = new THREE.Scene()
+    const rig = new ModelRig(scene)
+    const meshA = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10))
+    const meshB = new THREE.Mesh(new THREE.BoxGeometry(20, 4, 6))
+    const geoA = meshA.geometry
+    const geoB = meshB.geometry
+
+    rig.registerModelTemplate('mdl_a', meshA)
+    rig.registerModelTemplate('mdl_b', meshB)
+    expect(rig.hasModelTemplate('mdl_a')).toBe(true)
+    expect(rig.hasModelTemplate('mdl_b')).toBe(true)
+
+    rig.setActiveModel('mdl_a')
+    const baseTr: ModelTransform = {
+      position_mm: { x: 20, y: 20, z: 5 },
+      rotation_deg: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      shrinkage: { x: 1, y: 1, z: 1 },
+    }
+    rig.syncExtraInstances([
+      { id: 'inst_b', modelId: 'mdl_b', transform: baseTr, outOfBounds: false, colliding: false },
+    ])
+
+    const activeMeshes: THREE.Mesh[] = []
+    rig.getModelObject()?.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) activeMeshes.push(o as THREE.Mesh)
+    })
+    const extraMeshes: THREE.Mesh[] = []
+    rig.getExtraInstancesRoot().traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) extraMeshes.push(o as THREE.Mesh)
+    })
+    expect(activeMeshes[0].geometry).toBe(geoA)
+    expect(extraMeshes[0].geometry).toBe(geoB)
+
+    // Switch active to mdl_b without losing mdl_a template
+    rig.setActiveModel('mdl_b')
+    const switched: THREE.Mesh[] = []
+    rig.getModelObject()?.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) switched.push(o as THREE.Mesh)
+    })
+    expect(switched[0].geometry).toBe(geoB)
+    expect(rig.hasModelTemplate('mdl_a')).toBe(true)
+
+    rig.dispose()
   })
 })
 
@@ -1048,5 +1111,235 @@ describe('V3 build chamber -Z transparent grid & billboard axis sprites', () => 
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('V4 shell thickness layer-height multiple validation', () => {
+  it('allows zero for top/bottom and validates float-sensitive integer multiples', () => {
+    expect(isLayerHeightMultiple(0, 100)).toBe(true)
+    expect(isLayerHeightMultiple(0.3, 100)).toBe(true)
+    expect(isLayerHeightMultiple(0.075, 25)).toBe(true)
+    expect(isLayerHeightMultiple(1.05, 100)).toBe(false)
+    expect(isLayerHeightMultiple(0.25, 100)).toBe(false)
+    expect(isLayerHeightMultiple(0.1, 30)).toBe(false)
+
+    expect(
+      validateShellLayerMultiples({
+        layer_height_um: 100,
+        top_thickness_mm: 0.3,
+        bottom_thickness_mm: 0,
+      }),
+    ).toEqual([])
+    const errors = validateShellLayerMultiples({
+      layer_height_um: 100,
+      top_thickness_mm: 1.05,
+      bottom_thickness_mm: 0.25,
+    })
+    expect(errors).toHaveLength(2)
+    expect(errors[0]).toContain('顶层厚')
+    expect(errors[1]).toContain('底层厚')
+  })
+})
+
+describe('V4 3D selection highlight overlay & ModelRig outline', () => {
+  it('renders Z=0 footprint fill + border + 8-corner L-brackets and swaps accent/danger cleanly', () => {
+    const scene = new THREE.Scene()
+    const overlay = new SelectionOverlay(scene)
+    const bounds = {
+      min: [10, 20, 0] as [number, number, number],
+      max: [50, 60, 30] as [number, number, number],
+      size: [40, 40, 30] as [number, number, number],
+    }
+
+    overlay.update([{ bounds, outOfBounds: false }], true)
+    expect(overlay.group.visible).toBe(true)
+    expect(overlay.group.children).toHaveLength(3)
+
+    const fill = overlay.group.getObjectByName('selection-footprint-fill') as THREE.Mesh
+    const border = overlay.group.getObjectByName('selection-footprint-border') as THREE.LineLoop
+    const brackets = overlay.group.getObjectByName('selection-corner-brackets') as THREE.LineSegments
+    expect(fill.material).toBe(overlay.accentFillMaterial)
+    expect(border.material).toBe(overlay.accentLineMaterial)
+    expect(brackets.material).toBe(overlay.accentLineMaterial)
+    // 8 corners * 3 axes * 2 vertices = 48 vertices (no full wireframe cage)
+    expect(brackets.geometry.getAttribute('position').count).toBe(48)
+
+    const disposeSpy = vi.spyOn(brackets.geometry, 'dispose')
+    overlay.update([{ bounds, outOfBounds: true }], true)
+    expect(disposeSpy).toHaveBeenCalledTimes(1)
+    expect(
+      (overlay.group.getObjectByName('selection-footprint-fill') as THREE.Mesh).material,
+    ).toBe(overlay.dangerFillMaterial)
+    expect(
+      (overlay.group.getObjectByName('selection-corner-brackets') as THREE.LineSegments).material,
+    ).toBe(overlay.dangerLineMaterial)
+
+    overlay.update([], false)
+    expect(overlay.group.visible).toBe(false)
+    expect(overlay.group.children).toHaveLength(0)
+    overlay.dispose()
+    expect(overlay.group.parent).toBeNull()
+  })
+
+  it('builds smooth aOutlineNormal on shared geometry and toggles outline + primary visibility', () => {
+    const scene = new THREE.Scene()
+    const rig = new ModelRig(scene)
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10))
+    rig.setModelObject(mesh)
+
+    const primaryMesh = rig.getModelObject() as THREE.Mesh
+    expect(primaryMesh.geometry.getAttribute('aOutlineNormal')).toBeDefined()
+    expect(rig.outlineNode.visible).toBe(true)
+
+    rig.setOutOfBounds(true, false, true)
+    expect((rig.outlineNode.children[0] as THREE.Mesh).material).toBe(rig.outlineDangerMaterial)
+
+    rig.setOutOfBounds(false, false, false)
+    expect(rig.outlineNode.visible).toBe(false)
+    expect(primaryMesh.material).toBe(rig.unselectedMaterial)
+
+    rig.setOutOfBounds(false, false, true)
+    expect(rig.outlineNode.visible).toBe(true)
+    expect((rig.outlineNode.children[0] as THREE.Mesh).material).toBe(rig.outlineAccentMaterial)
+
+    rig.setPrimaryVisible(false)
+    expect(rig.modelNode.visible).toBe(false)
+    expect(rig.outlineNode.visible).toBe(false)
+
+    rig.setPrimaryVisible(true)
+    rig.setSelectionOutlineEnabled(false)
+    expect(rig.modelNode.visible).toBe(true)
+    expect(rig.outlineNode.visible).toBe(false)
+
+    rig.dispose()
+  })
+})
+
+describe('V4 5° stepped rotation dial overlay & dual-zone math', () => {
+  it('provides right-handed plane bases, dual-zone snap detection, and readout formatting', () => {
+    for (const axis of ['X', 'Y', 'Z'] as const) {
+      const { normal, u, v } = getRotatePlaneBasis(axis)
+      const cross = new THREE.Vector3().crossVectors(u, v)
+      expect(cross.distanceTo(normal)).toBeLessThan(1e-6)
+    }
+
+    expect(isPointerInDialSnapZone(10, 26, 34)).toBe(true)
+    expect(isPointerInDialSnapZone(30, 26, 34)).toBe(true)
+    expect(isPointerInDialSnapZone(36, 26, 34)).toBe(true)
+    expect(isPointerInDialSnapZone(45, 26, 34)).toBe(false)
+    expect(isPointerInDialSnapZone(60, 26, 34)).toBe(false)
+
+    expect(computeSnappedOrFreeAngleDeg(34.2, true)).toBe(35)
+    expect(computeSnappedOrFreeAngleDeg(-12.6, true)).toBe(-15)
+    expect(computeSnappedOrFreeAngleDeg(-0.2, true)).toBe(0)
+    expect(computeSnappedOrFreeAngleDeg(34.24, false)).toBe(34.2)
+
+    expect(formatRotateReadout('Z', 35, true)).toBe('Z: +35° | 5° 吸附')
+    expect(formatRotateReadout('Z', 34.2, false)).toBe('Z: +34.2° | 自由旋转')
+    expect(formatRotateReadout('X', -15, true)).toBe('X: -15° | 5° 吸附')
+
+    const inv = computeInvariantDialRadii(
+      [40, 20, 10],
+      { x: 1.5, y: 1.0, z: 1.0 },
+      { x: 1.1, y: 1.1, z: 1.2 },
+    )
+    expect(inv.outerRadius).toBeGreaterThan(26)
+    expect(inv.innerRadius).toBeCloseTo(inv.outerRadius * 0.78, 6)
+    expect(
+      computeInvariantDialRadii(
+        [40, 20, 10],
+        { x: 1.5, y: 1.0, z: 1.0 },
+        { x: 1.1, y: 1.1, z: 1.2 },
+      ),
+    ).toEqual(inv)
+  })
+
+  it('builds graduated 5/15/45 ticks, drag sweep arc, and disposes cleanly on exit', () => {
+    const scene = new THREE.Scene()
+    const dial = new RotationDialOverlay(scene)
+    const bounds = {
+      min: [80, 80, 0] as [number, number, number],
+      max: [120, 120, 20] as [number, number, number],
+      size: [40, 40, 20] as [number, number, number],
+    }
+
+    dial.update({
+      enabled: true,
+      axis: 'Z',
+      center: new THREE.Vector3(100, 100, 10),
+      bounds,
+      dragging: true,
+      startAngleRad: 0,
+      deltaDeg: 35,
+      snapped: true,
+    })
+    expect(dial.group.visible).toBe(true)
+    expect(dial.staticGroup.getObjectByName('dial-ticks-5')).toBeDefined()
+    expect(dial.staticGroup.getObjectByName('dial-ticks-15')).toBeDefined()
+    expect(dial.staticGroup.getObjectByName('dial-ticks-45')).toBeDefined()
+    expect(dial.sweepGroup.getObjectByName('dial-sweep-fill')).toBeDefined()
+    expect(dial.sweepGroup.getObjectByName('dial-sweep-arc')).toBeDefined()
+    expect(dial.sweepGroup.getObjectByName('dial-handle-dot')).toBeDefined()
+    expect(dial.getHandleWorldPosition()).not.toBeNull()
+
+    dial.update({
+      enabled: false,
+      axis: 'Z',
+      center: new THREE.Vector3(),
+      bounds,
+      dragging: false,
+      startAngleRad: 0,
+      deltaDeg: 0,
+      snapped: false,
+    })
+    expect(dial.group.visible).toBe(false)
+    expect(dial.staticGroup.children).toHaveLength(0)
+    expect(dial.sweepGroup.children).toHaveLength(0)
+    expect(dial.getHandleWorldPosition()).toBeNull()
+
+    dial.dispose()
+    expect(dial.group.parent).toBeNull()
+  })
+
+  it('reskins TransformControls translate gizmo into muted industrial colors and replaces yellow hover with accent blue', () => {
+    const xMat = new THREE.MeshBasicMaterial({ color: 0xff0000 })
+    const yMat = new THREE.MeshBasicMaterial({ color: 0x00ff00 })
+    const zMat = new THREE.MeshBasicMaterial({ color: 0x0000ff })
+    const xHandle = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), xMat)
+    xHandle.name = 'X'
+    const yHandle = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), yMat)
+    yHandle.name = 'Y'
+    const zHandle = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), zMat)
+    zHandle.name = 'Z'
+
+    const translateGroup = new THREE.Group()
+    translateGroup.add(xHandle, yHandle, zHandle)
+
+    const gizmoObj = Object.assign(new THREE.Group(), {
+      gizmo: { translate: translateGroup },
+    })
+    gizmoObj.updateMatrixWorld = () => {
+      // Simulate Three.js setting the hovered axis to neon yellow (0xffff00)
+      xMat.color.setHex(0xffff00)
+    }
+
+    const fakeTransformControls = {
+      getHelper: () => gizmoObj,
+    } as unknown as TransformControls
+
+    styleIndustrialGizmo(fakeTransformControls)
+    expect(xMat.color.getHex()).toBe(0xb86b6b)
+    expect(yMat.color.getHex()).toBe(0x6b9e78)
+    expect(zMat.color.getHex()).toBe(0x5b8bd9)
+
+    gizmoObj.updateMatrixWorld()
+    expect(xMat.color.getHex()).toBe(0x3b82f6)
+
+    xMat.dispose()
+    yMat.dispose()
+    zMat.dispose()
+    xHandle.geometry.dispose()
+    yHandle.geometry.dispose()
+    zHandle.geometry.dispose()
   })
 })
