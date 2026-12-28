@@ -114,11 +114,15 @@ def test_frozen_cache_dir_and_cors_env(monkeypatch, tmp_path):
 
 def test_sidecar_handshake_health_cors_and_watchdog(tmp_path):
     cache_dir = tmp_path / "portable-cache"
+    run_id = "run-sidecar-a"
     parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
     proc = _launch_sidecar(
         cache_dir,
         parent_pid=parent.pid,
-        extra_env={"BJAM_CORS_ORIGINS": "http://extra.test"},
+        extra_env={
+            "BJAM_CORS_ORIGINS": "http://extra.test",
+            "BJAM_RUN_ID": run_id,
+        },
     )
     try:
         line, proc = _wait_ready(proc)
@@ -150,14 +154,17 @@ def test_sidecar_handshake_health_cors_and_watchdog(tmp_path):
             assert allowed.status_code == 200
             assert allowed.headers.get("access-control-allow-origin") == origin, origin
 
-        jobs_dir = cache_dir / "jobs"
-        tmp_dir = cache_dir / "tmp"
+        jobs_dir = cache_dir / "sessions" / run_id / "jobs"
+        tmp_dir = cache_dir / "sessions" / run_id / "tmp"
+        other_jobs_dir = cache_dir / "sessions" / "run-sidecar-b" / "jobs"
         models_dir = cache_dir / "models"
         jobs_dir.mkdir(parents=True, exist_ok=True)
         tmp_dir.mkdir(parents=True, exist_ok=True)
         models_dir.mkdir(parents=True, exist_ok=True)
         (jobs_dir / "job-leftover.bin").write_bytes(b"leftover")
         (tmp_dir / "slice-leftover.tmp").write_bytes(b"leftover")
+        other_jobs_dir.mkdir(parents=True, exist_ok=True)
+        (other_jobs_dir / "other-session.bin").write_bytes(b"keep")
         (models_dir / "keep-model.bin").write_bytes(b"permanent")
 
         started = time.monotonic()
@@ -170,6 +177,7 @@ def test_sidecar_handshake_health_cors_and_watchdog(tmp_path):
         assert elapsed < 5.0
         assert not (jobs_dir / "job-leftover.bin").exists()
         assert not (tmp_dir / "slice-leftover.tmp").exists()
+        assert (other_jobs_dir / "other-session.bin").read_bytes() == b"keep"
         assert (models_dir / "keep-model.bin").read_bytes() == b"permanent"
 
         # stdout is reserved for the single handshake line.

@@ -143,20 +143,13 @@ def is_process_alive(pid: int) -> bool:
 
 
 def cleanup_runtime_dirs(settings: Settings) -> None:
-    """Delete jobs/tmp contents while preserving the permanent model cache."""
-    for directory in (settings.jobs_dir, settings.tmp_dir):
-        if not directory.is_dir():
-            continue
-        for child in list(directory.iterdir()):
-            try:
-                if child.is_dir() and not child.is_symlink():
-                    shutil.rmtree(child, ignore_errors=True)
-                else:
-                    child.unlink(missing_ok=True)
-            except OSError:
-                # Concurrent job cleanup or a locked file must not take down
-                # the watchdog exit path.
-                continue
+    """Delete only this process's session directory and preserve models."""
+    try:
+        shutil.rmtree(settings.session_dir, ignore_errors=True)
+    except OSError:
+        # Concurrent job cleanup or a locked file must not take down the
+        # watchdog exit path.
+        return
 
 
 def start_parent_watchdog(parent_pid: int, server, settings: Settings) -> threading.Thread:

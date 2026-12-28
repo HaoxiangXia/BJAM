@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tokio::sync::watch;
 
@@ -24,16 +24,20 @@ struct BackendState {
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     child: Mutex<Option<Child>>,
     cache_dir: PathBuf,
+    run_id: String,
+    cleanup_session: Mutex<bool>,
 }
 
 impl BackendState {
-    fn new(cache_dir: PathBuf) -> Self {
+    fn new(cache_dir: PathBuf, run_id: String) -> Self {
         let (status, _) = watch::channel(BackendStatus::Starting);
         Self {
             status,
             stderr_lines: Arc::new(Mutex::new(VecDeque::new())),
             child: Mutex::new(None),
             cache_dir,
+            run_id,
+            cleanup_session: Mutex::new(true),
         }
     }
 
@@ -57,6 +61,13 @@ impl BackendState {
         self.status.send_replace(status);
     }
 
+    fn disable_session_cleanup(&self) {
+        *self
+            .cleanup_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+    }
+
     fn kill_child(&self) {
         let child = self
             .child
@@ -70,20 +81,15 @@ impl BackendState {
     }
 
     fn cleanup_runtime_dirs(&self) {
-        for name in ["jobs", "tmp"] {
-            let directory = self.cache_dir.join(name);
-            let Ok(entries) = fs::read_dir(&directory) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    let _ = fs::remove_dir_all(&path);
-                } else {
-                    let _ = fs::remove_file(&path);
-                }
-            }
+        let should_cleanup = *self
+            .cleanup_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !should_cleanup {
+            return;
         }
+        let session_dir = self.cache_dir.join("sessions").join(&self.run_id);
+        let _ = fs::remove_dir_all(session_dir);
     }
 }
 
@@ -167,6 +173,7 @@ fn launch_sidecar(app: &AppHandle, sidecar: &Path, cache_dir: &Path) -> Result<(
         .arg(std::process::id().to_string())
         .arg("--cache-dir")
         .arg(cache_dir)
+        .env("BJAM_RUN_ID", &state.run_id)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -280,8 +287,9 @@ fn start_backend(app: AppHandle) {
     if let Ok(override_url) = std::env::var("BJAM_BACKEND_URL") {
         let trimmed = override_url.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
-            app.state::<BackendState>()
-                .set_status(BackendStatus::Ready(trimmed.to_string()));
+            let state = app.state::<BackendState>();
+            state.disable_session_cleanup();
+            state.set_status(BackendStatus::Ready(trimmed.to_string()));
             return;
         }
     }
@@ -364,7 +372,15 @@ pub fn run() {
                 .and_then(|path| path.parent().map(Path::to_path_buf))
                 .unwrap_or_else(|| PathBuf::from("."));
             let cache_dir = exe_dir.join(".cache");
-            app.manage(BackendState::new(cache_dir));
+            let run_id = format!(
+                "run-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or_default()
+            );
+            app.manage(BackendState::new(cache_dir, run_id));
 
             let handle = app.handle().clone();
             std::thread::spawn(move || start_backend(handle));
