@@ -212,6 +212,57 @@ def test_parity_multibody_union_with_and_without_cavity(tmp_path, has_cavity):
     assert _pixel_at(arr, 12.5, 10.0, rs_spec.mm_per_px) is (not has_cavity)
 
 
+def test_instance_top_rule_keeps_thin_instance_on_shared_top_layer(tmp_path):
+    """A thin instance keeps its top face when a disjoint taller instance exists."""
+    thin = trimesh.creation.box(
+        extents=[6.0, 6.0, 0.125],
+        transform=trimesh.transformations.translation_matrix([10.0, 10.0, 0.0625]),
+    )
+    tall = trimesh.creation.box(
+        extents=[6.0, 6.0, 0.5],
+        transform=trimesh.transformations.translation_matrix([35.0, 10.0, 0.25]),
+    )
+    combined = trimesh.util.concatenate([thin, tall])
+    combined.metadata["bjam_body_face_ends"] = [len(thin.faces), len(combined.faces)]
+    combined.metadata["bjam_body_instance_z_maxes"] = [0.125, 0.5]
+
+    bed = (50.0, 25.0, 1.0)
+    mm_per_px, width, height = image_size({"x": bed[0], "y": bed[1], "z": bed[2]}, 100)
+    spec = SliceSpec(
+        bed_size_mm=bed,
+        layer_height_mm=0.25,
+        total_layers=2,
+        z_max_mm=0.5,
+        image_width_px=width,
+        image_height_px=height,
+        mm_per_px=mm_per_px,
+        output_dir=tmp_path / "combined",
+        cancel_event=threading.Event(),
+    )
+    combined_layers = list(RustSlicer().slice(combined, TransformSpec(), spec))
+
+    thin_spec, thin_layers = _run_engine(
+        RustSlicer(),
+        thin,
+        TransformSpec(),
+        bed,
+        0.25,
+        100,
+        tmp_path / "thin",
+    )
+    combined_arr = _load_mask(combined_layers[0].png_path)
+    thin_arr = _load_mask(thin_layers[0].png_path)
+    thin_roi = np.zeros_like(combined_arr, dtype=bool)
+    for row in range(height):
+        for col in range(width):
+            x = (col + 0.5) * mm_per_px
+            y = (height - row - 0.5) * mm_per_px
+            if 7.0 <= x <= 13.0 and 7.0 <= y <= 13.0:
+                thin_roi[row, col] = True
+    assert np.array_equal(combined_arr & thin_roi, thin_arr & thin_roi)
+    assert bool((combined_arr & thin_roi).any())
+
+
 def test_exact_vertex_and_horizontal_face_on_slice_plane(tmp_path):
     # Stacked boxes sharing an exact horizontal seam at z = 5.0 mm.
     lower = trimesh.creation.box(

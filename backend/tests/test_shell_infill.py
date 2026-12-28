@@ -11,8 +11,10 @@ from PIL import Image
 
 from app.core.transform import TransformSpec, apply_matrix, image_size, total_layers
 from app.engine.base import SliceSpec
+from app.engine.infill import clean_ceil_layers
 from app.engine.python_slicer import PythonSlicer
 from app.engine.rust_slicer import RustSlicer
+from app.schemas import SliceParams
 
 from .conftest import make_slice_request, upload_file
 
@@ -74,6 +76,26 @@ def _pixel(arr: np.ndarray, x_mm: float, y_mm: float, mm_per_px: float) -> bool:
     col = max(0, min(w - 1, int(math.floor(x_mm / mm_per_px))))
     row = max(0, min(h - 1, int(math.floor(h - y_mm / mm_per_px))))
     return bool(arr[row, col])
+
+
+@pytest.mark.parametrize("thickness_mm", [0.0, 0.3, 0.30000005, 0.29999995])
+def test_shell_layer_multiple_tolerance_is_shared_by_validation_and_engines(thickness_mm):
+    params = SliceParams(
+        layer_height_um=100.0,
+        dpi=100,
+        top_thickness_mm=thickness_mm,
+        bottom_thickness_mm=thickness_mm,
+    )
+    expected = 0 if thickness_mm == 0.0 else 3
+    assert clean_ceil_layers(thickness_mm, 0.1) == expected
+    assert clean_ceil_layers(thickness_mm, 0.1) == clean_ceil_layers(
+        params.top_thickness_mm, params.layer_height_um / 1000.0
+    )
+
+
+def test_shell_layer_multiple_rejects_value_outside_shared_tolerance():
+    with pytest.raises(ValueError, match="整数倍"):
+        SliceParams(layer_height_um=100.0, dpi=100, top_thickness_mm=0.3000002)
 
 
 @pytest.mark.parametrize(

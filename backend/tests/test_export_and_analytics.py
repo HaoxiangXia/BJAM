@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import json
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 
 import numpy as np
 import pytest
 from PIL import Image
+
+from app.core.export import export_slice_zip
+from app.schemas import ExportSliceRequest
 
 from .conftest import layer_array, make_slice_request, open_local, upload_file, wait_for_job
 
@@ -96,6 +100,23 @@ def test_export_slice_zip_stream_and_baked_file(client, fixture_dir, tmp_path):
         baked_arr = np.asarray(baked_img, dtype=bool)
         expected_arr = np.logical_not(np.flipud(np.fliplr(raw_arr)))
         assert np.array_equal(baked_arr, expected_arr)
+
+    # Same-target exports use independent temporary files and publish complete
+    # ZIPs with os.replace even when two workers finish in either order.
+    record = client.app.state.ctx.jobs.get(job_id)
+    model = client.app.state.ctx.models.get(model_id)
+    concurrent_dest = tmp_path / "concurrent.zip"
+    request = ExportSliceRequest()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(export_slice_zip, record, model, request, concurrent_dest)
+            for _ in range(2)
+        ]
+        for future in futures:
+            assert future.result(timeout=10)["exported"] is True
+    with zipfile.ZipFile(concurrent_dest) as archive:
+        assert archive.testzip() is None
+        assert "manifest.json" in archive.namelist()
 
     client.delete(f"/api/slice/jobs/{job_id}")
 

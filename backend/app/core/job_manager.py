@@ -9,6 +9,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,10 @@ class JobRecord:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     future: Future | None = None
+    read_leases: int = 0
+    read_condition: threading.Condition = field(
+        default_factory=threading.Condition, repr=False
+    )
 
     @property
     def layers_dir(self) -> Path:
@@ -350,6 +355,7 @@ class JobManager:
         union_max = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
         world_meshes: list[trimesh.Trimesh] = []
         body_ends: list[int] = []
+        body_instance_z_maxes: list[float] = []
         face_offset = 0
 
         for model, transform in resolved:
@@ -388,8 +394,10 @@ class JobManager:
             if sub_ends := src_mesh.metadata.get("bjam_body_face_ends"):
                 for end in sub_ends:
                     body_ends.append(face_offset + int(end))
+                    body_instance_z_maxes.append(float(item_max[2]))
             else:
                 body_ends.append(face_offset + int(len(item_mesh.faces)))
+                body_instance_z_maxes.append(float(item_max[2]))
             face_offset += int(len(item_mesh.faces))
 
         if any(value > 0.0 for value in max_overflow.values()):
@@ -405,6 +413,7 @@ class JobManager:
         }
         combined_mesh = trimesh.util.concatenate(world_meshes)
         combined_mesh.metadata["bjam_body_face_ends"] = body_ends
+        combined_mesh.metadata["bjam_body_instance_z_maxes"] = body_instance_z_maxes
         record = self._build_job_record(
             resolved[0][0].model_id,
             combined_bounds,
@@ -471,10 +480,7 @@ class JobManager:
             return self._records.get(job_id)
 
     def read_layer(self, job_id: str, index: int) -> bytes | None:
-        with self._lock:
-            record = self.get(job_id)
-            if record is None:
-                raise SliceValidationError(404, "切片任务不存在")
+        with self.read_lease(job_id) as record:
             if not 0 <= index < record.total_layers:
                 raise SliceValidationError(404, "层号越界")
             try:
@@ -482,7 +488,34 @@ class JobManager:
             except FileNotFoundError:
                 return None
 
+    @contextmanager
+    def read_lease(self, job_id: str):
+        """Keep a completed job's layer directory alive for one reader.
+
+        Deletion removes the record from the visible registry first, so no new
+        lease can start after deletion begins. The directory is removed only
+        after every lease acquired before that point has released it.
+        """
+        with self._lock:
+            if not isinstance(job_id, str) or JOB_ID_RE.match(job_id) is None:
+                raise SliceValidationError(404, "切片任务不存在")
+            record = self._records.get(job_id)
+            if record is None:
+                raise SliceValidationError(404, "切片任务不存在")
+            with record.read_condition:
+                record.read_leases += 1
+        try:
+            yield record
+        finally:
+            with record.read_condition:
+                record.read_leases -= 1
+                if record.read_leases == 0:
+                    record.read_condition.notify_all()
+
     def _remove_output(self, record: JobRecord) -> None:
+        with record.read_condition:
+            while record.read_leases:
+                record.read_condition.wait()
         with self._lock:
             shutil.rmtree(record.job_dir, ignore_errors=True)
 
@@ -499,6 +532,8 @@ class JobManager:
         if future is not None:
             future.cancel()
             future.add_done_callback(lambda _: self._remove_output(record))
+        else:
+            self._remove_output(record)
         return True
 
     def shutdown(self) -> None:

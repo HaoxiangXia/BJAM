@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 
@@ -171,3 +171,38 @@ def test_delete_completed_job_removes_layers(client, fixture_dir):
     _wait_for_removal(job_dir)
     assert client.get(f"/api/slice/jobs/{job_id}/layers/0").status_code == 404
     assert client.delete(f"/api/slice/jobs/{job_id}").status_code == 404
+
+
+def test_export_read_lease_blocks_cleanup_after_registry_removal(tmp_path, fixture_dir):
+    settings = Settings(cache_dir=tmp_path, run_id="lease-test")
+    model, _ = ModelStore(settings).open_path(fixture_dir / "box.stl")
+    request = SliceJobRequest.model_validate(make_slice_request(model.model_id, dpi=100))
+    manager = JobManager(settings)
+    try:
+        record = manager.prepare(model, request)
+        manager.submit(record, model.mesh, TransformSpec.from_payload(request.transform))
+        record.future.result(timeout=10)
+        assert record.status == "completed"
+
+        deletion_done = Event()
+
+        def delete_job() -> None:
+            assert manager.delete(record.job_id) is True
+            deletion_done.set()
+
+        # The export route holds this lease while the ZIP worker reads layers.
+        with manager.read_lease(record.job_id):
+            thread = Thread(target=delete_job)
+            thread.start()
+            deadline = time.monotonic() + 2.0
+            while manager.get(record.job_id) is not None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert manager.get(record.job_id) is None
+            assert not deletion_done.wait(0.1)
+            assert record.job_dir.exists()
+
+        thread.join(timeout=5)
+        assert deletion_done.is_set()
+        assert not record.job_dir.exists()
+    finally:
+        manager.shutdown()

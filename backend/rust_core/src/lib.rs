@@ -14,7 +14,7 @@ use rayon::prelude::*;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const WELD_SCALE: f64 = 1e5;
 const TOP_EPS: f64 = 1e-12;
-const LAYER_CEIL_EPS: f64 = 1e-9;
+const LAYER_CEIL_EPS: f64 = 1e-6;
 
 const SQRT_3: f64 = 1.7320508075688772;
 const SQRT_3_OVER_2: f64 = 0.8660254037844386;
@@ -73,6 +73,7 @@ struct BodyMesh {
     tris: Vec<TriRef>,
     z_min: f64,
     z_max: f64,
+    instance_z_max: f64,
 }
 
 struct SliceGraph {
@@ -146,7 +147,7 @@ fn clean_ceil_layers(thickness_mm: f64, layer_height_mm: f64) -> usize {
     }
     let ratio = thickness_mm / layer_height_mm;
     let nearest = ratio.round();
-    let adjusted = if (ratio - nearest).abs() < LAYER_CEIL_EPS {
+    let adjusted = if (ratio - nearest).abs() <= LAYER_CEIL_EPS {
         nearest
     } else {
         ratio
@@ -946,7 +947,6 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 pub struct RustSliceSession {
     vertices: Vec<[f64; 3]>,
     bodies: Vec<BodyMesh>,
-    mesh_z_max: f64,
     image_width_px: usize,
     image_height_px: usize,
     mm_per_px: f64,
@@ -981,6 +981,7 @@ impl RustSliceSession {
         infill_line_width_mm = 0.4,
         layer_height_mm = 0.1,
         all_heights = None,
+        body_instance_z_maxes = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1000,6 +1001,7 @@ impl RustSliceSession {
         infill_line_width_mm: f64,
         layer_height_mm: f64,
         all_heights: Option<Vec<f64>>,
+        body_instance_z_maxes: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         if vertices_f64_le.len() % 24 != 0 {
             return Err(PyValueError::new_err(
@@ -1094,7 +1096,6 @@ impl RustSliceSession {
         if !mesh_z_max.is_finite() {
             mesh_z_max = 0.0;
         }
-
         let ranges: Vec<(usize, usize)> = match body_face_ends {
             Some(ends) if !ends.is_empty() => {
                 let mut out = Vec::with_capacity(ends.len());
@@ -1121,8 +1122,29 @@ impl RustSliceSession {
             }
         };
 
+        let instance_tops = match body_instance_z_maxes {
+            Some(tops) if tops.len() == ranges.len() => {
+                for value in &tops {
+                    if !value.is_finite() {
+                        return Err(PyValueError::new_err(
+                            "body_instance_z_maxes must contain finite values",
+                        ));
+                    }
+                }
+                tops
+            }
+            Some(tops) => {
+                return Err(PyValueError::new_err(format!(
+                    "body_instance_z_maxes length {} must match body count {}",
+                    tops.len(),
+                    ranges.len()
+                )));
+            }
+            None => vec![mesh_z_max; ranges.len()],
+        };
+
         let mut bodies = Vec::with_capacity(ranges.len());
-        for (start, end) in ranges {
+        for ((start, end), instance_top) in ranges.into_iter().zip(instance_tops) {
             let tris = all_tris[start..end].to_vec();
             let mut z_min = f64::INFINITY;
             let mut z_max = f64::NEG_INFINITY;
@@ -1134,7 +1156,12 @@ impl RustSliceSession {
                     z_max = tri.z_max;
                 }
             }
-            bodies.push(BodyMesh { tris, z_min, z_max });
+            bodies.push(BodyMesh {
+                tris,
+                z_min,
+                z_max,
+                instance_z_max: instance_top,
+            });
         }
 
         let out_path = PathBuf::from(output_dir);
@@ -1151,7 +1178,6 @@ impl RustSliceSession {
         Ok(Self {
             vertices,
             bodies,
-            mesh_z_max,
             image_width_px,
             image_height_px,
             mm_per_px,
@@ -1226,9 +1252,9 @@ impl RustSliceSession {
 
 impl RustSliceSession {
     fn compute_solid_mask(&self, z_mm: f64) -> PackedMask {
-        let use_ge = z_mm >= self.mesh_z_max - TOP_EPS;
         let mut body_slices: Vec<(SliceGraph, Vec<(u32, u32)>)> = Vec::new();
         for body in &self.bodies {
+            let use_ge = z_mm >= body.instance_z_max - TOP_EPS;
             let graph = intersect_body(&self.vertices, body, z_mm, use_ge);
             if graph.edges.is_empty() {
                 continue;
@@ -1278,10 +1304,9 @@ impl RustSliceSession {
 
     fn slice_solid_single(&self, index: usize, z_mm: f64) -> Result<(usize, f64, f64), String> {
         let png_path = self.output_dir.join(format!("layer_{index:06}.png"));
-        let use_ge = z_mm >= self.mesh_z_max - TOP_EPS;
-
         let mut body_slices: Vec<(SliceGraph, Vec<(u32, u32)>)> = Vec::new();
         for body in &self.bodies {
+            let use_ge = z_mm >= body.instance_z_max - TOP_EPS;
             let graph = intersect_body(&self.vertices, body, z_mm, use_ge);
             if graph.edges.is_empty() {
                 continue;

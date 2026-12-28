@@ -69,6 +69,12 @@ class RustSlicer:
         faces = np.ascontiguousarray(model.faces, dtype="<u4")
         raw_ends = model.metadata.get("bjam_body_face_ends")
         body_face_ends = [int(end) for end in raw_ends] if raw_ends else None
+        raw_instance_tops = model.metadata.get("bjam_body_instance_z_maxes")
+        body_instance_z_maxes = (
+            [float(value) for value in raw_instance_tops]
+            if raw_instance_tops is not None
+            else None
+        )
 
         spec.output_dir.mkdir(parents=True, exist_ok=True)
         heights = [
@@ -92,6 +98,7 @@ class RustSlicer:
             float(spec.infill_line_width_mm),
             float(spec.layer_height_mm),
             heights,
+            body_instance_z_maxes,
         )
 
         use_shell_infill = spec.infill_density_pct < 100.0

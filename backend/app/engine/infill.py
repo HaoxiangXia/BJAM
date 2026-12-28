@@ -11,7 +11,10 @@ import math
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
-_LAYER_CEIL_EPS = 1e-9
+# Keep this identical to the API validation and the Rust core. A request may
+# be within the accepted multiple tolerance even when binary floating point
+# produces a ratio a few ulps above the integer.
+_LAYER_CEIL_EPS = 1e-6
 _SQRT_3 = math.sqrt(3.0)
 _SQRT_3_OVER_2 = _SQRT_3 / 2.0
 _INV_SQRT_2 = 1.0 / math.sqrt(2.0)
@@ -25,7 +28,7 @@ def clean_ceil_layers(thickness_mm: float, layer_height_mm: float) -> int:
         return 0
     ratio = thickness_mm / layer_height_mm
     nearest = round(ratio)
-    if abs(ratio - nearest) < _LAYER_CEIL_EPS:
+    if abs(ratio - nearest) <= _LAYER_CEIL_EPS:
         ratio = float(nearest)
     return max(0, int(math.ceil(ratio)))
 

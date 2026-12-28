@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -103,7 +104,13 @@ def export_slice_zip(
     }
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_path.with_name(dest_path.name + ".tmp")
+    descriptor, tmp_name = tempfile.mkstemp(
+        dir=dest_path.parent,
+        prefix=f".{dest_path.name}.",
+        suffix=".tmp",
+    )
+    os.close(descriptor)
+    tmp_path = Path(tmp_name)
     try:
         with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_STORED) as archive:
             for index in range(record.total_layers):
