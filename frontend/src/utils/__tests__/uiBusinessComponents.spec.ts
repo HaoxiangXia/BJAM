@@ -414,6 +414,7 @@ describe('Phase 4 business assembly', () => {
         (node) => node.tag === '#static' && node.text.includes('class="brand"'),
       )
       expect(brandStatic?.text).toContain('data-tauri-drag-region')
+      expect(textOf(host)).toContain('v4.1')
 
       expect(
         nodesOf(host).some((node) => String(node.props.class).includes('ui-telemetry')),
@@ -1137,6 +1138,39 @@ describe('Phase 4 business assembly', () => {
       expect(sectionContentByTitle(single.host, '批量排版').style.display).toBe('none')
     } finally {
       single.app.unmount()
+    }
+  })
+
+  it('shows the 200-instance plate capacity warning in the sidebar', async () => {
+    const pinia = createPinia()
+    const store = setupModelStore(pinia)
+    const base = {
+      id: 'inst_1',
+      label: '#1',
+      modelId: model.model_id,
+      transform: {
+        position_mm: { x: 100, y: 100, z: 0 },
+        rotation_deg: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        shrinkage: { x: 1, y: 1, z: 1 },
+      },
+      visible: true,
+      groupId: null,
+    }
+    store.instances = Array.from({ length: 200 }, (_, index) => ({
+      ...base,
+      id: `inst_${index + 1}`,
+      label: `#${index + 1}`,
+    }))
+    store.selectedInstanceId = store.instances[0].id
+    store.selectedInstanceIds = [store.instances[0].id]
+
+    const { host, app } = mount(ParamPanel, pinia)
+    try {
+      await nextTick()
+      expect(textOf(host)).toContain('盘面已达到 200 件上限')
+    } finally {
+      app.unmount()
     }
   })
 

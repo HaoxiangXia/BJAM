@@ -123,6 +123,25 @@ const infillControlsDisabled = computed(
 
 const arrayCounts = ref({ x: 2, y: 2, z: 1 })
 const arrayGapMm = ref(3.0)
+const arrayCopyCount = computed(() => arrayCounts.value.x * arrayCounts.value.y * arrayCounts.value.z)
+const selectedCopyUnitCount = computed(() => Math.max(1, store.selectedInstanceIds.length))
+const arrayCapacityBlocked = computed(
+  () => arrayCopyCount.value * selectedCopyUnitCount.value > store.maxPlateInstances,
+)
+const cloneCapacityBlocked = computed(
+  () => store.instances.length + selectedCopyUnitCount.value > store.maxPlateInstances,
+)
+const plateCapacityWarning = computed(() => {
+  if (store.plateCapacityError) return store.plateCapacityError
+  if (store.instances.length >= store.maxPlateInstances) {
+    return `盘面已达到 ${store.maxPlateInstances} 件上限，无法继续添加或复制模型。`
+  }
+  if (arrayCapacityBlocked.value) {
+    return `当前阵列将生成 ${arrayCopyCount.value * selectedCopyUnitCount.value} 件，超过盘面 ${store.maxPlateInstances} 件上限。`
+  }
+  if (cloneCapacityBlocked.value) return `复制后将超过盘面 ${store.maxPlateInstances} 件上限。`
+  return null
+})
 
 const arrayCountAxes = computed<UiAxisField[]>(() => [
   { key: 'x', prefix: 'X', value: arrayCounts.value.x, min: 1, max: 10, step: 1, precision: 0 },
@@ -137,7 +156,7 @@ function commitArrayCount(payload: UiAxisCommitPayload) {
 }
 
 function addModelToPlate() {
-  if (locked.value) return
+  if (locked.value || store.instances.length >= store.maxPlateInstances) return
   if (isTauriRuntime()) {
     void store.pickAndOpenModel({ append: true })
     return
@@ -617,6 +636,13 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         <div v-if="modelWarnings.length" class="model-warning">
           {{ modelWarnings[0] }}
         </div>
+        <div v-if="plateCapacityWarning" class="warning-box" role="alert">
+          <AlertTriangle :size="14" class="warning-icon" />
+          <div class="warning-copy">
+            <div class="warning-title">盘面容量限制</div>
+            <div class="warning-line mono">{{ plateCapacityWarning }}</div>
+          </div>
+        </div>
       </UiSection>
 
       <UiSection
@@ -628,7 +654,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         <UiButton
           variant="toggle"
           class="array-apply-btn"
-          :disabled="locked"
+          :disabled="locked || store.instances.length >= store.maxPlateInstances"
           @click="addModelToPlate"
         >
           + 添加模型
@@ -637,7 +663,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
           <UiButton
             variant="toggle"
             class="batch-btn"
-            :disabled="!store.uploadedModel || transformLocked"
+            :disabled="!store.uploadedModel || transformLocked || cloneCapacityBlocked"
             @click="store.cloneSelectedInstance(arrayGapMm)"
           >
             复制 +1
@@ -679,7 +705,7 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
         <UiButton
           variant="toggle"
           class="array-apply-btn"
-          :disabled="!store.uploadedModel || transformLocked"
+          :disabled="!store.uploadedModel || transformLocked || arrayCapacityBlocked"
           @click="runArrayCopy"
         >
           生成 {{ arrayCounts.x }}×{{ arrayCounts.y }}×{{ arrayCounts.z }} 阵列

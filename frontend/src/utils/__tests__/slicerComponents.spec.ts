@@ -596,6 +596,10 @@ function setupViewportContext() {
     { id: 'inst_a', label: '#1', modelId: 'mdl_vp', transform: makeTransform(100), visible: true },
     { id: 'inst_b', label: '#2', modelId: 'mdl_vp', transform: makeTransform(160), visible: true },
   ]
+  store.onPreviewMeshLoaded(
+    new Float32Array([-10, -10, -10, 10, -10, -10, 10, 10, 10]),
+    store.loadRevision,
+  )
   store.selectedInstanceId = 'inst_a'
   store.selectedInstanceIds = ['inst_a']
   const host = new HostNode('root')

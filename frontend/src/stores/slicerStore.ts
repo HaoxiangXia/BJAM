@@ -64,6 +64,7 @@ import {
 } from '../utils/slicing'
 
 const MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+const MAX_PLATE_INSTANCES = 200
 const POLL_INTERVAL_MS = 350
 const POLL_RETRIES = 3
 const LAYER_CACHE_CAPACITY = 30
@@ -175,6 +176,7 @@ export const useSlicerStore = defineStore('slicer', () => {
   const exportingSlice = ref(false)
   const exportError = ref<string | null>(null)
   const lastExportPath = ref<string | null>(null)
+  const plateCapacityError = ref<string | null>(null)
   let exportAbortController: AbortController | null = null
 
   // Backend slice parameters (layer, DPI, shell thicknesses & infill)
@@ -468,12 +470,20 @@ export const useSlicerStore = defineStore('slicer', () => {
 
   const canStartSlice = computed(() => {
     if (!uploadedModel.value || !meshVertices.value?.length || gizmoSnapshot.value) return false
-    if (uploadState.uploading || slicingInProgress.value) return false
+    if (uploadState.uploading || slicingInProgress.value || exportingSlice.value) return false
+    if (instances.value.length > MAX_PLATE_INSTANCES) return false
     if (boundsBlocked.value || shellThicknessBlocked.value) return false
     for (const inst of instances.value) {
       if (!getVerticesByModelId(inst.modelId)?.length) return false
     }
     return true
+  })
+
+  const canLayOnFace = computed(() => {
+    if (slicingInProgress.value || selectedInstanceIds.value.length !== 1) return false
+    const id = selectedInstanceIds.value[0]
+    const inst = instances.value.find((item) => item.id === id)
+    return Boolean(inst && !inst.groupId && inst.visible !== false && meshVertices.value?.length)
   })
 
   function markSliceDirty() {
@@ -518,6 +528,7 @@ export const useSlicerStore = defineStore('slicer', () => {
   function abortActiveLayerFetch() {
     activeLayerFetchController?.abort()
     activeLayerFetchController = null
+    loadingLayer.value = false
   }
 
   function stopLayerRequests() {
@@ -542,6 +553,14 @@ export const useSlicerStore = defineStore('slicer', () => {
     loadingLayer.value = false
     layerCache.clear()
     cacheCount.value = 0
+  }
+
+  function disableClipPreview() {
+    clipPreviewEnabled.value = false
+    stopLayerRequests()
+    releaseDisplayedLayer(true)
+    cacheCount.value = layerCache.size
+    loadingLayer.value = false
   }
 
   async function fetchAndDecodeLayer(
@@ -686,7 +705,10 @@ export const useSlicerStore = defineStore('slicer', () => {
   async function requestLayer(index: number) {
     const job = sliceJob.value
     const meta = job?.layers_meta[index]
-    if (!job || job.status !== 'completed' || !meta || !clipPreviewEnabled.value) return
+    if (!job || job.status !== 'completed' || !meta || !clipPreviewEnabled.value) {
+      loadingLayer.value = false
+      return
+    }
     if (index !== currentLayerIndex.value) return
 
     // Never let background prefetch compete with active scrubbing on low-core CPUs.
@@ -763,13 +785,20 @@ export const useSlicerStore = defineStore('slicer', () => {
           !clipPreviewEnabled.value
         ) {
           img.close()
+          if (activeLayerFetchController === controller) loadingLayer.value = false
           return
         }
         layerLoadError.value = null
         showDisplayedLayer(liveJob.job_id, targetIndex, targetMeta, img)
       } catch (err) {
-        if (controller.signal.aborted) return
-        if (sliceJob.value?.job_id !== liveJob.job_id || !clipPreviewEnabled.value) return
+        if (controller.signal.aborted) {
+          if (activeLayerFetchController === controller) loadingLayer.value = false
+          return
+        }
+        if (sliceJob.value?.job_id !== liveJob.job_id || !clipPreviewEnabled.value) {
+          if (activeLayerFetchController === controller) loadingLayer.value = false
+          return
+        }
         if (currentLayerIndex.value === targetIndex) {
           releaseDisplayedLayer(true)
           cacheCount.value = layerCache.size
@@ -778,8 +807,12 @@ export const useSlicerStore = defineStore('slicer', () => {
           return
         }
       } finally {
-        if (activeLayerFetchController === controller) {
+        const ownsController = activeLayerFetchController === controller
+        if (ownsController) {
           activeLayerFetchController = null
+        }
+        if (ownsController && (controller.signal.aborted || !clipPreviewEnabled.value)) {
+          loadingLayer.value = false
         }
       }
 
@@ -824,20 +857,16 @@ export const useSlicerStore = defineStore('slicer', () => {
 
   function setClipPreviewEnabled(enabled: boolean) {
     const next = enabled && hasCompletedSlice.value
+    if (!next) {
+      disableClipPreview()
+      return
+    }
     if (clipPreviewEnabled.value === next) {
-      if (next && !displayedLayer.value && !loadingLayer.value) {
-        void requestLayer(currentLayerIndex.value)
-      }
+      if (!displayedLayer.value && !loadingLayer.value) void requestLayer(currentLayerIndex.value)
       return
     }
 
     clipPreviewEnabled.value = next
-    if (!next) {
-      stopLayerRequests()
-      releaseDisplayedLayer(true)
-      cacheCount.value = layerCache.size
-      return
-    }
 
     layOnFaceActive.value = false
     if (displayedLayer.value && !displayedLayer.value.texture) {
@@ -871,6 +900,10 @@ export const useSlicerStore = defineStore('slicer', () => {
       return
     }
     const next = force !== undefined ? force : !layOnFaceActive.value
+    if (next && !canLayOnFace.value) {
+      layOnFaceActive.value = false
+      return
+    }
     if (next) {
       setClipPreviewEnabled(false)
     }
@@ -1297,6 +1330,7 @@ export const useSlicerStore = defineStore('slicer', () => {
 
   function selectInstance(id: string) {
     if (slicingInProgress.value) return
+    layOnFaceActive.value = false
     if (clipPreviewEnabled.value) {
       setClipPreviewEnabled(false)
     }
@@ -1320,6 +1354,7 @@ export const useSlicerStore = defineStore('slicer', () => {
 
   function toggleSelectInstance(id: string) {
     if (slicingInProgress.value) return
+    layOnFaceActive.value = false
     if (clipPreviewEnabled.value) {
       setClipPreviewEnabled(false)
     }
@@ -1628,6 +1663,12 @@ export const useSlicerStore = defineStore('slicer', () => {
     return [anchor[0] + stepX, anchor[1], anchor[2]]
   }
 
+  function rejectPlateCapacity(additionalCount: number): boolean {
+    if (instances.value.length + additionalCount <= MAX_PLATE_INSTANCES) return false
+    plateCapacityError.value = `盘面最多支持 ${MAX_PLATE_INSTANCES} 件模型，当前操作已拦截。`
+    return true
+  }
+
   function cloneSelectedInstance(gapMm = 3.0) {
     if (!uploadedModel.value || !rawBounds.value || slicingInProgress.value) return
     ensurePrimaryInstance()
@@ -1635,6 +1676,8 @@ export const useSlicerStore = defineStore('slicer', () => {
     const active = instances.value.find((inst) => inst.id === selectedInstanceId.value)
     if (!active) return
     const selected = expandSelectionToGroups(getSelectedInstances())
+    if (rejectPlateCapacity(selected.length)) return
+    plateCapacityError.value = null
 
     if (selected.length > 1) {
       const groupBounds = unionBoundsOf(
@@ -1723,12 +1766,17 @@ export const useSlicerStore = defineStore('slicer', () => {
     const cx = Math.max(1, Math.min(10, Math.round(nx)))
     const cy = Math.max(1, Math.min(10, Math.round(ny)))
     const cz = Math.max(1, Math.min(10, Math.round(nz)))
-    if (cx * cy * cz > 100) return
     ensurePrimaryInstance()
     syncSelectedInstanceFromTransform()
     const active = instances.value.find((inst) => inst.id === selectedInstanceId.value)
     if (!active) return
     const selected = expandSelectionToGroups(getSelectedInstances())
+    const copyCount = cx * cy * cz
+    if (selected.length * copyCount > MAX_PLATE_INSTANCES) {
+      plateCapacityError.value = `盘面最多支持 ${MAX_PLATE_INSTANCES} 件模型，当前阵列将生成 ${selected.length * copyCount} 件。`
+      return
+    }
+    plateCapacityError.value = null
 
     if (selected.length > 1) {
       const groupBounds = unionBoundsOf(
@@ -1840,32 +1888,30 @@ export const useSlicerStore = defineStore('slicer', () => {
     const idx = instances.value.findIndex((inst) => inst.id === id)
     if (idx === -1) return
     const before = captureSceneSnapshot()
+    const wasPrimary = selectedInstanceId.value === id
+    const remainingSelectedIds = selectedInstanceIds.value.filter((entry) => entry !== id)
     instances.value.splice(idx, 1)
     instances.value.forEach((inst, i) => {
       inst.label = `#${i + 1}`
     })
-    const remainingIds = selectedInstanceIds.value.filter((entry) => entry !== id)
-    if (selectedInstanceId.value === id) {
-      if (remainingIds.length > 0) {
-        const nextPrimary = remainingIds[remainingIds.length - 1]
-        const next = instances.value.find((inst) => inst.id === nextPrimary)
-        selectedInstanceIds.value = remainingIds
-        if (next) {
-          selectedInstanceId.value = next.id
-          syncActiveModelFromId(next.modelId)
-          applyTransformSnapshot(next.transform)
-        }
-      } else {
-        const next = instances.value[Math.min(idx, instances.value.length - 1)]
-        selectedInstanceId.value = next.id
-        selectedInstanceIds.value = [next.id]
-        syncActiveModelFromId(next.modelId)
-        applyTransformSnapshot(next.transform)
-      }
-    } else {
-      selectedInstanceIds.value = remainingIds
-    }
     pruneInvalidGroups()
+    const validSelectedIds = remainingSelectedIds.filter((entry) =>
+      instances.value.some((inst) => inst.id === entry),
+    )
+    let nextId: string | null = null
+    if (wasPrimary) {
+      nextId =
+        validSelectedIds[validSelectedIds.length - 1] ??
+        instances.value[Math.min(idx, instances.value.length - 1)]?.id ??
+        null
+    } else if (instances.value.some((inst) => inst.id === selectedInstanceId.value)) {
+      nextId = selectedInstanceId.value
+    } else {
+      nextId = validSelectedIds[validSelectedIds.length - 1] ?? instances.value[0]?.id ?? null
+    }
+    if (nextId) selectInstance(nextId)
+    else clearSelection()
+    plateCapacityError.value = null
     recordHistory(before)
     markSliceDirty()
   }
@@ -1884,12 +1930,11 @@ export const useSlicerStore = defineStore('slicer', () => {
     instances.value.forEach((inst, i) => {
       inst.label = `#${i + 1}`
     })
-    const next = instances.value[0]
-    selectedInstanceId.value = next.id
-    selectedInstanceIds.value = [next.id]
-    syncActiveModelFromId(next.modelId)
-    applyTransformSnapshot(next.transform)
     pruneInvalidGroups()
+    const next = instances.value[0]
+    if (next) selectInstance(next.id)
+    else clearSelection()
+    plateCapacityError.value = null
     recordHistory(before)
     markSliceDirty()
   }
@@ -2659,6 +2704,7 @@ export const useSlicerStore = defineStore('slicer', () => {
   ) {
     const shouldAppend = Boolean(options.append) && instances.value.length > 0
     if (shouldAppend) {
+      if (rejectPlateCapacity(1)) return
       ensurePrimaryInstance()
       syncSelectedInstanceFromTransform()
       const before = captureSceneSnapshot()
@@ -2693,10 +2739,11 @@ export const useSlicerStore = defineStore('slicer', () => {
       uploadedModel.value = model
       meshVertices.value = existingVerts
       applyTransformSnapshot(placedTr)
+      plateCapacityError.value = null
       layOnFaceActive.value = false
       sliceError.value = null
       serverOutOfBoundsError.value = null
-      clipPreviewEnabled.value = false
+      setClipPreviewEnabled(false)
       gizmoMode.value = 'view'
       loadRevision.value++
       recordHistory(before)
@@ -2713,13 +2760,14 @@ export const useSlicerStore = defineStore('slicer', () => {
     meshVerticesByModelId.value = {}
     meshVertices.value = null
     uploadedModel.value = model
+    plateCapacityError.value = null
     transform.rotation_deg = { x: 0, y: 0, z: 0 }
     transform.scale = { x: 1.0, y: 1.0, z: 1.0 }
     transform.shrinkage = { ...SINTERING_IDENTITY }
     layOnFaceActive.value = false
     sliceError.value = null
     serverOutOfBoundsError.value = null
-    clipPreviewEnabled.value = false
+    setClipPreviewEnabled(false)
     gizmoMode.value = 'view'
 
     centerXY(true)
@@ -2753,6 +2801,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     clearLayerCache()
     exportAbortController?.abort()
     exportAbortController = null
+    exportingSlice.value = false
     exportError.value = null
     lastExportPath.value = null
     if (oldJobId) {
@@ -2764,7 +2813,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     sliceError.value = null
     serverOutOfBoundsError.value = null
     currentLayerIndex.value = 0
-    clipPreviewEnabled.value = false
+    setClipPreviewEnabled(false)
   }
 
   async function handleModelUpload(file: File, options?: { append?: boolean }) {
@@ -2779,6 +2828,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     }
 
     const append = resolveAppendMode(options)
+    if (append && rejectPlateCapacity(1)) return
     activeUploadController?.abort()
     const controller = new AbortController()
     activeUploadController = controller
@@ -2822,6 +2872,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     if (!trimmed) return
 
     const append = resolveAppendMode(options)
+    if (append && rejectPlateCapacity(1)) return
     activeUploadController?.abort()
     const controller = new AbortController()
     activeUploadController = controller
@@ -3101,6 +3152,7 @@ export const useSlicerStore = defineStore('slicer', () => {
     activeRotateAxis,
     setActiveRotateAxis,
     layOnFaceActive,
+    canLayOnFace,
     sidebarCollapsed,
     setClipPreviewEnabled,
     toggleClipPreview,
@@ -3185,6 +3237,8 @@ export const useSlicerStore = defineStore('slicer', () => {
     exportingSlice,
     exportError,
     lastExportPath,
+    plateCapacityError,
+    maxPlateInstances: MAX_PLATE_INSTANCES,
     clearExportError,
     exportSlicePackage,
     sliceParams,

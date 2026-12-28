@@ -343,7 +343,7 @@ function onModelContextMenuAction(action: ModelContextMenuAction) {
       store.dropToBed()
       break
     case 'lay_on_face':
-      if (store.selectedInstanceIds.length === 1) {
+      if (store.canLayOnFace) {
         store.toggleLayOnFace()
       }
       break
@@ -1244,7 +1244,7 @@ function handleKeyDown(e: KeyboardEvent) {
     e.preventDefault()
     toggleMeasureMode()
   } else if (e.key === 'f' || e.key === 'F') {
-    if (store.slicingInProgress) return
+    if (store.slicingInProgress || !store.canLayOnFace) return
     e.preventDefault()
     measureActive.value = false
     clearMeasurePoints()
@@ -1640,7 +1640,7 @@ watch(
         variant="icon"
         class="hud-icon-btn"
         :active="store.layOnFaceActive"
-        :disabled="!store.uploadedModel || store.slicingInProgress"
+        :disabled="!store.canLayOnFace"
         title="选择底面 (F)"
         aria-label="选择底面"
         @click="store.toggleLayOnFace()"
@@ -1908,7 +1908,7 @@ watch(
       :container-width="viewportSize.width"
       :container-height="viewportSize.height"
       :selected-count="store.selectedInstanceIds.length"
-      :can-lay-on-face="store.selectedInstanceIds.length === 1"
+      :can-lay-on-face="store.canLayOnFace"
       :can-group="store.canGroupSelected"
       :can-ungroup="store.canUngroupSelected"
       :can-delete="

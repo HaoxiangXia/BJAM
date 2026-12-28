@@ -249,7 +249,7 @@ onBeforeUnmount(() => {
           <path d="m4 16.5 8 4.5 8-4.5" />
         </svg>
         <span class="brand-name">BJAM // OS</span>
-        <span class="brand-version mono">v4.0</span>
+        <span class="brand-version mono">v4.1</span>
       </div>
 
       <div ref="filePickerRef" class="file-picker">

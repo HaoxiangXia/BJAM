@@ -146,6 +146,110 @@ it('releases GPU textures when clip preview closes and recovers cached layers af
   expect(fetchLayer).toHaveBeenCalledTimes(2)
 })
 
+it('clears the export lock on reset without letting the aborted export clear a newer export', async () => {
+  const store = readyStore()
+  store.sliceJob = completed
+  const first = deferred<Blob>()
+  const second = deferred<Blob>()
+  vi.spyOn(api, 'downloadSliceJobZip')
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise)
+
+  const staleExport = store.exportSlicePackage()
+  expect(store.exportingSlice).toBe(true)
+  expect(store.canStartSlice).toBe(false)
+
+  store.cancelSlice()
+  expect(store.exportingSlice).toBe(false)
+
+  store.sliceJob = completed
+  const liveExport = store.exportSlicePackage()
+  expect(store.exportingSlice).toBe(true)
+
+  first.resolve(new Blob())
+  await staleExport
+  expect(store.exportingSlice).toBe(true)
+
+  second.reject(new Error('cancelled'))
+  await liveExport
+  expect(store.exportingSlice).toBe(false)
+})
+
+it('resets loadingLayer on preview abort and can reopen the preview with a fresh layer request', async () => {
+  const store = readyStore()
+  const first = deferred<Blob>()
+  const second = deferred<Blob>()
+  vi.spyOn(api, 'fetchSliceLayerBlob')
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise)
+  vi.stubGlobal('createImageBitmap', vi.fn(async () => mockBitmap()))
+
+  store.sliceJob = completed
+  store.clipPreviewEnabled = true
+  const staleRequest = store.requestLayer(0)
+  expect(store.loadingLayer).toBe(true)
+
+  store.setClipPreviewEnabled(false)
+  expect(store.loadingLayer).toBe(false)
+
+  store.clipPreviewEnabled = true
+  const liveRequest = store.requestLayer(0)
+  expect(store.loadingLayer).toBe(true)
+
+  first.resolve(new Blob())
+  await vi.advanceTimersByTimeAsync(0)
+  expect(store.loadingLayer).toBe(true)
+
+  second.resolve(new Blob())
+  await Promise.all([staleRequest, liveRequest])
+  expect(store.loadingLayer).toBe(false)
+  expect(store.activeLayerBitmap).not.toBeNull()
+})
+
+it('releases the displayed layer texture when appending a model', async () => {
+  const store = readyStore()
+  const bitmap = mockBitmap()
+  vi.spyOn(api, 'fetchSliceLayerBlob').mockResolvedValue(new Blob())
+  vi.stubGlobal('createImageBitmap', vi.fn(async () => bitmap))
+  store.sliceJob = completed
+  store.clipPreviewEnabled = true
+  await store.requestLayer(0)
+  const texture = store.activeLayerTexture!
+  const dispose = vi.spyOn(texture, 'dispose')
+
+  vi.spyOn(api, 'openModelByPath').mockResolvedValue({
+    ...model,
+    model_id: 'mdl_b',
+    filename: 'second.step',
+  })
+  await store.handleOpenLocalPath('/second.step', { append: true })
+
+  expect(dispose).toHaveBeenCalledOnce()
+  expect(store.activeLayerTexture).toBeNull()
+})
+
+it('rejects append imports once the plate already contains 200 instances', async () => {
+  const store = readyStore()
+  const base = store.instances[0]
+  store.instances = Array.from({ length: 200 }, (_, index) => ({
+    ...base,
+    id: `inst_${index + 1}`,
+    label: `#${index + 1}`,
+  }))
+  store.selectedInstanceId = store.instances[0].id
+  store.selectedInstanceIds = [store.instances[0].id]
+  const openModel = vi.spyOn(api, 'openModelByPath').mockResolvedValue({
+    ...model,
+    model_id: 'mdl_b',
+  })
+
+  await store.handleOpenLocalPath('/blocked.step', { append: true })
+
+  expect(openModel).not.toHaveBeenCalled()
+  expect(store.instances).toHaveLength(200)
+  expect(store.plateCapacityError).toContain('200')
+})
+
 it('streams live texture updates during rapid key-repeat scrubbing without abort starvation or concurrent decodes', async () => {
   const store = readyStore()
   const layers_meta = Array.from({ length: 6 }, (_, index) => ({

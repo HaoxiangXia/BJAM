@@ -570,6 +570,7 @@ describe('3D slice preview', () => {
       ]),
       store.loadRevision,
     )
+    store.generateArrayCopies(1, 1, 1)
 
     store.toggleLayOnFace(true)
     expect(store.layOnFaceActive).toBe(true)
@@ -2123,5 +2124,56 @@ describe('V4 model group / ungroup', () => {
     store.undoTransform()
     expect(store.instances).toHaveLength(3)
     expect(store.instances.every((inst) => inst.groupId === gid)).toBe(true)
+  })
+
+  it('blocks arrays whose selected group would exceed the 200-instance plate limit', () => {
+    const { store } = setupGroupingStore(3)
+    store.generateArrayCopies(10, 10, 1, 2)
+    expect(store.instances).toHaveLength(100)
+
+    store.selectedInstanceId = store.instances[0].id
+    store.selectedInstanceIds = store.instances.map((inst) => inst.id)
+    const beforeIds = store.instances.map((inst) => inst.id)
+    store.generateArrayCopies(3, 1, 1, 2)
+
+    expect(store.instances.map((inst) => inst.id)).toEqual(beforeIds)
+    expect(store.plateCapacityError).toContain('300')
+    expect(store.maxPlateInstances).toBe(200)
+  })
+
+  it('allows a 200-instance array and blocks cloning beyond the same limit', () => {
+    const { store } = setupGroupingStore(1)
+    store.generateArrayCopies(10, 10, 2, 2)
+    expect(store.instances).toHaveLength(200)
+    store.cloneSelectedInstance(2)
+    expect(store.instances).toHaveLength(200)
+    expect(store.plateCapacityError).toContain('200')
+  })
+
+  it('requires a visible ungrouped single selection for lay-on-face and expands selection after delete', () => {
+    const { store, list } = setupGroupingStore(3)
+    expect(store.canLayOnFace).toBe(true)
+
+    store.toggleSelectInstance(list[1].id)
+    expect(store.canLayOnFace).toBe(false)
+    store.toggleLayOnFace(true)
+    expect(store.layOnFaceActive).toBe(false)
+
+    store.clearSelection()
+    store.selectInstance(list[2].id)
+    store.removeSelectedInstances()
+    const remainingGroup = store.instances.filter((inst) => inst.groupId)
+    expect(remainingGroup).toHaveLength(0)
+
+    const regrouped = setupGroupingStore(3)
+    regrouped.store.toggleSelectInstance(regrouped.list[1].id)
+    regrouped.store.groupSelectedInstances()
+    regrouped.store.clearSelection()
+    regrouped.store.selectInstance(regrouped.list[2].id)
+    regrouped.store.removeSelectedInstances()
+    expect(regrouped.store.selectedInstanceIds).toEqual([
+      regrouped.list[0].id,
+      regrouped.list[1].id,
+    ])
   })
 })
