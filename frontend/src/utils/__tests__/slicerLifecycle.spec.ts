@@ -436,3 +436,29 @@ it('uses compact R8 DataTexture lifecycle for standard 1-bit filter-0 PNG blobs'
   expect(store.activeLayerBitmap).toBeNull()
   expect(fetchLayer).toHaveBeenCalledTimes(1)
 })
+
+it('keeps the displayed job on invalid project input and disposes its resources on plate switch', async () => {
+  const store = readyStore()
+  const source = store.activePlateId
+  const other = store.createPlate()!
+  store.switchPlate(source)
+  const bitmap = mockBitmap()
+  vi.spyOn(api, 'fetchSliceLayerBlob').mockResolvedValue(new Blob())
+  vi.stubGlobal('createImageBitmap', vi.fn(async () => bitmap))
+  store.sliceJob = completed
+  store.clipPreviewEnabled = true
+  await store.requestLayer(0)
+  const texture = store.activeLayerTexture!
+  const dispose = vi.spyOn(texture, 'dispose')
+  expect(store.importProjectFile('{')).toBe(false)
+  expect(store.activeLayerTexture).toBe(texture)
+  expect(dispose).not.toHaveBeenCalled()
+  expect(store.switchPlate(other)).toBe(true)
+  expect(dispose).toHaveBeenCalledOnce()
+  expect(bitmap.close).toHaveBeenCalledOnce()
+  expect(store.clipPreviewEnabled).toBe(false)
+  expect(store.sliceJob).toBeNull()
+  expect(store.activeLayerTexture).toBeNull()
+  expect(store.cacheCount).toBe(0)
+  expect(store.meshVertices).toBeNull()
+})

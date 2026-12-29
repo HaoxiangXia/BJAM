@@ -9,6 +9,7 @@ import {
   EyeOff,
   Lock,
   LockOpen,
+  Trash2,
 } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import { useSlicerStore } from '../stores/slicerStore'
@@ -211,6 +212,19 @@ interface PlateOutlineInstanceItem {
 type PlateOutlineItem = PlateOutlineGroupItem | PlateOutlineInstanceItem
 
 const collapsedGroupIds = ref<Record<string, boolean>>({})
+const plateTabs = ref<HTMLElement | null>(null)
+const plateOptions = computed(() => store.plates.map(({ id, name }) => ({ value: id, label: name })))
+const copyTargets = computed(() => store.plates.filter((plate) => plate.id !== store.activePlateId))
+
+watch(
+  () => store.activePlate,
+  () => {
+    collapsedGroupIds.value = {}
+    const active = plateTabs.value?.querySelector?.('[aria-checked="true"]')
+    active?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  },
+  { flush: 'post' },
+)
 
 const plateOutlineItems = computed<PlateOutlineItem[]>(() => {
   const items: PlateOutlineItem[] = []
@@ -524,6 +538,47 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
           </UiButton>
         </template>
 
+        <div class="plate-controls">
+          <div ref="plateTabs" class="plate-scroll">
+            <UiSegmented
+              class="plate-tabs"
+              aria-label="切换打印盘"
+              :model-value="store.activePlateId"
+              :options="plateOptions"
+              :disabled="store.projectBusy"
+              @update:model-value="store.switchPlate(String($event))"
+            />
+          </div>
+          <UiButton variant="icon" :disabled="store.projectBusy" @click="store.createPlate()">
+            + 新建盘
+          </UiButton>
+          <UiButton
+            v-if="copyTargets.length"
+            variant="icon"
+            :disabled="store.projectBusy"
+            :title="`删除${store.activePlate.name}（可撤销）`"
+            aria-label="删除当前盘"
+            @click="store.removePlate(store.activePlateId)"
+          >
+            <Trash2 :size="14" />
+          </UiButton>
+        </div>
+        <div v-if="copyTargets.length && store.selectedInstanceIds.length" class="plate-controls">
+          <span>复制选中件到</span>
+          <div class="plate-scroll">
+            <UiButton
+              v-for="target in copyTargets"
+              :key="target.id"
+              variant="toggle"
+              :title="`复制选中件到${target.name}（当前 ${target.instances.length} 件）`"
+              :aria-label="`复制选中件到${target.name}`"
+              :disabled="store.projectBusy"
+              @click="store.copySelectedToPlate(target.id)"
+            >
+              {{ target.name }} ({{ target.instances.length }})
+            </UiButton>
+          </div>
+        </div>
         <div v-if="store.instances.length === 0" class="empty-plate-note">
           未打开模型
         </div>
@@ -1067,6 +1122,36 @@ function toggleMirror(axis: 'mirror_x' | 'mirror_y') {
 .plate-models-section :deep(.ui-section-extra) {
   display: inline-flex;
   align-items: center;
+}
+
+.plate-controls,
+.plate-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.plate-controls {
+  color: var(--text-secondary);
+  font-size: var(--font-size-caption);
+  white-space: nowrap;
+}
+
+.plate-scroll {
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.plate-tabs {
+  flex: 1 0 auto;
+  grid-auto-columns: minmax(46px, 1fr);
+}
+
+.plate-controls .ui-button {
+  flex: none;
+  font-size: var(--font-size-caption);
 }
 
 .empty-plate-note {

@@ -25,19 +25,22 @@ export interface ModelTransform {
 
 export type PolarityMode = 'white_jet' | 'black_jet'
 
-export type InfillPattern =
-  | 'grid'
-  | 'rectilinear'
-  | 'aligned_rectilinear'
-  | 'triangles'
-  | 'tri_hexagon'
-  | 'honeycomb'
-  | 'gyroid'
-  | 'cubic'
-  | '3d_honeycomb'
-  | 'concentric'
-  | 'cross_hatch'
-  | 'octagram_spiral'
+export const INFILL_PATTERNS = [
+  'grid',
+  'rectilinear',
+  'aligned_rectilinear',
+  'triangles',
+  'tri_hexagon',
+  'honeycomb',
+  'gyroid',
+  'cubic',
+  '3d_honeycomb',
+  'concentric',
+  'cross_hatch',
+  'octagram_spiral',
+] as const
+
+export type InfillPattern = (typeof INFILL_PATTERNS)[number]
 
 export interface SliceParams {
   layer_height_um: number
@@ -180,3 +183,5 @@ export interface BoundsValidationResult {
   bounds: BoundsMM
   summaryMessage: string
 }
+
+export type { PlateDocument, ProjectDocument } from '../engine/projectDocument'

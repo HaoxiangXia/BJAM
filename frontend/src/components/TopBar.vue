@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ChevronDown, Download, FolderOpen, Link, Play, RefreshCw, Square } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { ChevronDown, Download, FileInput, FolderOpen, Link, Play, RefreshCw, Save, Square } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useSlicerStore } from '../stores/slicerStore'
 import {
   closeCurrentWindow,
@@ -15,6 +15,8 @@ import type { UiTelemetryItem, UiTelemetryStatus } from './ui'
 
 const store = useSlicerStore()
 const isTauri = isTauriRuntime()
+const projectInputRef = ref<HTMLInputElement | null>(null)
+let projectRead = 0
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const filePickerRef = ref<HTMLElement | null>(null)
 const localPathPanelRef = ref<HTMLElement | null>(null)
@@ -103,6 +105,45 @@ function triggerFileOpen(options?: { append?: boolean }) {
   }
   pendingAppendMode = options?.append
   fileInputRef.value?.click()
+}
+
+function chooseProject() {
+  fileMenuOpen.value = false
+  localPathOpen.value = false
+  projectRead++
+  projectInputRef.value?.click()
+}
+
+async function onProjectChange(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  const request = ++projectRead
+  const revision = store.loadRevision
+  const current = () => !disposed && request === projectRead && revision === store.loadRevision
+  // Only observe edits while a file is being read. A slow read must not
+  // replace a newer edit, even on the same plate.
+  let edited = false
+  const stop = watch(store.plates, () => { edited = true }, { deep: true, once: true })
+  try {
+    const raw = await file.text()
+    if (!current()) return
+    if (edited) {
+      store.projectError = '读取期间盘面已修改，请重新打开工程'
+      return
+    }
+    store.importProjectFile(raw)
+  } catch {
+    if (current()) store.projectError = '读取工程文件失败，请检查文件后重试'
+  } finally {
+    stop()
+  }
+}
+
+function saveProject() {
+  fileMenuOpen.value = false
+  store.exportProjectFile()
 }
 
 function onFileChange(e: Event) {
@@ -241,6 +282,15 @@ onBeforeUnmount(() => {
       @change="onFileChange"
     />
 
+    <input
+      ref="projectInputRef"
+      type="file"
+      accept=".bjam"
+      class="sr-only"
+      aria-label="选择 BJAM 工程"
+      @change="onProjectChange"
+    />
+
     <div class="bar-left">
       <div class="brand" aria-label="BJAM // OS" data-tauri-drag-region>
         <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
@@ -302,6 +352,20 @@ onBeforeUnmount(() => {
             <Link :size="14" />
             <span>{{ store.instances.length > 0 ? '通过本地路径添加' : '通过本地路径打开' }}</span>
           </button>
+          <UiButton
+            variant="icon"
+            class="menu-item project-menu-item"
+            role="menuitem"
+            :disabled="store.projectBusy"
+            @click="chooseProject"
+          >
+            <FileInput :size="14" />
+            <span>打开工程 (.bjam)</span>
+          </UiButton>
+          <UiButton variant="icon" class="menu-item project-menu-item" role="menuitem" @click="saveProject">
+            <Save :size="14" />
+            <span>保存工程 (.bjam)</span>
+          </UiButton>
           <button type="button" class="menu-item" role="menuitem" @click="refreshHealth">
             <RefreshCw :size="14" />
             <span>检查后端连接</span>
@@ -591,6 +655,12 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
   font-size: var(--font-size-caption);
   text-align: left;
+}
+
+.file-menu .project-menu-item {
+  justify-content: flex-start;
+  padding: 0 7px;
+  gap: 8px;
 }
 
 .menu-item:hover {

@@ -390,6 +390,10 @@ describe('Phase 4 business assembly', () => {
       expect(textOf(host)).toContain('4725 × 4725 px')
       expect(textOf(host)).toContain('就绪')
 
+      store.lastExportPath = 'C:\\BJAM\\输出\\盘2_slices.zip'
+      await nextTick()
+      expect(textOf(host)).toMatch(/当前层 2 \/ 3.*已导出 盘2_slices\.zip/)
+
       store.layOnFaceActive = true
       await nextTick()
       expect(textOf(host)).toContain('点击高亮平面贴底')

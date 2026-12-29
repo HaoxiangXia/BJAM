@@ -52,6 +52,8 @@ const centerItems = computed<UiTelemetryItem[]>(() => {
   if (store.sliceError) {
     return [{ value: `切片失败：${store.sliceError}` }]
   }
+  const exportedName = store.lastExportPath?.split(/[/\\]/).pop()
+  const exportMessage = exportedName ? `已导出 ${exportedName}` : null
   if (store.clipPreviewEnabled && store.hasCompletedSlice) {
     const job = store.sliceJob
     const zText = store.currentLayerZMm === null ? '—' : `${store.currentLayerZMm.toFixed(2)} mm`
@@ -59,17 +61,15 @@ const centerItems = computed<UiTelemetryItem[]>(() => {
       {
         value: `当前层 ${store.currentLayerIndex + 1} / ${job?.total_layers ?? 0} (Z: ${zText})`,
       },
+      ...(exportMessage ? [{ value: exportMessage }] : []),
       { value: '1-bit 位图切片' },
       { value: `${job?.image_width_px ?? 0} × ${job?.image_height_px ?? 0} px` },
     ]
   }
   if (store.hasCompletedSlice && !store.sliceDirty) {
-    const exportedName = store.lastExportPath
-      ? store.lastExportPath.split(/[/\\]/).pop() ?? store.lastExportPath
-      : null
     return [
       { value: `已生成 ${store.sliceJob?.total_layers ?? 0} 层切片` },
-      { value: exportedName ? `已导出 ${exportedName}` : '按 P 开启剖切预览' },
+      { value: exportMessage ?? '按 P 开启剖切预览' },
     ]
   }
   return [
@@ -146,6 +146,12 @@ const rightItems = computed<UiTelemetryItem[]>(() => [
 
 .status-center {
   justify-content: center;
+  pointer-events: auto;
+}
+
+.status-center :deep(.tabular-nums) {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .status-right {

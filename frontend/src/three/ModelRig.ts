@@ -235,9 +235,9 @@ export class ModelRig {
     if (extras.length === 0) return
 
     for (const extra of extras) {
-      const template =
-        (extra.modelId ? this.modelTemplates.get(extra.modelId) : undefined) ??
-        this.loadedObject
+      // While a plate's GLBs are loading, never stand in for a missing part
+      // with the active part's geometry.
+      const template = extra.modelId ? this.modelTemplates.get(extra.modelId) : this.loadedObject
       if (!template) continue
 
       const isVisible = extra.visible !== false

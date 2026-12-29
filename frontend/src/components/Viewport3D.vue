@@ -868,11 +868,17 @@ async function ensureModelTemplateLoaded(modelId: string, url: string) {
   }
 }
 
+const plateModelIds = computed(() => {
+  const ids = new Set(store.instances.map((item) => item.modelId))
+  if (store.viewPrimaryModelId) ids.add(store.viewPrimaryModelId)
+  return [...ids]
+})
+
 function syncModelTemplates() {
   if (!modelRig || !layOnFaceOverlay) return
   meshLoadError.value = null
   const registry = store.modelsById
-  const ids = Object.keys(registry)
+  const ids = plateModelIds.value.filter((id) => registry[id])
   const keepIds = new Set(ids)
   if (store.uploadedModel && ids.length === 0) {
     keepIds.add(store.uploadedModel.model_id)
@@ -922,6 +928,8 @@ function syncModelTemplates() {
     layOnFaceOverlay.setCandidateFaces(activeModel?.candidate_faces ?? [])
     layOnFaceOverlay.setActive(store.layOnFaceActive)
   } else {
+    modelRig.setActiveModel(null)
+    layOnFaceOverlay.setCandidateFaces([])
     hoveredFaceId.value = null
     hoveredFaceArea.value = null
   }
@@ -1453,8 +1461,20 @@ watch(
 )
 
 watch(
-  () => [store.loadRevision, store.viewPrimaryModelId, Object.keys(store.modelsById).join(',')],
-  () => {
+  () => [store.projectDocument, store.activePlateId, store.loadRevision, store.viewPrimaryModelId,
+    plateModelIds.value.join(',')],
+  ([doc, plate], [oldDoc, oldPlate]) => {
+    if (doc !== oldDoc || plate !== oldPlate) {
+      cancelGizmoDrag()
+      closeModelContextMenu()
+    }
+    if (doc !== oldDoc) {
+      // A reopened file can reuse all model IDs. Rebind both the CPU vertex
+      // arrays and the GLB templates to the new document in that case too.
+      for (const controller of loadingModelControllers.values()) controller.abort()
+      loadingModelControllers.clear()
+      modelRig?.setModelObject(null)
+    }
     measureActive.value = false
     clearMeasurePoints()
     syncModelTemplates()

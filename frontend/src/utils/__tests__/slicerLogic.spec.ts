@@ -1932,7 +1932,8 @@ describe('V4 model group / ungroup', () => {
     // One undo reverts the grouping step, proving visibility never entered history
     store.undoTransform()
     expect(store.instances.every((inst) => !inst.groupId)).toBe(true)
-    expect(store.instances.every((inst) => inst.visible !== false)).toBe(true)
+    // P1-5: undo owns group membership only. The later eye toggle survives.
+    expect(store.instances.map((inst) => inst.visible)).toEqual([false, false, true])
 
     // Partial visibility: any visible member makes the group visible; toggle hides all
     const second = setupGroupingStore(2)
