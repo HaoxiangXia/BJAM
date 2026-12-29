@@ -1,6 +1,6 @@
 # AGENTS.md — BJAM 3D 排版与切片预览系统
 
-面向在本仓库协作的编码代理。动手前先读本文件、`docs/PRD_v4.md`、`docs/PRD_v3.md` 与 `docs/UI_Design_System.md`。
+面向在本仓库协作的编码代理。动手前先读本文件、`docs/PRD_v5.md`、`docs/PRD_v4.md`、`docs/UI_Design_System.md` 与 `docs/Architecture_Review_and_V5_Blueprint.md`。
 
 ## 1. 项目定位与当前进度
 
@@ -8,7 +8,8 @@
 - **当前状态**：
   - **V1–V2 内核与桌面化交付**：`.stl`/`.step` 解析与 `.glb` 缓存、3D 排版与选择底面、4 步矩阵变换、异步流式 1-bit PNG 切片、3D 实时剖切贴图、Tauri v2 Rust 外壳（`src-tauri/`）与 Windows CI（`.github/workflows/build-windows.yml`）已落地。
   - **V3.0–V3.1 界面重构与 Rust 加速核**：收敛为单一 3D 沉浸工作台、设计系统契约层与 6 个原子组件、三轴独立缩放、`bjam_rust_core` PyO3 + `rayon` 加速核（677 层 600 DPI 实测提速约 12.3x）。
-  - **V4.0 工艺与产线闭环**：壁/顶/底壳体厚度（均允许 `0`）、12 种 OrcaSlicer 风格填充图案与线宽、切片包 ZIP 导出（固化极性/镜像 + `manifest.json`）、场景级 Undo/Redo、3D 点到点测量尺与工艺分析、多实例批量排版与 3D 阵列复制、`PyInstaller --onedir` + Windows NSIS 安装包。
+  - **V4.0–V4.1 工艺、交互与止血修复**：壁/顶/底壳体厚度（均允许 `0`）、12 种 OrcaSlicer 风格填充图案与线宽、切片包 ZIP 导出（固化极性/镜像 + `manifest.json`）、3D 点到点测量尺与工艺分析、位置世界/对象坐标切换、Ctrl 多选刚体整体变换、模型组合/拆分（`Ctrl+G`/`Ctrl+Shift+G`）与右键菜单、会话隔离运行目录（`.cache/sessions/<runId>/`）及导出读租约、`PyInstaller --onedir` + Windows NSIS 安装包。
+  - **V5-A & V5-B 架构跃迁（已落地）**：后端 `PlatePlan v5.0` / `plan_hash` / 精确 `valid_bit_count` & 行 `sha256` / 尾位清零 / 8 组合导出逐位 `XOR=0`；前端零框架依赖无界面工程引擎（`frontend/src/engine/`：`ProjectDocument` + 50 步 `CommandHistory` 补丁撤销彻底修复 P1-5）、多盘管理（切换/新建/删除/整组跨盘复制）与 `.bjam` 工程文件保存/打开。
 
 ## 2. 技术栈与目录结构
 
@@ -20,20 +21,22 @@
   - `app/core/transform.py`：前后端对齐的 4 步矩阵、世界 AABB 与层几何
   - `app/core/loader.py`：STL/STEP 解析、中心归零、GLB 与 `candidate_faces.json` 永久缓存
   - `app/core/lay_on_face.py`：凸包共面聚类候选底面（按统一法向逐顶点校验 `<= 0.05 mm`）
-  - `app/core/export.py`：切片包 ZIP 导出（固化极性/镜像 + 含多实例 `items` 清单的 `manifest.json`）
+  - `app/core/plan.py`：V5-A `PlatePlan v5.0` 规范化、确定性 `plan_hash` 与整数顶/底层计算
+  - `app/core/export.py`：切片包 ZIP 导出（固化极性/镜像 + 含 `plan_hash` / `valid_bit_count` / `raster_digest` 与多实例 `items` 清单的 `manifest.json`）
   - `app/core/job_manager.py`：异步任务队列、单件/多实例合并切片、进度、取消与目录清理
   - `app/engine/base.py` / `rust_slicer.py` / `python_slicer.py` / `infill.py`：`SlicerEngine` 协议、`RustSlicer`（默认 PyO3 加速核）、`PythonSlicer` 参考回退实现与壳体/12 种填充参考算法
   - `rust_core/`：`bjam_rust_core` PyO3 + `rayon` + `flate2` 1-bit PNG 切片加速内核（`abi3-py312`，通过 `BJAM_SLICER_ENGINE=auto|rust|python` 切换）
 - **前端（`frontend/`）**：Vue 3（Composition API + TypeScript）、Vite、Pinia、Three.js（`bun` 优先，亦支持 `npm`）。
   - `src/styles/`：`tokens.css`（唯一视觉变量源）、`native-feel.css`
   - `src/api/client.ts`：HTTP 请求封装（Tauri 动态端口解析与浏览器 `/api` 代理兼容）
-  - `src/stores/slicerStore.ts`：全局排版、切片任务快照、图层原子发布与共享 LRU 缓存调度
+  - `src/engine/`：纯 TypeScript 无界面工程引擎（零 Vue/Pinia/Three.js 依赖），含 `projectDocument.ts`（多盘 `ProjectDocument` 与语义摘要）、`commandHistory.ts`（50 步增量补丁撤销/重做，不误回滚侧栏数值与显隐状态）、`projectFile.ts`（`.bjam` JSON 工程校验与读写）
+  - `src/stores/slicerStore.ts`：多盘活动盘投影、切片任务快照、图层原子发布与共享 LRU 缓存调度
   - `src/three/`：`SceneManager.ts`（按需渲染、打印盘舞台与低饱和工业平移 Gizmo 重涂）、`ModelRig.ts`（异构多模型模板缓存、共享几何与 `aOutlineNormal` `1.5px` 外轮廓描边）、`SelectionOverlay.ts`（`Z=0` 蓝色投影底框与 8 顶点 L 形角标）、`RotationDialOverlay.ts`（单轴 `5°` 分级刻度盘与旋转不变半径）、`LayOnFaceOverlay.ts`、`SliceClipPreview.ts`、`MeasureTool.ts`（多实例表面点到点测量尺）
   - `src/components/ui/`：6 个原子基础组件（`UiSection`、`UiJoinedAxisInput`、`UiNumberInput`、`UiSegmented`、`UiButton`、`UiTelemetryStrip`）及开发期 `UiShowcase.vue`
-  - `src/components/`：`TopBar.vue`（40px 无边框标题栏）、`ParamPanel.vue`（Blender 扁平侧栏）、`Viewport3D.vue`、`LayerSlider.vue`、`StatusBar.vue`（24px 底栏）、`CommitNumberInput.vue`
+  - `src/components/`：`TopBar.vue`（40px 无边框标题栏 + `.bjam` 工程读写）、`ParamPanel.vue`（Blender 扁平侧栏 + 多盘切换条 + 折叠组合大纲）、`Viewport3D.vue`、`ModelContextMenu.vue`、`LayerSlider.vue`、`StatusBar.vue`（24px 底栏，剖切态亦露出已导出文件名）、`CommitNumberInput.vue`
   - `src/utils/`：`geometry.ts`、`slicing.ts`、`layerCache.ts`（1-bit filter-0 PNG 紧致 R8 解码与 30 层 / 512 MiB `SharedLayerLruCache`）、`numberInput.ts`、`tauriRuntime.ts`
 - **桌面壳与 CI（`src-tauri/`、`.github/workflows/`）**：Tauri v2 Rust 外壳（`src/lib.rs`、`tauri.conf.json`、`capabilities/default.json`）、`backend/pyinstaller.spec` 与 `build-windows.yml`。
-- **文档（`docs/`）**：`PRD_v4.md`（当前 V4.0 主规格）、`PRD_v3.md` / `PRD_v2.md` / `PRD_v1.md`（历史版本）、`UI_Design_System.md`（设计系统与原子组件契约）、`windows_acceptance_checklist.md`（Windows 真机验收标准）、`perf_slice_preview_2026-11-28.md`。
+- **文档（`docs/`）**：`PRD_v5.md`（当前 V5-A/V5-B 架构跃迁规格）、`Architecture_Review_and_V5_Blueprint.md`（全栈代码审查与 V5/V6 蓝图）、`PRD_v4.md` / `PRD_v3.md` / `PRD_v2.md` / `PRD_v1.md`（历史版本）、`UI_Design_System.md`（设计系统与原子组件契约）、`windows_acceptance_checklist.md`（Windows 真机验收标准）、`perf_slice_preview_2026-11-28.md`。
 
 ## 3. 常用开发与验证命令
 
