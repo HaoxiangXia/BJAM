@@ -1,8 +1,8 @@
-"""Pydantic v2 request schemas for the frozen V2.0 API contract."""
+"""V4-compatible requests and V5 layer metadata."""
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -22,10 +22,11 @@ InfillPattern = Literal[
 ]
 
 _FINITE = ConfigDict(allow_inf_nan=False, extra="ignore", populate_by_name=True)
+_PLAN_VALUE = ConfigDict(**_FINITE, frozen=True)
 
 
 class Vec3(BaseModel):
-    model_config = _FINITE
+    model_config = _PLAN_VALUE
 
     x: float
     y: float
@@ -33,7 +34,7 @@ class Vec3(BaseModel):
 
 
 class Size3(BaseModel):
-    model_config = _FINITE
+    model_config = _PLAN_VALUE
 
     x: float = Field(gt=0)
     y: float = Field(gt=0)
@@ -43,7 +44,7 @@ class Size3(BaseModel):
 class Scale3(BaseModel):
     """Per-axis local scale before rotation (each axis > 0, default 1.0)."""
 
-    model_config = _FINITE
+    model_config = _PLAN_VALUE
 
     x: float = Field(default=1.0, gt=0)
     y: float = Field(default=1.0, gt=0)
@@ -53,7 +54,7 @@ class Scale3(BaseModel):
 class Shrinkage3(BaseModel):
     """Sintering compensation per world axis (brief-v2 §3.4)."""
 
-    model_config = _FINITE
+    model_config = _PLAN_VALUE
 
     x: float = Field(default=1.0, ge=0.50, le=2.00)
     y: float = Field(default=1.0, ge=0.50, le=2.00)
@@ -61,7 +62,7 @@ class Shrinkage3(BaseModel):
 
 
 class Transform(BaseModel):
-    model_config = _FINITE
+    model_config = _PLAN_VALUE
 
     position_mm: Vec3
     rotation_deg: Vec3 = Field(default_factory=lambda: Vec3(x=0.0, y=0.0, z=0.0))
@@ -81,7 +82,7 @@ class Transform(BaseModel):
 class SliceParams(BaseModel):
     """``polarity`` / ``mirror_*`` were removed in V2 and are rejected."""
 
-    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid", frozen=True)
 
     layer_height_um: float = Field(ge=20.0, le=500.0)
     dpi: int = Field(ge=50, le=2400)
@@ -109,10 +110,25 @@ class SliceParams(BaseModel):
 
 
 class SliceJobItem(BaseModel):
-    model_config = _FINITE
+    model_config = _PLAN_VALUE
 
     model_id: str
     transform: Transform
+
+    def canonical(self) -> dict[str, Any]:
+        # The legacy scalar has already been expanded into the three scale axes.
+        return self.model_dump(exclude={"transform": {"uniform_scale"}})
+
+
+class LayerMeta(TypedDict):
+    index: int
+    z_mm: float
+    coverage_pct: float
+    width_px: int
+    height_px: int
+    valid_bit_count: int
+    row_bytes: int
+    sha256: str
 
 
 class SliceJobRequest(BaseModel):

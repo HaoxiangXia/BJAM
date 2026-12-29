@@ -94,6 +94,8 @@ def test_queued_cancel_is_immediate_and_running_writer_owns_its_output(tmp_path,
     started, finish = Event(), Event()
 
     class BlockingEngine:
+        engine_name = "python"
+
         def slice(self, mesh, transform, spec):
             started.set()
             assert finish.wait(5)

@@ -18,7 +18,7 @@ import numpy as np
 import trimesh
 
 from ..core.transform import TransformSpec, layer_z
-from .base import LayerSlice, SliceSpec, SlicerEngine
+from .base import EngineName, LayerSlice, SliceSpec, SlicerEngine, body_face_ends
 from .infill import clean_ceil_layers
 from .python_slicer import PythonSlicer
 
@@ -44,6 +44,7 @@ def is_rust_core_available() -> bool:
 class RustSlicer:
     """PyO3 + rayon + scanline 1-bit PNG slicing engine."""
 
+    engine_name: EngineName = "rust"
     chunk_layers = RUST_CHUNK_LAYERS
 
     def __init__(self) -> None:
@@ -67,8 +68,7 @@ class RustSlicer:
         matrix = np.ascontiguousarray(transform.matrix(), dtype="<f8")
         vertices = np.ascontiguousarray(model.vertices, dtype="<f8")
         faces = np.ascontiguousarray(model.faces, dtype="<u4")
-        raw_ends = model.metadata.get("bjam_body_face_ends")
-        body_face_ends = [int(end) for end in raw_ends] if raw_ends else None
+        ends = body_face_ends(model)
         raw_instance_tops = model.metadata.get("bjam_body_instance_z_maxes")
         body_instance_z_maxes = (
             [float(value) for value in raw_instance_tops]
@@ -89,7 +89,7 @@ class RustSlicer:
             int(spec.image_height_px),
             float(spec.mm_per_px),
             str(spec.output_dir),
-            body_face_ends,
+            ends,
             float(spec.wall_thickness_mm),
             float(spec.top_thickness_mm),
             float(spec.bottom_thickness_mm),
@@ -125,7 +125,7 @@ class RustSlicer:
                     return
             chunk_heights = heights[chunk_start:chunk_end]
             results = session.slice_chunk(chunk_start, chunk_heights)
-            for index, z_mm, coverage_pct in results:
+            for index, z_mm, coverage_pct, count, row_bytes, sha256 in results:
                 if spec.cancel_event.is_set():
                     return
                 png_path = spec.output_dir / f"layer_{int(index):06d}.png"
@@ -134,6 +134,9 @@ class RustSlicer:
                     z_mm=float(z_mm),
                     png_path=png_path,
                     coverage_pct=float(coverage_pct),
+                    valid_bit_count=count,
+                    row_bytes=row_bytes,
+                    sha256=sha256,
                 )
 
 

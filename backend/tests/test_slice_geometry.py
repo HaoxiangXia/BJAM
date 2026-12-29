@@ -52,7 +52,12 @@ def test_rotation_shrinkage_bounds_and_layer_plan(client, fixture_dir, fixture_m
     post = client.post("/api/slice/jobs", json=payload)
     assert post.status_code == 202, post.text
     summary = post.json()
+    contract_keys = {
+        "plan_schema_version", "plan_hash", "engine_name", "algorithm_version",
+        "top_layers", "bottom_layers", "total_valid_bits", "raster_digest",
+    }
     assert set(summary) == {
+        *contract_keys,
         "job_id",
         "status",
         "estimated_layers",
@@ -74,6 +79,7 @@ def test_rotation_shrinkage_bounds_and_layer_plan(client, fixture_dir, fixture_m
     job = wait_for_job(client, summary["job_id"])
     assert job["status"] == "completed", job
     assert set(job) == {
+        *contract_keys,
         "job_id",
         "model_id",
         "status",

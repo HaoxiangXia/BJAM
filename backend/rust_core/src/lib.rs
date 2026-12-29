@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use flate2::Compression;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const WELD_SCALE: f64 = 1e5;
@@ -912,6 +914,28 @@ fn encode_1bit_png(raw: &[u8], width: usize, height: usize) -> std::io::Result<V
     Ok(png)
 }
 
+// index, z_mm, coverage_pct, valid_bit_count, row_bytes, sha256
+type LayerMeta = (usize, f64, f64, u64, usize, String);
+
+// Canonical rows are MSB-first, without PNG filter bytes or compression.
+fn measure_rows(raw: &mut [u8], width: usize) -> (u64, String) {
+    let row_bytes = width.div_ceil(8);
+    let tail_mask = 0xffu8 << (row_bytes * 8 - width);
+    let mut count = 0u64;
+    let mut digest = Sha256::new();
+    for row in raw.chunks_exact_mut(row_bytes + 1) {
+        row[row_bytes] &= tail_mask;
+        let bits = &row[1..];
+        count += bits.iter().map(|b| b.count_ones() as u64).sum::<u64>();
+        digest.update(bits);
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    (count, hex)
+}
+
 fn pack_crop_bits_to_raw(
     crop_bits: &[u8],
     r0: usize,
@@ -952,6 +976,7 @@ pub struct RustSliceSession {
     mm_per_px: f64,
     output_dir: PathBuf,
     blank_png: Arc<Vec<u8>>,
+    blank_sha256: String,
     wall_thickness_mm: f64,
     top_layers: usize,
     bottom_layers: usize,
@@ -1029,10 +1054,20 @@ impl RustSliceSession {
                 "infill_density_pct must be between 0 and 100",
             ));
         }
-        if wall_thickness_mm < 0.0 || top_thickness_mm < 0.0 || bottom_thickness_mm < 0.0 {
+        if [wall_thickness_mm, top_thickness_mm, bottom_thickness_mm]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0)
+        {
             return Err(PyValueError::new_err(
-                "shell thicknesses must be non-negative",
+                "shell thicknesses must be finite and non-negative",
             ));
+        }
+        if !layer_height_mm.is_finite() || layer_height_mm <= 0.0 {
+            return Err(PyValueError::new_err("layer_height_mm must be positive and finite"));
+        }
+        let all_heights = all_heights.unwrap_or_default();
+        if all_heights.iter().any(|z| !z.is_finite()) {
+            return Err(PyValueError::new_err("layer heights must be finite"));
         }
         if !infill_line_width_mm.is_finite() || infill_line_width_mm <= 0.0 {
             return Err(PyValueError::new_err(
@@ -1049,6 +1084,9 @@ impl RustSliceSession {
         for r in 0..4 {
             for c in 0..4 {
                 m[r][c] = read_f64_le(matrix_f64_le, (r * 4 + c) * 8);
+                if !m[r][c].is_finite() {
+                    return Err(PyValueError::new_err("transform matrix must be finite"));
+                }
             }
         }
 
@@ -1059,11 +1097,15 @@ impl RustSliceSession {
             let vx = read_f64_le(vertices_f64_le, base);
             let vy = read_f64_le(vertices_f64_le, base + 8);
             let vz = read_f64_le(vertices_f64_le, base + 16);
-            vertices.push([
+            let world = [
                 vx * m[0][0] + vy * m[0][1] + vz * m[0][2] + m[0][3],
                 vx * m[1][0] + vy * m[1][1] + vz * m[1][2] + m[1][3],
                 vx * m[2][0] + vy * m[2][1] + vz * m[2][2] + m[2][3],
-            ]);
+            ];
+            if world.iter().any(|v| !v.is_finite()) {
+                return Err(PyValueError::new_err("transformed vertices must be finite"));
+            }
+            vertices.push(world);
         }
 
         let n_faces = faces_u32_le.len() / 12;
@@ -1097,7 +1139,12 @@ impl RustSliceSession {
             mesh_z_max = 0.0;
         }
         let ranges: Vec<(usize, usize)> = match body_face_ends {
-            Some(ends) if !ends.is_empty() => {
+            Some(ends) => {
+                if ends.last() != Some(&n_faces) {
+                    return Err(PyValueError::new_err(
+                        "body_face_ends must be non-empty and end at the face count",
+                    ));
+                }
                 let mut out = Vec::with_capacity(ends.len());
                 let mut prev = 0usize;
                 for end in ends {
@@ -1113,7 +1160,7 @@ impl RustSliceSession {
                 }
                 out
             }
-            _ => {
+            None => {
                 if n_faces > 0 {
                     vec![(0, n_faces)]
                 } else {
@@ -1169,7 +1216,8 @@ impl RustSliceSession {
             .map_err(|e| PyRuntimeError::new_err(format!("failed to create output_dir: {e}")))?;
 
         let row_bytes = (image_width_px + 7) / 8;
-        let blank_raw = vec![0u8; image_height_px * (1 + row_bytes)];
+        let mut blank_raw = vec![0u8; image_height_px * (1 + row_bytes)];
+        let (_, blank_sha256) = measure_rows(&mut blank_raw, image_width_px);
         let blank_png = Arc::new(
             encode_1bit_png(&blank_raw, image_width_px, image_height_px)
                 .map_err(|e| PyRuntimeError::new_err(format!("blank PNG encode failed: {e}")))?,
@@ -1183,17 +1231,21 @@ impl RustSliceSession {
             mm_per_px,
             output_dir: out_path,
             blank_png,
+            blank_sha256,
             wall_thickness_mm,
             top_layers,
             bottom_layers,
             infill_density_pct,
             infill_params,
-            all_heights: all_heights.unwrap_or_default(),
+            all_heights,
             mask_cache: Mutex::new(HashMap::new()),
         })
     }
 
     fn prewarm_masks(&self, py: Python<'_>, targets: Vec<(usize, f64)>) -> PyResult<()> {
+        if targets.iter().any(|(_, z)| !z.is_finite()) {
+            return Err(PyValueError::new_err("layer heights must be finite"));
+        }
         if targets.is_empty() {
             return Ok(());
         }
@@ -1232,7 +1284,10 @@ impl RustSliceSession {
         py: Python<'_>,
         start_index: usize,
         heights: Vec<f64>,
-    ) -> PyResult<Vec<(usize, f64, f64)>> {
+    ) -> PyResult<Vec<LayerMeta>> {
+        if heights.iter().any(|z| !z.is_finite()) {
+            return Err(PyValueError::new_err("layer heights must be finite"));
+        }
         if self.infill_density_pct >= 100.0 || heights.is_empty() {
             return py
                 .allow_threads(|| {
@@ -1302,8 +1357,34 @@ impl RustSliceSession {
         }
     }
 
-    fn slice_solid_single(&self, index: usize, z_mm: f64) -> Result<(usize, f64, f64), String> {
+    fn write_layer(
+        &self,
+        index: usize,
+        z_mm: f64,
+        mut raw: Option<Vec<u8>>,
+    ) -> Result<LayerMeta, String> {
+        let (count, sha256) = match raw.as_mut() {
+            Some(rows) => measure_rows(rows, self.image_width_px),
+            None => (0, self.blank_sha256.clone()),
+        };
+        let encoded;
+        let png = match raw {
+            Some(rows) if count > 0 => {
+                encoded = encode_1bit_png(&rows, self.image_width_px, self.image_height_px)
+                    .map_err(|e| format!("failed to encode PNG for layer {index}: {e}"))?;
+                &encoded
+            }
+            _ => self.blank_png.as_ref(),
+        };
         let png_path = self.output_dir.join(format!("layer_{index:06}.png"));
+        write_atomic(&png_path, png)
+            .map_err(|e| format!("failed to write layer {index}: {e}"))?;
+        let coverage = count as f64 / (self.image_width_px * self.image_height_px) as f64 * 100.0;
+        let row_bytes = self.image_width_px.div_ceil(8);
+        Ok((index, z_mm, coverage, count, row_bytes, sha256))
+    }
+
+    fn slice_solid_single(&self, index: usize, z_mm: f64) -> Result<LayerMeta, String> {
         let mut body_slices: Vec<(SliceGraph, Vec<(u32, u32)>)> = Vec::new();
         for body in &self.bodies {
             let use_ge = z_mm >= body.instance_z_max - TOP_EPS;
@@ -1318,9 +1399,7 @@ impl RustSliceSession {
         }
 
         if body_slices.is_empty() {
-            write_atomic(&png_path, &self.blank_png)
-                .map_err(|e| format!("failed to write blank layer {index}: {e}"))?;
-            return Ok((index, z_mm, 0.0));
+            return self.write_layer(index, z_mm, None);
         }
 
         let row_bytes = (self.image_width_px + 7) / 8;
@@ -1340,28 +1419,14 @@ impl RustSliceSession {
             );
         }
 
-        let solid_pixels: u64 = raw.iter().map(|b| b.count_ones() as u64).sum();
-        if solid_pixels == 0 {
-            write_atomic(&png_path, &self.blank_png)
-                .map_err(|e| format!("failed to write blank layer {index}: {e}"))?;
-            return Ok((index, z_mm, 0.0));
-        }
-
-        let total_pixels = (self.image_width_px as u64) * (self.image_height_px as u64);
-        let coverage_pct = (solid_pixels as f64) / (total_pixels as f64) * 100.0;
-        let png = encode_1bit_png(&raw, self.image_width_px, self.image_height_px)
-            .map_err(|e| format!("failed to encode PNG for layer {index}: {e}"))?;
-        write_atomic(&png_path, &png)
-            .map_err(|e| format!("failed to write layer {index}: {e}"))?;
-
-        Ok((index, z_mm, coverage_pct))
+        self.write_layer(index, z_mm, Some(raw))
     }
 
     fn slice_shell_infill_chunk(
         &self,
         start_index: usize,
         heights: &[f64],
-    ) -> Result<Vec<(usize, f64, f64)>, String> {
+    ) -> Result<Vec<LayerMeta>, String> {
         let chunk_end = start_index + heights.len();
         let total_layers = if !self.all_heights.is_empty() {
             self.all_heights.len()
@@ -1417,22 +1482,17 @@ impl RustSliceSession {
         };
 
         let row_bytes = (self.image_width_px + 7) / 8;
-        let total_pixels = (self.image_width_px as u64) * (self.image_height_px as u64);
-
-        let results: Result<Vec<(usize, f64, f64)>, String> = heights
+        let results: Result<Vec<LayerMeta>, String> = heights
             .par_iter()
             .enumerate()
             .map(|(offset, &z_mm)| {
                 let index = start_index + offset;
-                let png_path = self.output_dir.join(format!("layer_{index:06}.png"));
                 let solid = window_masks
                     .get(&index)
                     .ok_or_else(|| format!("missing solid mask for layer {index}"))?;
 
                 let Some((r0, r1, c0, c1)) = solid.bbox else {
-                    write_atomic(&png_path, &self.blank_png)
-                        .map_err(|e| format!("failed to write blank layer {index}: {e}"))?;
-                    return Ok((index, z_mm, 0.0));
+                    return self.write_layer(index, z_mm, None);
                 };
                 let b0 = c0 >> 3;
                 let b1 = (c1 + 7) >> 3;
@@ -1573,17 +1633,10 @@ impl RustSliceSession {
                     }
                 };
 
-                let solid_pixels: u64 = final_crop_bits
-                    .iter()
-                    .map(|b| b.count_ones() as u64)
-                    .sum();
-                if solid_pixels == 0 {
-                    write_atomic(&png_path, &self.blank_png)
-                        .map_err(|e| format!("failed to write blank layer {index}: {e}"))?;
-                    return Ok((index, z_mm, 0.0));
+                if final_crop_bits.iter().all(|&b| b == 0) {
+                    return self.write_layer(index, z_mm, None);
                 }
 
-                let coverage_pct = (solid_pixels as f64) / (total_pixels as f64) * 100.0;
                 let raw = pack_crop_bits_to_raw(
                     &final_crop_bits,
                     r0,
@@ -1593,11 +1646,7 @@ impl RustSliceSession {
                     row_bytes,
                     self.image_height_px,
                 );
-                let png = encode_1bit_png(&raw, self.image_width_px, self.image_height_px)
-                    .map_err(|e| format!("failed to encode PNG for layer {index}: {e}"))?;
-                write_atomic(&png_path, &png)
-                    .map_err(|e| format!("failed to write layer {index}: {e}"))?;
-                Ok((index, z_mm, coverage_pct))
+                self.write_layer(index, z_mm, Some(raw))
             })
             .collect();
 

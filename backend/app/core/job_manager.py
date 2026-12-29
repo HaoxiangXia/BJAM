@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 import re
 import secrets
 import shutil
@@ -18,17 +20,18 @@ import numpy as np
 import trimesh
 
 from ..config import Settings
-from ..engine.base import SliceSpec, SlicerEngine
-from ..engine.infill import clean_ceil_layers
+from ..engine.base import LayerSlice, SliceSpec, SlicerEngine, body_face_ends
 from ..engine.rust_slicer import create_slicer_engine
-from ..schemas import SliceJobRequest
+from ..schemas import LayerMeta, SliceJobRequest
 from .loader import ModelRecord
+from .plan import PlatePlan, build_plate_plan
 from .transform import (
     TransformSpec,
+    apply_matrix,
+    bounds_from_vertices,
     image_size,
     overflow_mm,
     total_layers,
-    transformed_bounds,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,11 +57,14 @@ class JobRecord:
     mm_per_px: float
     transformed_bounds_mm: dict[str, list[float]]
     spec: SliceSpec
+    plan: PlatePlan
     items_meta: list[dict[str, Any]] = field(default_factory=list)
     status: str = "queued"
     completed_layers: int = 0
     error: str | None = None
-    layers_meta: list[dict[str, Any]] = field(default_factory=list)
+    layers_meta: list[LayerMeta] = field(default_factory=list)
+    total_valid_bits: int = 0
+    raster_digest: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     future: Future | None = None
@@ -79,21 +85,53 @@ class JobRecord:
             if self.status == "queued":
                 self.status = "running"
 
-    def add_layer(self, meta: dict[str, Any]) -> None:
+    def add_layer(self, layer: LayerSlice) -> None:
+        pixels = self.image_width_px * self.image_height_px
+        if type(layer.index) is not int or not 0 <= layer.index < self.total_layers:
+            raise RuntimeError(f"切片层号越界：{layer.index}")
+        if (
+            not math.isfinite(layer.z_mm)
+            or type(layer.valid_bit_count) is not int
+            or not 0 <= layer.valid_bit_count <= pixels
+            or layer.row_bytes != (self.image_width_px + 7) // 8
+            or not re.fullmatch(r"[0-9a-f]{64}", layer.sha256)
+        ):
+            raise RuntimeError(f"第 {layer.index} 层元数据无效")
+        meta: LayerMeta = {
+            "index": layer.index,
+            "z_mm": round(float(layer.z_mm), 6),
+            "width_px": self.image_width_px,
+            "height_px": self.image_height_px,
+            "row_bytes": layer.row_bytes,
+            "valid_bit_count": layer.valid_bit_count,
+            "coverage_pct": layer.valid_bit_count / pixels * 100.0,
+            "sha256": layer.sha256,
+        }
         with self.lock:
             self.layers_meta.append(meta)
             self.completed_layers += 1
-
-    def mark_cancelled(self) -> None:
-        with self.lock:
-            self.status = "cancelled"
 
     def mark_completed(self) -> None:
         with self.lock:
             if self.cancel_event.is_set():
                 self.status = "cancelled"
-            else:
-                self.status = "completed"
+                return
+            if len(self.layers_meta) != self.total_layers:
+                raise RuntimeError(
+                    f"层数不完整：已生成 {self.completed_layers}/{self.total_layers}"
+                )
+            self.layers_meta.sort(key=lambda item: item["index"])
+            digest = hashlib.sha256()
+            total = 0
+            for index, meta in enumerate(self.layers_meta):
+                if meta["index"] != index:
+                    raise RuntimeError(f"切片层号重复或不连续，期望层号 {index}")
+                # Fixed-width 32-byte hashes in layer order, without hex encoding.
+                digest.update(bytes.fromhex(meta["sha256"]))
+                total += meta["valid_bit_count"]
+            self.total_valid_bits = total
+            self.raster_digest = digest.hexdigest()
+            self.status = "completed"
 
     def mark_failed(self, message: str) -> None:
         with self.lock:
@@ -113,15 +151,15 @@ class JobRecord:
             # brief-v2 §3.5: only completed jobs carry layers_meta; polling a
             # queued/running/cancelled/failed job must not copy/sort the list.
             layers_meta = (
-                sorted(
-                    (dict(item) for item in self.layers_meta),
-                    key=lambda item: item["index"],
-                )
+                [dict(item) for item in self.layers_meta]
                 if self.status == "completed"
                 else []
             )
             return {
                 "job_id": self.job_id,
+                **self.plan.summary(),
+                "total_valid_bits": self.total_valid_bits,
+                "raster_digest": self.raster_digest,
                 "model_id": self.model_id,
                 "status": self.status,
                 "progress": float(min(1.0, max(0.0, progress))),
@@ -157,39 +195,19 @@ class JobManager:
                 ).exists():
                     return candidate
 
-    def _serialize_items_meta(
-        self, resolved: list[tuple[ModelRecord, TransformSpec]]
-    ) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        for idx, (model, tr) in enumerate(resolved):
-            items.append(
-                {
-                    "index": idx,
-                    "model_id": model.model_id,
-                    "filename": model.filename,
-                    "transform": {
-                        "position_mm": {"x": tr.position_mm[0], "y": tr.position_mm[1], "z": tr.position_mm[2]},
-                        "rotation_deg": {"x": tr.rotation_deg[0], "y": tr.rotation_deg[1], "z": tr.rotation_deg[2]},
-                        "scale": {"x": tr.scale[0], "y": tr.scale[1], "z": tr.scale[2]},
-                        "shrinkage": {"x": tr.shrinkage[0], "y": tr.shrinkage[1], "z": tr.shrinkage[2]},
-                    },
-                }
-            )
-        return items
-
     def _build_job_record(
         self,
-        primary_model_id: str,
         bounds: dict[str, list[float]],
-        bed: dict[str, float],
-        request: SliceJobRequest,
-        items_meta: list[dict[str, Any]] | None = None,
+        plan: PlatePlan,
+        items_meta: list[dict[str, Any]],
     ) -> JobRecord:
+        bed = plan.build_volume.model_dump()
+        params = plan.slice_params
         z_max_mm = float(bounds["max"][2])
-        layer_height_mm = float(request.slice_params.layer_height_um) / 1000.0
+        layer_height_mm = float(params.layer_height_um) / 1000.0
         try:
             total = total_layers(z_max_mm, layer_height_mm)
-            mm_per_px, width_px, height_px = image_size(bed, request.slice_params.dpi)
+            mm_per_px, width_px, height_px = image_size(bed, params.dpi)
         except OverflowError as exc:
             raise SliceValidationError(422, "切片层数或画布尺寸超出保护上限。") from exc
         if total > self.settings.max_job_layers:
@@ -214,17 +232,11 @@ class JobManager:
                     "image_height_px": height_px,
                 },
             )
-        if request.slice_params.infill_density_pct < 100.0:
-            top_layers = clean_ceil_layers(
-                float(request.slice_params.top_thickness_mm), layer_height_mm
-            )
-            bottom_layers = clean_ceil_layers(
-                float(request.slice_params.bottom_thickness_mm), layer_height_mm
-            )
+        if params.infill_density_pct < 100.0:
             crop_w = max(1, min(width_px, int(np.ceil(float(bounds["size"][0]) / mm_per_px))))
             crop_h = max(1, min(height_px, int(np.ceil(float(bounds["size"][1]) / mm_per_px))))
             est_layer_bytes = crop_h * ((crop_w + 7) // 8)
-            est_window_layers = min(total, top_layers + bottom_layers + 64)
+            est_window_layers = min(total, plan.top_layers + plan.bottom_layers + 64)
             est_window_bytes = est_layer_bytes * est_window_layers
             if est_window_bytes > self.settings.max_window_cache_bytes:
                 limit_mb = self.settings.max_window_cache_bytes / (1024 * 1024)
@@ -253,16 +265,16 @@ class JobManager:
             mm_per_px=mm_per_px,
             output_dir=layers_dir,
             cancel_event=cancel_event,
-            wall_thickness_mm=float(request.slice_params.wall_thickness_mm),
-            top_thickness_mm=float(request.slice_params.top_thickness_mm),
-            bottom_thickness_mm=float(request.slice_params.bottom_thickness_mm),
-            infill_density_pct=float(request.slice_params.infill_density_pct),
-            infill_pattern=str(request.slice_params.infill_pattern),
-            infill_line_width_mm=float(request.slice_params.infill_line_width_mm),
+            wall_thickness_mm=float(params.wall_thickness_mm),
+            top_thickness_mm=float(params.top_thickness_mm),
+            bottom_thickness_mm=float(params.bottom_thickness_mm),
+            infill_density_pct=float(params.infill_density_pct),
+            infill_pattern=str(params.infill_pattern),
+            infill_line_width_mm=float(params.infill_line_width_mm),
         )
         return JobRecord(
             job_id=job_id,
-            model_id=primary_model_id,
+            model_id=plan.items[0].model_id,
             job_dir=job_dir,
             total_layers=total,
             image_width_px=width_px,
@@ -270,86 +282,26 @@ class JobManager:
             mm_per_px=mm_per_px,
             transformed_bounds_mm=bounds,
             spec=spec,
-            items_meta=list(items_meta or []),
+            plan=plan,
+            items_meta=items_meta,
             cancel_event=cancel_event,
         )
 
     def prepare(self, model: ModelRecord, request: SliceJobRequest) -> JobRecord:
-        try:
-            vertices = np.asarray(model.mesh.vertices, dtype=np.float64)
-        except Exception as exc:  # noqa: BLE001 - cache file may be gone
-            raise SliceValidationError(404, f"模型缓存不可用：{exc}") from exc
-
-        transform = TransformSpec.from_payload(request.transform)
-        matrix = transform.matrix()
-        bounds = transformed_bounds(vertices, matrix)
-        if not all(
-            np.isfinite(value)
-            for axis in ("min", "max", "size")
-            for value in bounds[axis]
-        ):
-            raise SliceValidationError(
-                422, "变换参数导致模型包围盒数值溢出，请缩小缩放或收缩补偿倍率"
-            )
-
-        bed = request.bed_size_mm.model_dump()
-        overflow = overflow_mm(
-            bounds, bed, tolerance=self.settings.bounds_tolerance_mm
-        )
-        if any(value > 0.0 for value in overflow.values()):
-            raise SliceValidationError(
-                400,
-                {"code": "out_of_bounds", "overflow_mm": overflow},
-            )
-        return self._build_job_record(
-            model.model_id,
-            bounds,
-            bed,
-            request,
-            items_meta=self._serialize_items_meta([(model, transform)]),
-        )
+        transform = TransformSpec.from_payload(request.resolved_items()[0].transform)
+        return self.prepare_batch([(model, transform)], request)[0]
 
     def prepare_batch(
         self,
         resolved: list[tuple[ModelRecord, TransformSpec]],
         request: SliceJobRequest,
     ) -> tuple[JobRecord, trimesh.Trimesh, TransformSpec]:
-        if not resolved:
-            raise SliceValidationError(422, "切片任务至少需要一个模型实例")
-        if len(resolved) == 1:
-            model, transform = resolved[0]
-            try:
-                vertices = np.asarray(model.mesh.vertices, dtype=np.float64)
-            except Exception as exc:  # noqa: BLE001
-                raise SliceValidationError(404, f"模型缓存不可用：{exc}") from exc
-            bounds = transformed_bounds(vertices, transform.matrix())
-            if not all(
-                np.isfinite(value)
-                for axis in ("min", "max", "size")
-                for value in bounds[axis]
-            ):
-                raise SliceValidationError(
-                    422, "变换参数导致模型包围盒数值溢出，请缩小缩放或收缩补偿倍率"
-                )
-            bed = request.bed_size_mm.model_dump()
-            overflow = overflow_mm(
-                bounds, bed, tolerance=self.settings.bounds_tolerance_mm
-            )
-            if any(value > 0.0 for value in overflow.values()):
-                raise SliceValidationError(
-                    400,
-                    {"code": "out_of_bounds", "overflow_mm": overflow},
-                )
-            record = self._build_job_record(
-                model.model_id,
-                bounds,
-                bed,
-                request,
-                items_meta=self._serialize_items_meta(resolved),
-            )
-            return record, model.mesh, transform
+        plan = build_plate_plan(request, self.engine.engine_name)
+        if not resolved or len(resolved) != len(plan.items):
+            raise SliceValidationError(422, "切片实例数量与计划不一致")
 
-        bed = request.bed_size_mm.model_dump()
+        bed = plan.build_volume.model_dump()
+        items_meta: list[dict[str, Any]] = []
         max_overflow = {"x": 0.0, "y": 0.0, "z": 0.0}
         union_min = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
         union_max = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
@@ -358,32 +310,42 @@ class JobManager:
         body_instance_z_maxes: list[float] = []
         face_offset = 0
 
-        for model, transform in resolved:
+        for idx, (model, transform) in enumerate(resolved):
+            item = plan.items[idx]
+            if model.model_id != item.model_id or transform != TransformSpec.from_payload(item.transform):
+                raise SliceValidationError(422, "切片实例与计划不一致")
+            items_meta.append({"index": idx, "filename": model.filename, **item.canonical()})
             try:
                 src_mesh = model.mesh
                 vertices = np.asarray(src_mesh.vertices, dtype=np.float64)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - cache file may be gone
                 raise SliceValidationError(404, f"模型缓存不可用：{exc}") from exc
-            world_verts = vertices @ transform.matrix()[:3, :3].T + transform.matrix()[:3, 3]
-            if not np.isfinite(world_verts).all():
+            # Validate each model before offsetting ranges. A later model could
+            # otherwise hide a truncated face list on an earlier one.
+            try:
+                sub_ends = body_face_ends(src_mesh)
+            except ValueError as exc:
+                raise SliceValidationError(422, str(exc)) from exc
+            with np.errstate(over="ignore", invalid="ignore"):
+                matrix = transform.matrix()
+                world_verts = apply_matrix(vertices, matrix)
+                item_bounds = bounds_from_vertices(world_verts)
+            if not np.isfinite(matrix).all() or not all(
+                np.isfinite(axis).all() for axis in item_bounds.values()
+            ):
                 raise SliceValidationError(
                     422, "变换参数导致模型包围盒数值溢出，请缩小缩放或收缩补偿倍率"
                 )
-            item_min = world_verts.min(axis=0)
-            item_max = world_verts.max(axis=0)
-            item_bounds = {
-                "min": [float(v) for v in item_min],
-                "max": [float(v) for v in item_max],
-                "size": [float(v) for v in (item_max - item_min)],
-            }
             ov = overflow_mm(
                 item_bounds, bed, tolerance=self.settings.bounds_tolerance_mm
             )
             for axis in ("x", "y", "z"):
                 if ov[axis] > max_overflow[axis]:
                     max_overflow[axis] = ov[axis]
-            union_min = np.minimum(union_min, item_min)
-            union_max = np.maximum(union_max, item_max)
+            union_min = np.minimum(union_min, item_bounds["min"])
+            union_max = np.maximum(union_max, item_bounds["max"])
+            if len(resolved) == 1:
+                continue
 
             item_mesh = trimesh.Trimesh(
                 vertices=world_verts,
@@ -391,13 +353,9 @@ class JobManager:
                 process=False,
             )
             world_meshes.append(item_mesh)
-            if sub_ends := src_mesh.metadata.get("bjam_body_face_ends"):
-                for end in sub_ends:
-                    body_ends.append(face_offset + int(end))
-                    body_instance_z_maxes.append(float(item_max[2]))
-            else:
-                body_ends.append(face_offset + int(len(item_mesh.faces)))
-                body_instance_z_maxes.append(float(item_max[2]))
+            for end in sub_ends:
+                body_ends.append(face_offset + end)
+                body_instance_z_maxes.append(item_bounds["max"][2])
             face_offset += int(len(item_mesh.faces))
 
         if any(value > 0.0 for value in max_overflow.values()):
@@ -406,21 +364,16 @@ class JobManager:
                 {"code": "out_of_bounds", "overflow_mm": max_overflow},
             )
 
-        combined_bounds = {
-            "min": [float(v) for v in union_min],
-            "max": [float(v) for v in union_max],
-            "size": [float(v) for v in (union_max - union_min)],
-        }
+        combined_bounds = bounds_from_vertices(np.stack((union_min, union_max)))
+        if len(resolved) == 1:
+            model, transform = resolved[0]
+            record = self._build_job_record(combined_bounds, plan, items_meta)
+            return record, model.mesh, transform
+
         combined_mesh = trimesh.util.concatenate(world_meshes)
         combined_mesh.metadata["bjam_body_face_ends"] = body_ends
         combined_mesh.metadata["bjam_body_instance_z_maxes"] = body_instance_z_maxes
-        record = self._build_job_record(
-            resolved[0][0].model_id,
-            combined_bounds,
-            bed,
-            request,
-            items_meta=self._serialize_items_meta(resolved),
-        )
+        record = self._build_job_record(combined_bounds, plan, items_meta)
         return record, combined_mesh, TransformSpec()
 
     def submit(
@@ -447,25 +400,17 @@ class JobManager:
                 output_bytes += layer.png_path.stat().st_size
                 if output_bytes > self.settings.max_job_disk_bytes:
                     raise RuntimeError("切片输出超出单任务磁盘上限，请降低 DPI 或增大层厚。")
-                record.add_layer(
-                    {
-                        "index": int(layer.index),
-                        "z_mm": round(float(layer.z_mm), 6),
-                        "coverage_pct": round(float(layer.coverage_pct), 2),
-                    }
-                )
-            if record.cancel_event.is_set():
-                record.mark_cancelled()
-            elif record.completed_layers != record.total_layers:
-                raise RuntimeError(
-                    f"层数不完整：已生成 {record.completed_layers}/{record.total_layers}"
-                )
-            else:
-                record.mark_completed()
+                record.add_layer(layer)
+            record.mark_completed()
+            if record.status == "completed":
                 logger.info(
-                    "切片任务完成 job=%s layers=%d elapsed=%.2fs",
+                    "切片任务完成 job=%s engine=%s plan=%s layers=%d bits=%d raster=%s elapsed=%.2fs",
                     record.job_id,
+                    record.plan.engine_name,
+                    record.plan.plan_hash,
                     record.total_layers,
+                    record.total_valid_bits,
+                    record.raster_digest,
                     time.monotonic() - started,
                 )
         except Exception as exc:  # noqa: BLE001 - report as failed, never crash the pool

@@ -1,9 +1,10 @@
-"""FastAPI application exposing the frozen BJAM V2.0 backend contract."""
+"""FastAPI application exposing the V4 API and V5 slicing metadata."""
 
 from __future__ import annotations
 
 import importlib.util
 import logging
+import math
 import os
 import tempfile
 from contextlib import asynccontextmanager
@@ -11,8 +12,10 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.background import BackgroundTask
 
 from .config import APP_VERSION, Settings
@@ -66,6 +69,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.ctx = state
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_: Request, exc: RequestValidationError):
+        # FastAPI echoes invalid inputs in detail. A non-finite float there
+        # would otherwise make the JSON encoder turn a rejection into a 500.
+        detail = jsonable_encoder(
+            exc.errors(), custom_encoder={float: lambda v: v if math.isfinite(v) else None}
+        )
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     app.add_middleware(
         CORSMiddleware,
@@ -167,6 +179,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "job_id": record.job_id,
             "status": "queued",
+            **record.plan.summary(),
+            "total_valid_bits": 0,
+            "raster_digest": None,
             "estimated_layers": record.total_layers,
             "image_width_px": record.image_width_px,
             "image_height_px": record.image_height_px,

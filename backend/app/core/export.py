@@ -53,18 +53,18 @@ def export_slice_zip(
     coverages = [float(item["coverage_pct"]) for item in layers_meta]
     avg_cov = sum(coverages) / len(coverages) if coverages else 0.0
     max_cov = max(coverages) if coverages else 0.0
-    raster_area_mm2 = (record.image_width_px * record.mm_per_px) * (
-        record.image_height_px * record.mm_per_px
-    )
     total_jet_volume_cm3 = (
-        sum((cov / 100.0) * raster_area_mm2 * spec.layer_height_mm for cov in coverages)
-        / 1000.0
+        snapshot["total_valid_bits"] * record.mm_per_px**2 * spec.layer_height_mm / 1000.0
     )
     estimated_binder_ml = total_jet_volume_cm3 * 0.12
 
     manifest = {
         "schema_version": 1,
         "app_version": APP_VERSION,
+        **record.plan.summary(),
+        # All counts and digests describe the canonical pre-display jet bits.
+        "total_valid_bits": snapshot["total_valid_bits"],
+        "raster_digest": snapshot["raster_digest"],
         "job_id": record.job_id,
         "model_id": record.model_id,
         "filename": model.filename if model is not None else None,

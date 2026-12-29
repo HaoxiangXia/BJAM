@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import struct
 import zlib
@@ -21,7 +22,7 @@ import trimesh
 from PIL import Image, ImageChops, ImageDraw
 
 from ..core.transform import TransformSpec, apply_matrix, layer_z
-from .base import LayerSlice, SliceSpec
+from .base import EngineName, LayerSlice, SliceSpec, body_face_ends
 from .infill import clean_ceil_layers, compute_edt_px, erode_mask_edt, pattern_mask
 
 CHUNK_LAYERS = 64
@@ -37,18 +38,15 @@ def _png_chunk(kind: bytes, data: bytes) -> bytes:
     )
 
 
-def _solid_pixel_count(image: Image.Image) -> int:
-    """Exact count of set bits in a mode-``1`` image (fast, no bool array)."""
+def _packed_rows(image: Image.Image) -> np.ndarray:
+    """Canonical MSB-first rows without PNG filters. Padding is always zero."""
     width, height = image.size
     row_bytes = (width + 7) // 8
     packed = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, row_bytes)
-    remainder = width % 8
-    if remainder:
-        valid = np.uint8((0xFF << (8 - remainder)) & 0xFF)
-        head = int(np.bitwise_count(packed[:, :-1]).sum())
-        tail = int(np.bitwise_count(packed[:, -1] & valid).sum())
-        return head + tail
-    return int(np.bitwise_count(packed).sum())
+    if width % 8:
+        packed = packed.copy()
+        packed[:, -1] &= (0xFF << (8 - width % 8)) & 0xFF
+    return packed
 
 
 def encode_1bit_png(image: Image.Image) -> bytes:
@@ -58,13 +56,15 @@ def encode_1bit_png(image: Image.Image) -> bytes:
     packing with a None filter takes ~5 ms while still producing ``mode="1"``
     data (``1`` = jet, ``0`` = no jet).
     """
-    width, height = image.size
-    row_bytes = (width + 7) // 8
-    packed = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, row_bytes)
+    return _encode_rows(image.width, _packed_rows(image))
+
+
+def _encode_rows(width: int, packed: np.ndarray) -> bytes:
+    height, row_bytes = packed.shape
     raw = np.empty((height, row_bytes + 1), dtype=np.uint8)
     raw[:, 0] = 0  # PNG filter type 0 (None)
     raw[:, 1:] = packed
-    compressed = zlib.compress(raw.tobytes(), level=PNG_COMPRESS_LEVEL)
+    compressed = zlib.compress(raw, level=PNG_COMPRESS_LEVEL)
     header = struct.pack(">IIBBBBB", width, height, 1, 0, 0, 0, 0)
     return (
         b"\x89PNG\r\n\x1a\n"
@@ -72,6 +72,12 @@ def encode_1bit_png(image: Image.Image) -> bytes:
         + _png_chunk(b"IDAT", compressed)
         + _png_chunk(b"IEND", b"")
     )
+
+
+def _encode_layer(image: Image.Image) -> tuple[bytes, int, str]:
+    packed = _packed_rows(image)
+    count = int(np.bitwise_count(packed).sum())
+    return _encode_rows(image.width, packed), count, hashlib.sha256(packed).hexdigest()
 
 
 def _write_atomic(path: Any, data: bytes) -> None:
@@ -112,18 +118,25 @@ def _section_mask(path_2d: Any | None, spec: SliceSpec) -> Image.Image | None:
     return canvas
 
 
-def rasterize_layer(
-    path_2d: Any | None, spec: SliceSpec, *, other_paths: Iterable[Any] = ()
-) -> tuple[Image.Image | None, float]:
+def _union_mask(
+    path_2d: Any | None, spec: SliceSpec, other_paths: Iterable[Any]
+) -> Image.Image | None:
     """Rasterize nested rings, then union the sections of independent solids."""
     canvas = _section_mask(path_2d, spec)
     for path in other_paths:
         mask = _section_mask(path, spec)
         if mask is not None:
             canvas = mask if canvas is None else ImageChops.logical_or(canvas, mask)
+    return canvas
+
+
+def rasterize_layer(
+    path_2d: Any | None, spec: SliceSpec, *, other_paths: Iterable[Any] = ()
+) -> tuple[Image.Image | None, float]:
+    canvas = _union_mask(path_2d, spec, other_paths)
     if canvas is None:
         return None, 0.0
-    solid = _solid_pixel_count(canvas)
+    solid = int(np.bitwise_count(_packed_rows(canvas)).sum())
     coverage = solid / float(spec.image_width_px * spec.image_height_px) * 100.0
     return canvas, coverage
 
@@ -131,6 +144,7 @@ def rasterize_layer(
 class PythonSlicer:
     """Reference ``SlicerEngine`` implementation (brief-v2 §5)."""
 
+    engine_name: EngineName = "python"
     chunk_layers = CHUNK_LAYERS
 
     def slice(
@@ -140,12 +154,17 @@ class PythonSlicer:
         spec: SliceSpec,
     ) -> Iterator[LayerSlice]:
         matrix = transform.matrix()
+        if not np.isfinite(matrix).all():
+            raise ValueError("transform matrix must be finite")
+        ends = body_face_ends(model)
         transformed = model.copy()
         transformed.vertices = apply_matrix(
             np.asarray(transformed.vertices, dtype=np.float64), matrix
         )
+        if not np.isfinite(transformed.vertices).all():
+            raise ValueError("transformed vertices must be finite")
         bodies = [transformed]
-        if ends := transformed.metadata.get("bjam_body_face_ends"):
+        if len(ends) > 1:
             bodies = transformed.submesh([
                 np.arange(start, end) for start, end in zip([0, *ends[:-1]], ends)
             ], repair=False)
@@ -154,7 +173,7 @@ class PythonSlicer:
             layer_z(index, spec.layer_height_mm, spec.z_max_mm)
             for index in range(spec.total_layers)
         ]
-        blank_png: bytes | None = None
+        blank: tuple[bytes, int, str] | None = None
         spec.output_dir.mkdir(parents=True, exist_ok=True)
         use_shell_infill = spec.infill_density_pct < 100.0
         top_layers = clean_ceil_layers(spec.top_thickness_mm, spec.layer_height_mm)
@@ -205,13 +224,13 @@ class PythonSlicer:
             interior[nr0:nr1, nc0:nc1] &= unpacked
             return bool(interior.any())
 
-        def get_blank() -> bytes:
-            nonlocal blank_png
-            if blank_png is None:
-                blank_png = encode_1bit_png(
+        def get_blank() -> tuple[bytes, int, str]:
+            nonlocal blank
+            if blank is None:
+                blank = _encode_layer(
                     Image.new("1", (spec.image_width_px, spec.image_height_px), 0)
                 )
-            return blank_png
+            return blank
 
         def section_mask_for_index(idx: int) -> CroppedMask | None:
             if idx in mask_cache:
@@ -225,7 +244,7 @@ class PythonSlicer:
                 )[0]
                 for body in bodies
             ]
-            img, _ = rasterize_layer(sec_paths[0], spec, other_paths=sec_paths[1:])
+            img = _union_mask(sec_paths[0], spec, sec_paths[1:])
             arr = np.asarray(img, dtype=bool) if img is not None else None
             packed = pack_cropped(arr)
             mask_cache[idx] = packed
@@ -251,13 +270,11 @@ class PythonSlicer:
                 index = chunk_start + offset
                 z_mm = chunk_heights[offset]
                 png_path = spec.output_dir / f"layer_{index:06d}.png"
-                image, coverage = rasterize_layer(path_2d, spec, other_paths=other_paths)
+                image = _union_mask(path_2d, spec, other_paths)
                 if image is None:
-                    mask_cache[index] = None
-                    _write_atomic(png_path, get_blank())
-                elif not use_shell_infill:
-                    _write_atomic(png_path, encode_1bit_png(image))
-                else:
+                    if use_shell_infill:
+                        mask_cache[index] = None
+                elif use_shell_infill:
                     solid = np.asarray(image, dtype=bool)
                     mask_cache[index] = pack_cropped(solid)
                     full_bottom = bottom_layers > 0 and index < bottom_layers
@@ -324,22 +341,17 @@ class PythonSlicer:
                                 )
                                 final_mask = shell.copy()
                                 final_mask[rows[hits], cols[hits]] = True
-                    if not final_mask.any():
-                        coverage = 0.0
-                        _write_atomic(png_path, get_blank())
-                    else:
-                        coverage = (
-                            float(final_mask.sum())
-                            / float(spec.image_width_px * spec.image_height_px)
-                            * 100.0
-                        )
-                        final_img = Image.fromarray(final_mask)
-                        _write_atomic(png_path, encode_1bit_png(final_img))
+                    image = Image.fromarray(final_mask) if final_mask.any() else None
+                png, count, digest = _encode_layer(image) if image is not None else get_blank()
+                _write_atomic(png_path, png)
                 yield LayerSlice(
                     index=index,
                     z_mm=float(z_mm),
                     png_path=png_path,
-                    coverage_pct=float(coverage),
+                    coverage_pct=count / (spec.image_width_px * spec.image_height_px) * 100.0,
+                    valid_bit_count=count,
+                    row_bytes=(spec.image_width_px + 7) // 8,
+                    sha256=digest,
                 )
             if use_shell_infill:
                 evict_before = chunk_end - bottom_layers

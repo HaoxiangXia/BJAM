@@ -105,7 +105,10 @@ def fixture_dir(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="session")
 def settings(tmp_path_factory) -> Settings:
-    return Settings(cache_dir=tmp_path_factory.mktemp("backend-cache"))
+    return Settings(
+        cache_dir=tmp_path_factory.mktemp("backend-cache"),
+        slicer_engine=Settings.from_env().slicer_engine,
+    )
 
 
 @pytest.fixture(scope="session")
