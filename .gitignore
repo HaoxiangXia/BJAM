@@ -21,3 +21,6 @@ src-tauri/resources/bjam-backend/*
 # Local Windows portable build outputs
 BJAM-Slicer-Windows-Portable/
 BJAM-Slicer-Windows-Portable.zip
+BJAM-Slicer-*-Windows-Portable/
+BJAM-Slicer-*-Windows-Portable.zip
+BJAM-Slicer-*-Windows-Setup.exe

@@ -21,6 +21,43 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Resolve package version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $baseTag = $env:GITHUB_REF_NAME
+          } else {
+            $tauriConfig = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+            $baseVersion = "$($tauriConfig.version)".Trim()
+            if (-not $baseVersion) {
+              throw "Missing version in src-tauri/tauri.conf.json"
+            }
+            $baseTag = "v$baseVersion"
+          }
+
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+            $tag = "$baseTag-manual-$shortSha"
+          } else {
+            $tag = $baseTag
+          }
+
+          $portableBase = "BJAM-Slicer-$tag-Windows-Portable"
+          $setupBase = "BJAM-Slicer-$tag-Windows-Setup"
+          $portableZip = "$portableBase.zip"
+          $setupExe = "$setupBase.exe"
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "portable_base=$portableBase" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "setup_base=$setupBase" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "portable_zip=$portableZip" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "setup_exe=$setupExe" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          Write-Host "Resolved package tag: $tag"
+          Write-Host "Portable zip: $portableZip"
+          Write-Host "NSIS installer: $setupExe"
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
@@ -102,9 +139,15 @@ jobs:
 
       - name: Assemble portable directory, zip and NSIS installer
         shell: pwsh
+        env:
+          PORTABLE_BASE: ${{ steps.version.outputs.portable_base }}
+          PORTABLE_ZIP: ${{ steps.version.outputs.portable_zip }}
+          SETUP_EXE: ${{ steps.version.outputs.setup_exe }}
         run: |
           $releaseDir = 'src-tauri/target/release'
-          $portableDir = 'BJAM-Slicer-Windows-Portable'
+          $portableDir = $env:PORTABLE_BASE
+          $portableZip = $env:PORTABLE_ZIP
+          $setupExe = $env:SETUP_EXE
           $releaseExe = Join-Path $releaseDir 'bjam-slicer.exe'
           if (-not (Test-Path -LiteralPath $releaseExe -PathType Leaf)) {
             throw "Missing release executable required for the portable package: $releaseExe"
@@ -134,36 +177,36 @@ jobs:
             Copy-Item -LiteralPath $webviewLoader -Destination $portableDir
           }
 
-          Compress-Archive -Path (Join-Path $portableDir '*') -DestinationPath 'BJAM-Slicer-Windows-Portable.zip' -Force
+          Compress-Archive -Path (Join-Path $portableDir '*') -DestinationPath $portableZip -Force
 
           $nsisInstaller = Get-ChildItem -Path (Join-Path $releaseDir 'bundle/nsis') -Filter '*.exe' | Select-Object -First 1
           if (-not $nsisInstaller) {
             throw "Missing NSIS installer under $releaseDir/bundle/nsis"
           }
-          Copy-Item -LiteralPath $nsisInstaller.FullName -Destination 'BJAM-Slicer-Windows-Setup.exe' -Force
+          Copy-Item -LiteralPath $nsisInstaller.FullName -Destination $setupExe -Force
 
           Get-ChildItem -LiteralPath $portableDir | Select-Object Name, Length
-          Get-Item -LiteralPath 'BJAM-Slicer-Windows-Portable.zip', 'BJAM-Slicer-Windows-Setup.exe' | Select-Object Name, Length
+          Get-Item -LiteralPath $portableZip, $setupExe | Select-Object Name, Length
 
       - name: Upload portable zip artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BJAM-Slicer-Windows-Portable
-          path: BJAM-Slicer-Windows-Portable.zip
+          name: ${{ steps.version.outputs.portable_base }}
+          path: ${{ steps.version.outputs.portable_zip }}
           if-no-files-found: error
 
       - name: Upload NSIS installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BJAM-Slicer-Windows-Setup
-          path: BJAM-Slicer-Windows-Setup.exe
+          name: ${{ steps.version.outputs.setup_base }}
+          path: ${{ steps.version.outputs.setup_exe }}
           if-no-files-found: error
 
       - name: Attach release assets to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            BJAM-Slicer-Windows-Portable.zip
-            BJAM-Slicer-Windows-Setup.exe
+            ${{ steps.version.outputs.portable_zip }}
+            ${{ steps.version.outputs.setup_exe }}
           fail_on_unmatched_files: true
